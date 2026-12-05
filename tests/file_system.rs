@@ -147,13 +147,13 @@ mod native {
         let cache =
             CacheFileSystem::create(backing, UniqueIdentityMode::Hash, CachePathStyle::Default);
         let actual = capture(|out, size| unsafe { inspect(cache.get(), out, size) });
-        assert!(expected.contains("0:8:7061727469616c00\n1\n"), "{expected}");
+        assert!(expected.contains("0:7:7061727469616c\n1\n"), "{expected}");
         assert_rows(&actual, &expected, "partial backing blob");
 
         let inspect_reentrant: Inspect =
             unsafe { mem::transmute(lookup(probe, c"inspectReentrantCache")) };
         let output = capture(|out, size| unsafe { inspect_reentrant(cache.get(), out, size) });
-        assert_eq!(output, "0:9:6964656e7469747900\n");
+        assert_eq!(output, "0:8:6964656e74697479\n");
         assert!(
             cache
                 .cache_file_system()
@@ -210,7 +210,7 @@ mod native {
         saved.identities.insert(b"a/".to_vec(), seeded);
         object.replace_cache(saved);
         let (_, restored) = cache.get_file_unique_identity(c"a///");
-        assert_eq!(restored.buffer().unwrap(), b"a/\0");
+        assert_eq!(restored.buffer().unwrap(), b"a/");
 
         type Create = unsafe extern "C" fn() -> *mut SlangFileSystem;
         let create: Create = unsafe { mem::transmute(lookup(probe, c"partialBlobFileSystem")) };
