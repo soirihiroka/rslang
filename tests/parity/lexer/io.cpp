@@ -84,6 +84,15 @@ void printPaths()
     }
 }
 
+void writeUriParts(const URI& uri)
+{
+    const auto protocol = uri.getProtocol();
+    writeHex(UnownedStringSlice(protocol.begin(), protocol.end()));
+    std::cout << ':';
+    writeHex(uri.getPath().getUnownedSlice());
+    std::cout << '\n';
+}
+
 void printUris()
 {
     for (const char* input : {
@@ -106,20 +115,14 @@ void printUris()
     {
         auto uri = URI::fromString(UnownedStringSlice(input));
         std::cout << uri.isLocalFile() << ':';
-        writeHex(uri.getProtocol().getUnownedSlice());
-        std::cout << ':';
-        writeHex(uri.getPath().getUnownedSlice());
-        std::cout << '\n';
+        writeUriParts(uri);
     }
     const char hiddenSeparator[] = "prefix\0file://name";
     const char embeddedNull[] = "file://x\0tail";
     for (auto uri :
          {URI::fromString(toSlice(hiddenSeparator)), URI::fromString(toSlice(embeddedNull))})
     {
-        writeHex(uri.getProtocol().getUnownedSlice());
-        std::cout << ':';
-        writeHex(uri.getPath().getUnownedSlice());
-        std::cout << '\n';
+        writeUriParts(uri);
     }
     const char local[] =
         {'C', ':', '\\', 'f', 'o', 'o', ' ', '\t', '%', '/', char(0x80), char(0xff)};
