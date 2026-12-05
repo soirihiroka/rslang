@@ -24,6 +24,9 @@ pub mod command_line_args;
 #[path = "../source/slang/slang-compiler.rs"]
 pub mod compiler;
 
+#[path = "../source/slang/slang-compiler-options.rs"]
+pub mod compiler_options;
+
 #[path = "../source/compiler-core/slang-core-diagnostics.rs"]
 pub mod core_diagnostics;
 
@@ -32,6 +35,9 @@ pub mod diagnostic_sink;
 
 #[path = "../source/slang/slang-diagnostics.rs"]
 pub mod diagnostics;
+
+#[path = "../source/slang/slang-hlsl-to-vulkan-layout-options.rs"]
+pub mod hlsl_to_vulkan_layout_options;
 
 #[path = "../source/compiler-core/slang-include-system.rs"]
 pub mod include_system;

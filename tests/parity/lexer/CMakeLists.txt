@@ -65,7 +65,12 @@ target_link_libraries(
 add_executable(
     rslang-capability-probe
     capabilities.cpp
+    compiler-options.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-compiler-options.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-diagnostics.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-hlsl-to-vulkan-layout-options.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-profile.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-rich-diagnostics.cpp
 )
 target_compile_features(rslang-capability-probe PRIVATE cxx_std_20)
 # The probe includes the implementation to access the generated definitions and discards unused
