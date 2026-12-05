@@ -14,7 +14,7 @@ use crate::{
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct FileState {
     pub unique_identity: Offset32Ptr<OffsetString>,
     pub contents: Offset32Ptr<OffsetString>,
@@ -24,7 +24,7 @@ pub(crate) struct FileState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct PathInfoState {
     pub path_type: u32,
     pub load_file_result: u8,
@@ -48,14 +48,14 @@ impl Default for PathInfoState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct PathAndPathInfo {
     pub path: Offset32Ptr<OffsetString>,
     pub path_info: Offset32Ptr<PathInfoState>,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct OutputState {
     pub entry_point_index: i32,
     pub output_path: Offset32Ptr<OffsetString>,
@@ -65,7 +65,7 @@ pub(crate) struct OutputState {
 // old format stores list metadata inline. Keep it as integers so reading a
 // disk record never constructs or follows a process-local pointer.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ProfileState {
     pub capability_buffer: usize,
     pub capability_capacity: isize,
@@ -75,7 +75,7 @@ pub(crate) struct ProfileState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct TargetRequestState {
     pub profile: ProfileState,
     pub target: i32,
@@ -86,14 +86,14 @@ pub(crate) struct TargetRequestState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct StringPair {
     pub first: Offset32Ptr<OffsetString>,
     pub second: Offset32Ptr<OffsetString>,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct SourceFileState {
     pub path_type: u8,
     pub(crate) padding: [u8; 3],
@@ -102,7 +102,7 @@ pub(crate) struct SourceFileState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct TranslationUnitRequestState {
     pub language: i32,
     pub source_language_explicitly_requested: i32,
@@ -112,7 +112,7 @@ pub(crate) struct TranslationUnitRequestState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct EntryPointState {
     pub name: Offset32Ptr<OffsetString>,
     pub(crate) before_profile: [u8; align_of::<usize>() - size_of::<u32>()],
@@ -123,7 +123,7 @@ pub(crate) struct EntryPointState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct RequestState {
     pub files: Offset32Array<Offset32Ptr<FileState>>,
     pub source_files: Offset32Array<Offset32Ptr<SourceFileState>>,
