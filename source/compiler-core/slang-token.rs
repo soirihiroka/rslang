@@ -25,7 +25,83 @@ macro_rules! define_token_types {
     };
 }
 
-include!("slang-token-defs.rs");
+// Token order and descriptions are from source/compiler-core/slang-token-defs.h.
+define_token_types! {
+    Unknown => "<unknown>",
+    EndOfFile => "end of file",
+    Invalid => "invalid character",
+    Identifier => "identifier",
+    IntegerLiteral => "integer literal",
+    FloatingPointLiteral => "floating-point literal",
+    StringLiteral => "string literal",
+    CharLiteral => "character literal",
+    WhiteSpace => "whitespace",
+    NewLine => "end of line",
+    LineComment => "line comment",
+    BlockComment => "block comment",
+
+    Semicolon => "';'",
+    Comma => "','",
+    Dot => "'.'",
+    DotDot => "'..'",
+    Ellipsis => "'...'",
+
+    LBrace => "'{'",
+    RBrace => "'}'",
+    LBracket => "'['",
+    RBracket => "']'",
+    LParent => "'('",
+    RParent => "')'",
+
+    OpAssign => "'='",
+    OpAdd => "'+'",
+    OpSub => "'-'",
+    OpMul => "'*'",
+    OpDiv => "'/'",
+    OpMod => "'%'",
+    OpNot => "'!'",
+    OpBitNot => "'~'",
+    OpLsh => "'<<'",
+    OpRsh => "'>>'",
+    OpEql => "'=='",
+    OpNeq => "'!='",
+    OpGreater => "'>'",
+    OpLess => "'<'",
+    OpGeq => "'>='",
+    OpLeq => "'<='",
+    OpAnd => "'&&'",
+    OpOr => "'||'",
+    OpBitAnd => "'&'",
+    OpBitOr => "'|'",
+    OpBitXor => "'^'",
+    OpInc => "'++'",
+    OpDec => "'--'",
+
+    OpAddAssign => "'+='",
+    OpSubAssign => "'-='",
+    OpMulAssign => "'*='",
+    OpDivAssign => "'/='",
+    OpModAssign => "'%='",
+    OpShlAssign => "'<<='",
+    OpShrAssign => "'>>='",
+    OpAndAssign => "'&='",
+    OpOrAssign => "'|='",
+    OpXorAssign => "'^='",
+
+    QuestionMark => "'?'",
+    Colon => "':'",
+    RightArrow => "'->'",
+    DoubleRightArrow => "'=>'",
+    At => "'@'",
+    Dollar => "'$'",
+    DollarDollar => "'$$'",
+    Pound => "'#'",
+    PoundPound => "'##'",
+
+    Scope => "'::'",
+
+    CompletionRequest => "'#?'",
+}
 
 pub type TokenFlags = u8;
 

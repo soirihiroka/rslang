@@ -6,6 +6,13 @@
 - Use the upstream version named in `README.md` as the reference. Run the relevant upstream tests and compare observable behavior against that version as features are ported.
 - Track incomplete features explicitly. Preserve upstream notices and record the source revision when porting code or tests.
 
+## Complete-file ports
+
+- Each Slang implementation file must be a complete Rust port of its corresponding upstream `.cpp` file. Preserve the upstream path and stem under `source/`. Carry over the header definitions needed by that translation unit. This mapping applies to compiler implementation files. Cargo wiring, tests, and build tooling follow their own layouts.
+- Deliver complete, independently reviewable groups of files with their required dependencies. Keep unfinished translations in a scratch worktree or outside the repository until the entire group is ready.
+- Do not commit partial ports, stubs, substitute implementations, fallback to the upstream compiler, or TODO comments. Record remaining scope in the port status documentation.
+- Use Rust crates and standard library facilities where they preserve upstream behavior. Verify behavior at the boundaries covered by an upstream implementation.
+
 ## Builds and verification
 
 - Use GitHub Actions for all builds and tests. Run a local build or test only if the user explicitly requests it.
