@@ -24,7 +24,7 @@ jobs:
       - name: Compare lexer foundations with Slang
         run: |
           git -C upstream-slang submodule update --init --depth 1 -- external/unordered_dense
-          c++ -std=c++20 -O2 \
+          c++ -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -I upstream-slang/include \
             -I upstream-slang/source \
             -I upstream-slang/tools \
@@ -32,10 +32,13 @@ jobs:
             tests/parity/slang-lexer-foundations.cpp \
             upstream-slang/source/core/slang-char-encode.cpp \
             upstream-slang/source/core/slang-char-util.cpp \
+            upstream-slang/source/core/slang-signal.cpp \
+            upstream-slang/source/core/slang-string.cpp \
+            upstream-slang/source/compiler-core/slang-name.cpp \
             upstream-slang/source/compiler-core/slang-token.cpp \
             upstream-slang/tools/unit-test/slang-unit-test.cpp \
             upstream-slang/tools/slang-unit-test/unit-test-utf8-decode.cpp \
             -o "$RUNNER_TEMP/slang-lexer-foundations"
           "$RUNNER_TEMP/slang-lexer-foundations" upstream-unit-tests
           SLANG_LEXER_FOUNDATIONS="$RUNNER_TEMP/slang-lexer-foundations" \
-            cargo +stable test --locked --test lexer_foundations --test char_encode -- --ignored
+            cargo +stable test --locked --test lexer_foundations --test char_encode --test name -- --ignored

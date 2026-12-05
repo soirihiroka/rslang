@@ -1,3 +1,4 @@
+#include "compiler-core/slang-name.h"
 #include "compiler-core/slang-token.h"
 #include "core/slang-char-encode.h"
 #include "core/slang-char-util.h"
@@ -174,6 +175,35 @@ void writeEncodingCases()
     }
 }
 
+void writeNameCases()
+{
+    using namespace Slang;
+    std::cout << std::boolalpha;
+    const auto nullOwned = getText(nullptr);
+    const auto nullSlice = getUnownedStringSliceText(nullptr);
+    writeRow("missing", nullOwned.getLength(), nullSlice.getLength(), getCstr(nullptr) == nullptr);
+
+    NamePool pool;
+    NamePool separate;
+    for (std::string_view bytes : {std::string_view(""), std::string_view("probe"),
+                                  std::string_view("x"), std::string_view("x\0y", 3),
+                                  std::string_view("x\0z", 3), std::string_view("\0x", 2),
+                                  std::string_view("\x80", 1)})
+    {
+        const UnownedStringSlice slice(bytes.data(), bytes.size());
+        const String string(slice);
+        bool missing = pool.tryGetName(string) == nullptr;
+        auto* name = pool.getName(slice);
+        const auto owned = getText(name);
+        const auto borrowed = getUnownedStringSliceText(name);
+        const auto* cstr = getCstr(name);
+        writeRow("name", hexBytes(bytes.data(), bytes.size()), missing,
+                 pool.tryGetName(string) == name, pool.getName(string) == name,
+                 separate.getName(slice) == name, hexBytes(owned.getBuffer(), owned.getLength()),
+                 hexBytes(borrowed.begin(), borrowed.getLength()), hexBytes(cstr, std::strlen(cstr)));
+    }
+}
+
 int main(int argc, char** argv)
 {
     using Slang::CharUtil;
@@ -182,6 +212,12 @@ int main(int argc, char** argv)
 
     if (argc == 2 && std::string_view(argv[1]) == "upstream-unit-tests")
         return runUpstreamUnitTests();
+
+    if (argc == 2 && std::string_view(argv[1]) == "name")
+    {
+        writeNameCases();
+        return 0;
+    }
 
     if (argc == 2 && std::string_view(argv[1]) == "char-encode")
     {
