@@ -68,4 +68,4 @@ jobs:
           SLANG_LEXER_PROBE="$RUNNER_TEMP/slang-bin/rslang-lexer-probe" \
             SLANG_TEST_ROOT="$GITHUB_WORKSPACE/upstream-slang/tests" \
             cargo +stable test --locked --test lexer --test source_loc --test include_system \
-              --test type_text -- --ignored
+              --test name_convention --test type_text -- --ignored

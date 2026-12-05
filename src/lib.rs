@@ -15,6 +15,9 @@ pub mod lexer;
 #[path = "../source/compiler-core/slang-name.rs"]
 pub mod name;
 
+#[path = "../source/compiler-core/slang-name-convention-util.rs"]
+pub mod name_convention_util;
+
 #[path = "../source/core/slang-name-value.rs"]
 pub mod name_value;
 

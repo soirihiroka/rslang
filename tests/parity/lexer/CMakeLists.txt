@@ -1,9 +1,11 @@
 add_executable(
     rslang-lexer-probe
     include-system.cpp
+    name-convention.cpp
     slang-lexer.cpp
     type-text.cpp
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-name-convention.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-bom.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-set-contents.cpp
 )

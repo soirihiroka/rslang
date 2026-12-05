@@ -111,11 +111,15 @@ pub fn get_names<'a>(kind: NameKind, options: &[impl NameEntry<'a>]) -> Vec<&'a 
     names
 }
 
-/// A final comma terminates the last field. Leading and internal empty fields count.
 pub(crate) fn split_names(names: &[u8]) -> impl Iterator<Item = &[u8]> {
-    c_string_prefix(names)
-        .split_inclusive(|&byte| byte == b',')
-        .map(|field| field.strip_suffix(b",").unwrap_or(field))
+    split_delimited(c_string_prefix(names), b',')
+}
+
+/// A trailing separator terminates the last field. Leading and internal empty fields count.
+pub(crate) fn split_delimited(bytes: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split_inclusive(move |&byte| byte == separator)
+        .map(move |field| field.strip_suffix(&[separator]).unwrap_or(field))
 }
 
 fn c_string_prefix(bytes: &[u8]) -> &[u8] {
