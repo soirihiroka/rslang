@@ -250,6 +250,7 @@ fn matches_pinned_command_line_and_downstream_args() {
     let scopes: &[(u32, bool, &[&[u8]], &[u8])] = &[
         (0, false, &[], b""),
         (0, false, &[b"hello world", b"", b"-target", b"spirv"], b""),
+        (0, false, &[b"\"a b\"", b"-target", b"spirv"], b""),
         (
             0,
             false,
@@ -329,16 +330,24 @@ fn matches_pinned_command_line_and_downstream_args() {
     );
     writer.join().unwrap().unwrap();
     let native = String::from_utf8(native.stdout).unwrap();
-    let mut actual = native.lines();
-    for (index, row) in expected.lines().enumerate() {
-        assert_eq!(
-            actual.next(),
-            Some(row),
-            "command-line probe row {}",
-            index + 1
-        );
-    }
-    assert_eq!(actual.next(), None);
+    let actual: Vec<_> = native.lines().collect();
+    let expected: Vec<_> = expected.lines().collect();
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "command-line output row count"
+    );
+    let differences: Vec<_> = actual
+        .iter()
+        .zip(&expected)
+        .enumerate()
+        .filter_map(|(index, (native, rust))| (native != rust).then_some((index + 1, native, rust)))
+        .take(12)
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "command-line differences (line, native, Rust) {differences:#?}"
+    );
 }
 
 #[test]

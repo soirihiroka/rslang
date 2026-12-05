@@ -39,7 +39,8 @@ fn is_path_separator(byte: u8) -> bool {
 
 pub(crate) fn append_command_line_word(word: &[u8], output: &mut Vec<u8>) {
     let handler = EscapeStyle::Space.handler().unwrap();
-    append_maybe_quoted(handler, word, output).expect("space escaping is infallible");
+    // Slang retains the delimiters even when the space handler rejects a quoted word.
+    let _ = append_maybe_quoted(handler, word, output);
 }
 
 impl ExecutableLocation {
