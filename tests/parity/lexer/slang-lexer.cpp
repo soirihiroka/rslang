@@ -171,6 +171,7 @@ void printArtifactDescriptorCases();
 int classifyUnsupportedArtifactExtension(const char* extension);
 void printCommandCatalogCases();
 int printCommandLineCases();
+void printOffsetContainerCases();
 int printPerfectHashCases();
 int printPrimitiveTypes();
 void printSourceEmbedCases();
@@ -203,6 +204,11 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "source-embed")
     {
         printSourceEmbedCases();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "offset-container")
+    {
+        printOffsetContainerCases();
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "source-loc")

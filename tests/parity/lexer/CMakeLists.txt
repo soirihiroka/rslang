@@ -9,6 +9,7 @@ add_executable(
     io.cpp
     json.cpp
     name-convention.cpp
+    offset-container.cpp
     perfect-hash.cpp
     platform.cpp
     primitive-types.cpp
@@ -31,6 +32,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json-native.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-lock-file.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-name-convention.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-offset-container.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-path.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-map.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-semantic-version.cpp

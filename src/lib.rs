@@ -111,6 +111,9 @@ pub mod name_convention_util;
 #[path = "../source/core/slang-name-value.rs"]
 pub mod name_value;
 
+#[path = "../source/core/slang-offset-container.rs"]
+pub mod offset_container;
+
 #[path = "../source/compiler-core/slang-perfect-hash.rs"]
 pub mod perfect_hash;
 
