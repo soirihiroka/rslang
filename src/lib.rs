@@ -48,6 +48,9 @@ pub mod source_loc;
 #[path = "../source/compiler-core/slang-source-map.rs"]
 pub mod source_map;
 
+#[path = "../source/core/slang-string-escape-util.rs"]
+pub mod string_escape_util;
+
 #[path = "../source/core/slang-string-slice-pool.rs"]
 pub mod string_slice_pool;
 

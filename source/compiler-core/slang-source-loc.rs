@@ -13,6 +13,7 @@ use sha1::{Digest, Sha1};
 
 use crate::char_encode::{Encoding, code_point_count};
 use crate::source_map::SourceMap;
+use crate::string_escape_util::append_cpp_quoted;
 use crate::string_slice_pool::{Handle, StringSlicePool, Style};
 
 /// A byte location in Slang's combined source space. Zero is invalid.
@@ -164,7 +165,7 @@ impl PathInfo {
             PathKind::Unknown => b"[Unknown]",
             PathKind::CommandLine => b"[Command Line]",
             PathKind::Normal | PathKind::FoundPath | PathKind::FromString => {
-                append_cpp_quoted_path(&self.found_path, output);
+                append_cpp_quoted(&self.found_path, output);
                 return;
             }
         });
@@ -199,44 +200,6 @@ impl PartialEq for PathInfo {
 }
 
 impl Eq for PathInfo {}
-
-pub(crate) fn append_cpp_quoted_path(bytes: &[u8], output: &mut Vec<u8>) {
-    output.push(b'"');
-    append_cpp_escaped(bytes, output);
-    output.push(b'"');
-}
-
-pub(crate) fn append_cpp_escaped(bytes: &[u8], output: &mut Vec<u8>) {
-    for (index, &byte) in bytes.iter().enumerate() {
-        let escape = match byte {
-            7 => b'a',
-            8 => b'b',
-            b'\t' => b't',
-            b'\n' => b'n',
-            11 => b'v',
-            12 => b'f',
-            b'\r' => b'r',
-            b'\'' | b'"' | b'\\' => byte,
-            _ => 0,
-        };
-        if escape != 0 {
-            output.extend_from_slice(&[b'\\', escape]);
-        } else if !(b' '..=b'~').contains(&byte) {
-            output.push(b'\\');
-            if byte == 0 && !matches!(bytes.get(index + 1), Some(b'0'..=b'7')) {
-                output.push(b'0');
-            } else {
-                output.extend_from_slice(&[
-                    b'0' + (byte >> 6),
-                    b'0' + ((byte >> 3) & 7),
-                    b'0' + (byte & 7),
-                ]);
-            }
-        } else {
-            output.push(byte);
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OffsetRange {

@@ -607,9 +607,9 @@ use crate::{
     },
     name::{Name, NamePool},
     source_loc::{
-        PathInfo, SourceFileRef, SourceLocType, SourceRange, SourceViewRef, append_cpp_escaped,
-        append_cpp_quoted_path, c_string_prefix,
+        PathInfo, SourceFileRef, SourceLocType, SourceRange, SourceViewRef, c_string_prefix,
     },
+    string_escape_util::{append_cpp_escaped, append_cpp_quoted},
     token::AFTER_WHITESPACE,
     type_text_util::{find_language_version, find_source_language},
 };
@@ -1322,7 +1322,7 @@ impl Invocation {
                         )
                     } else {
                         let mut path = Vec::new();
-                        append_cpp_quoted_path(&source.path.found_path, &mut path);
+                        append_cpp_quoted(&source.path.found_path, &mut path);
                         Self::single(TokenType::StringLiteral, self.location, path)
                     }
                 } else {
