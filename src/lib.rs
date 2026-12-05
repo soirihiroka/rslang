@@ -1,5 +1,8 @@
 //! Rust port of the Slang shader compiler.
 
+#[path = "../source/compiler-core/slang-artifact-desc-util.rs"]
+pub mod artifact_desc_util;
+
 #[path = "../source/slang/slang-base-type-info.rs"]
 pub mod base_type_info;
 
@@ -119,6 +122,9 @@ pub mod text_io;
 
 #[path = "../source/compiler-core/slang-token.rs"]
 pub mod token;
+
+#[path = "../source/core/slang-type-convert-util.rs"]
+pub mod type_convert_util;
 
 #[path = "../source/core/slang-type-text-util.rs"]
 pub mod type_text_util;

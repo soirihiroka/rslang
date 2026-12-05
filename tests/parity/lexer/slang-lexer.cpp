@@ -167,6 +167,8 @@ void writeSourceLocCases()
               << '\t' << (empty.findSourceFileByContent(nullptr) == bomOnly) << '\n';
 }
 
+void printArtifactDescriptorCases();
+int classifyUnsupportedArtifactExtension(const char* extension);
 void printCommandCatalogCases();
 int printCommandLineCases();
 int printPerfectHashCases();
@@ -178,6 +180,13 @@ int main(int argc, char** argv)
     using namespace Slang;
     if (argc == 2 && std::string_view(argv[1]) == "upstream-unit-tests")
         return runUpstreamUnitTests();
+    if (argc == 3 && std::string_view(argv[1]) == "artifact-unsupported-extension")
+        return classifyUnsupportedArtifactExtension(argv[2]);
+    if (argc == 2 && std::string_view(argv[1]) == "artifact-descriptors")
+    {
+        printArtifactDescriptorCases();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "source-loc")
     {
         writeSourceLocCases();

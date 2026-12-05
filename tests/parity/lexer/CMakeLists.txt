@@ -1,5 +1,6 @@
 add_executable(
     rslang-lexer-probe
+    artifact-descriptors.cpp
     command-line.cpp
     command-options.cpp
     core-values.cpp
@@ -15,6 +16,7 @@ add_executable(
     type-text.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-base-type-info.cpp
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-artifact-desc.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-byte-encode.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-line-args.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-options-writer.cpp
