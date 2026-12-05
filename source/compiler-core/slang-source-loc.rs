@@ -15,7 +15,7 @@ use crate::char_encode::{Encoding, code_point_count};
 use crate::source_map::SourceMap;
 use crate::string_escape_util::append_cpp_quoted;
 use crate::string_slice_pool::{Handle, StringSlicePool, Style};
-use crate::string_util::{create_string_blob, get_string, lines};
+use crate::string_util::{get_string, lines};
 
 /// A byte location in Slang's combined source space. Zero is invalid.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -577,7 +577,7 @@ impl SourceManager {
     }
 
     pub fn create_source_file_with_string(&self, path: PathInfo, bytes: &[u8]) -> SourceFileRef {
-        self.create_source_file_with_blob(path, create_string_blob(bytes))
+        self.create_source_file_with_blob(path, Arc::from(bytes))
     }
 
     pub fn create_source_file_with_blob(&self, path: PathInfo, blob: Arc<[u8]>) -> SourceFileRef {

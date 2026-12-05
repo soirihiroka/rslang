@@ -6,11 +6,17 @@ pub mod artifact_desc_util;
 #[path = "../source/slang/slang-base-type-info.rs"]
 pub mod base_type_info;
 
+#[path = "../source/core/slang-blob.rs"]
+pub mod blob;
+
 #[path = "../source/core/slang-byte-encode-util.rs"]
 pub mod byte_encode_util;
 
 #[path = "../source/slang/slang-capability.rs"]
 pub mod capability;
+
+#[path = "../source/core/slang-castable.rs"]
+pub mod castable;
 
 #[path = "../source/core/slang-char-encode.rs"]
 pub mod char_encode;

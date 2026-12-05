@@ -4,13 +4,12 @@
 // Ported from source/core/slang-string-util.{h,cpp}
 // at 3024065830519bee5e45a13599ee5a6051edd90b.
 
-use std::{
-    ffi::{CStr, CString, c_void},
-    sync::Arc,
-};
+use std::ffi::{CStr, CString, c_void};
 
-use crate::char_util::{
-    decimal_digit_value, hex_digit_value, is_vertical_whitespace, is_whitespace,
+use crate::{
+    blob::{SlangBlob, StringBlob},
+    castable::ComPtr,
+    char_util::{decimal_digit_value, hex_digit_value, is_vertical_whitespace, is_whitespace},
 };
 
 pub fn are_all_equal(
@@ -344,8 +343,8 @@ pub fn get_string(blob: Option<&[u8]>) -> Vec<u8> {
     get_slice(blob).unwrap_or_default().to_vec()
 }
 
-pub fn create_string_blob(string: &[u8]) -> Arc<[u8]> {
-    Arc::from(string)
+pub fn create_string_blob(string: &[u8]) -> ComPtr<SlangBlob> {
+    StringBlob::create(string)
 }
 
 pub fn char_replaced(input: &[u8], from: u8, to: u8) -> Vec<u8> {

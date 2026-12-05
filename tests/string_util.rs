@@ -271,7 +271,7 @@ fn blob_rows(output: &mut String) {
     let raw = b"a\0b\0".as_slice();
     let empty = create_string_blob(b"");
     let string = create_string_blob(b"x\0y\0");
-    for blob in [None, Some(raw), Some(&*empty), Some(&*string)] {
+    for blob in [None, Some(raw), empty.buffer(), string.buffer()] {
         let length = blob.map_or(-1, |blob| blob.len() as isize);
         let slice = get_slice(blob);
         write!(output, "{length}:{}:", u8::from(slice.is_some())).unwrap();

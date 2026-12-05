@@ -16,6 +16,7 @@ add_executable(
     type-text.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-base-type-info.cpp
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-allocator.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-artifact-desc.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-byte-encode.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-line-args.cpp
@@ -97,3 +98,11 @@ add_executable(
 )
 target_compile_features(rslang-markdown-probe PRIVATE cxx_std_20)
 target_link_libraries(rslang-markdown-probe PRIVATE core libcmark-gfm)
+
+add_library(rslang-com-abi-probe SHARED com-blob.cpp)
+target_compile_features(rslang-com-abi-probe PRIVATE cxx_std_20)
+target_link_libraries(rslang-com-abi-probe PRIVATE core)
+set_target_properties(
+    rslang-com-abi-probe
+    PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+)
