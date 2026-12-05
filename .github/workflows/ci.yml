@@ -104,7 +104,7 @@ jobs:
               --test command_options --test string_util --test artifact_descriptors --test markdown \
               --test com_blob --test platform --test io --test file_system --test artifact \
               --test source_embed --test offset_container --test stream --test riff \
-              --test compression --test archive_file_system -- --ignored
+              --test compression --test archive_file_system --test builtin_module_cache -- --ignored
 
   build-other-hosts:
     strategy:
@@ -118,6 +118,6 @@ jobs:
           submodules: true
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
-      - run: cargo +stable test --locked --test compression --test file_system --test archive_file_system
+      - run: cargo +stable test --locked --test compression --test file_system --test archive_file_system --test builtin_module_cache
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --test io --test stream

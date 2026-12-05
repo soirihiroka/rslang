@@ -24,6 +24,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-allocator.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-artifact-desc.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-builtin-module-cache.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-byte-encode.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-line-args.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-options-writer.cpp
@@ -116,6 +117,7 @@ target_link_libraries(rslang-markdown-probe PRIVATE core libcmark-gfm)
 
 add_library(
     rslang-com-abi-probe SHARED
+    builtin-module-cache.cpp
     com-archive-file-system.cpp
     com-artifact.cpp
     com-blob.cpp

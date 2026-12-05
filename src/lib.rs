@@ -27,6 +27,9 @@ pub mod base_type_info;
 #[path = "../source/core/slang-blob.rs"]
 pub mod blob;
 
+#[path = "../source/core/slang-builtin-module-cache.rs"]
+pub mod builtin_module_cache;
+
 #[path = "../source/core/slang-byte-encode-util.rs"]
 pub mod byte_encode_util;
 
