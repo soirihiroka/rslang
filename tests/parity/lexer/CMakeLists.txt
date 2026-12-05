@@ -55,3 +55,19 @@ target_link_libraries(
     rslang-preprocessor-probe
     PRIVATE compiler-core core slang-fiddle-output slang-capability-defs SPIRV-Headers::SPIRV-Headers
 )
+
+add_executable(
+    rslang-capability-probe
+    capabilities.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-profile.cpp
+)
+target_compile_features(rslang-capability-probe PRIVATE cxx_std_20)
+# The probe includes the implementation to access the generated definitions and discards unused
+# sections requiring an AST builder. The generated lookup and runtime operations remain native.
+target_compile_options(rslang-capability-probe PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(rslang-capability-probe PRIVATE -Wl,--gc-sections)
+target_link_libraries(
+    rslang-capability-probe
+    PRIVATE compiler-core core slang-fiddle-output slang-capability-defs slang-capability-lookup
+            SPIRV-Headers::SPIRV-Headers
+)

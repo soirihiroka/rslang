@@ -1,5 +1,8 @@
 //! Rust port of the Slang shader compiler.
 
+#[path = "../source/slang/slang-capability.rs"]
+pub mod capability;
+
 #[path = "../source/core/slang-char-encode.rs"]
 pub mod char_encode;
 
@@ -53,6 +56,9 @@ pub mod name_value;
 
 #[path = "../source/slang/preprocessor/slang-preprocessor.rs"]
 pub mod preprocessor;
+
+#[path = "../source/slang/slang-profile.rs"]
+pub mod profile;
 
 #[path = "../source/slang/slang-rich-diagnostics.rs"]
 pub mod rich_diagnostics;
