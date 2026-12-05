@@ -183,6 +183,12 @@ pub mod source_loc;
 #[path = "../source/compiler-core/slang-source-map.rs"]
 pub mod source_map;
 
+#[path = "../source/compiler-core/slang-spirv-core-grammar.rs"]
+pub mod spirv_core_grammar;
+
+#[path = "../source/slang/slang-lookup-tables/slang-spirv-core-grammar-embed.rs"]
+mod spirv_core_grammar_embed;
+
 #[path = "../source/core/slang-stream.rs"]
 pub mod stream;
 

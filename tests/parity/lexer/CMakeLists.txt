@@ -55,6 +55,13 @@ target_compile_features(rslang-lexer-probe PRIVATE cxx_std_20)
 target_include_directories(rslang-lexer-probe PRIVATE ${slang_SOURCE_DIR}/tools)
 target_link_libraries(rslang-lexer-probe PRIVATE compiler-core core)
 
+add_executable(rslang-spirv-grammar-probe spirv-core-grammar.cpp)
+target_compile_features(rslang-spirv-grammar-probe PRIVATE cxx_std_20)
+target_link_libraries(
+    rslang-spirv-grammar-probe
+    PRIVATE compiler-core core slang-lookup-tables SPIRV-Headers::SPIRV-Headers
+)
+
 add_executable(
     rslang-generated-diagnostics-probe
     generated-diagnostics.cpp

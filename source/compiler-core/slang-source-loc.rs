@@ -475,6 +475,10 @@ impl Default for SourceManager {
 }
 
 impl SourceManager {
+    pub(crate) fn is_same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Finish allocating ranges and identities on the parent before constructing
     /// or resetting the child.
     pub fn new(parent: Option<Self>, display_path_resolver: Option<DisplayPathResolver>) -> Self {
