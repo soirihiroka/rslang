@@ -173,6 +173,7 @@ void printCommandCatalogCases();
 int printCommandLineCases();
 int printPerfectHashCases();
 int printPrimitiveTypes();
+void printSourceEmbedCases();
 void printStringUtilityCases();
 void printIoCases(const char* executable, const char* root);
 void printPlatformCases(const char* executable, const char* regular, const char* persistent);
@@ -197,6 +198,11 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "artifact-descriptors")
     {
         printArtifactDescriptorCases();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "source-embed")
+    {
+        printSourceEmbedCases();
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "source-loc")

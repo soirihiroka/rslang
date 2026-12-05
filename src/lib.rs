@@ -138,6 +138,9 @@ pub mod semantic_version;
 #[path = "../source/core/slang-shared-library.rs"]
 pub mod shared_library;
 
+#[path = "../source/compiler-core/slang-source-embed-util.rs"]
+pub mod source_embed_util;
+
 #[path = "../source/compiler-core/slang-source-loc.rs"]
 pub mod source_loc;
 

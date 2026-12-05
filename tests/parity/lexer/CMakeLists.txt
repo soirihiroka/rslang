@@ -13,6 +13,7 @@ add_executable(
     platform.cpp
     primitive-types.cpp
     slang-lexer.cpp
+    source-embed.cpp
     string-escape.cpp
     string-util.cpp
     type-text.cpp
@@ -33,6 +34,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-path.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-map.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-semantic-version.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-embed-util.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-bom.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-set-contents.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-escape.cpp
