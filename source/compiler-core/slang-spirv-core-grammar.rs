@@ -118,7 +118,7 @@ struct InstructionPrintingClass {
 
 impl JsonRecord for InstructionPrintingClass {
     fn json_schema() -> RecordSchema<Self> {
-        let schema = RecordSchema::new(b"InstructionPrintingClass").ignore_unknown_fields();
+        let schema = RecordSchema::<Self>::new(b"InstructionPrintingClass").ignore_unknown_fields();
         optional!(required!(schema, tag, b"tag"), heading, b"heading")
     }
 }
@@ -131,7 +131,7 @@ struct Operand {
 
 impl JsonRecord for Operand {
     fn json_schema() -> RecordSchema<Self> {
-        let schema = RecordSchema::new(b"Operand").ignore_unknown_fields();
+        let schema = RecordSchema::<Self>::new(b"Operand").ignore_unknown_fields();
         optional!(required!(schema, kind, b"kind"), quantifier, b"quantifier")
     }
 }
@@ -148,7 +148,7 @@ struct Instruction {
 
 impl JsonRecord for Instruction {
     fn json_schema() -> RecordSchema<Self> {
-        let schema = RecordSchema::new(b"Instruction").ignore_unknown_fields();
+        let schema = RecordSchema::<Self>::new(b"Instruction").ignore_unknown_fields();
         let schema = required!(schema, opname, b"opname");
         let schema = required!(schema, class, b"class");
         let schema = required!(schema, opcode, b"opcode");
@@ -168,7 +168,7 @@ struct Enumerant {
 
 impl JsonRecord for Enumerant {
     fn json_schema() -> RecordSchema<Self> {
-        let schema = RecordSchema::new(b"Enumerant").ignore_unknown_fields();
+        let schema = RecordSchema::<Self>::new(b"Enumerant").ignore_unknown_fields();
         let schema = required!(schema, enumerant, b"enumerant");
         let schema = required!(schema, value, b"value");
         let schema = optional!(schema, capabilities, b"capabilities");
@@ -185,7 +185,7 @@ struct OperandKindSpec {
 
 impl JsonRecord for OperandKindSpec {
     fn json_schema() -> RecordSchema<Self> {
-        let schema = RecordSchema::new(b"OperandKind").ignore_unknown_fields();
+        let schema = RecordSchema::<Self>::new(b"OperandKind").ignore_unknown_fields();
         let schema = required!(schema, category, b"category");
         let schema = required!(schema, kind, b"kind");
         optional!(schema, enumerants, b"enumerants")
@@ -201,7 +201,7 @@ struct SpirvSpec {
 
 impl JsonRecord for SpirvSpec {
     fn json_schema() -> RecordSchema<Self> {
-        let schema = RecordSchema::new(b"SPIRVSpec").ignore_unknown_fields();
+        let schema = RecordSchema::<Self>::new(b"SPIRVSpec").ignore_unknown_fields();
         let schema = required!(
             schema,
             instruction_printing_class,
