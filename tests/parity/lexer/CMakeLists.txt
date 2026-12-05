@@ -1,5 +1,6 @@
 add_executable(
     rslang-lexer-probe
+    core-values.cpp
     diagnostics.cpp
     include-system.cpp
     json.cpp
@@ -13,6 +14,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json-native.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-name-convention.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-map.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-semantic-version.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-bom.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-set-contents.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-escape.cpp

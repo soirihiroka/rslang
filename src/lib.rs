@@ -60,6 +60,9 @@ pub mod rich_diagnostics;
 #[path = "../source/compiler-core/slang-rich-diagnostics-render.rs"]
 pub mod rich_diagnostics_render;
 
+#[path = "../source/core/slang-semantic-version.rs"]
+pub mod semantic_version;
+
 #[path = "../source/compiler-core/slang-source-loc.rs"]
 pub mod source_loc;
 
@@ -77,3 +80,6 @@ pub mod token;
 
 #[path = "../source/core/slang-type-text-util.rs"]
 pub mod type_text_util;
+
+#[path = "../source/core/slang-uint-set.rs"]
+pub mod uint_set;
