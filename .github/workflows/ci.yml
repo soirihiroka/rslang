@@ -82,4 +82,4 @@ jobs:
               --test name_convention --test type_text --test diagnostics --test generated_diagnostics \
               --test preprocessor --test string_escape --test json --test core_values --test capability_profiles \
               --test primitive_types --test command_line --test perfect_hash --test compiler_options \
-              --test command_options -- --ignored
+              --test command_options --test string_util -- --ignored

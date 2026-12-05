@@ -10,6 +10,7 @@ use crate::{
     char_util,
     diagnostic_sink::{Severity, SourceLocationLexer, trailing_horizontal_trim_end},
     source_loc::{HumaneSourceLoc, PathKind, SourceLoc, SourceLocType, SourceManager, SourceRange},
+    string_util::{lines, trim_end_of_line},
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -109,28 +110,6 @@ fn byte_offset(text: &[u8], column: Column, width: impl Fn(u32) -> Column) -> us
     text.len() - remaining.len()
 }
 
-fn diagnostic_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut remaining = Some(text);
-    std::iter::from_fn(move || {
-        let line = remaining.take()?;
-        if let Some(i) = line
-            .iter()
-            .position(|&byte| char_util::is_vertical_whitespace(byte))
-        {
-            let offset = i
-                + 1
-                + usize::from(
-                    line.get(i + 1)
-                        .is_some_and(|byte| (byte ^ line[i]) == (b'\r' ^ b'\n')),
-                );
-            remaining = Some(&line[offset..]);
-            Some(&line[..i])
-        } else {
-            Some(line)
-        }
-    })
-}
-
 fn source_line(manager: &SourceManager, loc: SourceLoc) -> Option<Vec<u8>> {
     let view = manager.find_source_view(loc)?;
     let view = view.read().unwrap();
@@ -140,17 +119,7 @@ fn source_line(manager: &SourceManager, loc: SourceLoc) -> Option<Vec<u8>> {
         .offset_of(loc)
         .expect("location inside source view") as u32;
     let line_index = file.line_index_from_offset(offset);
-    let mut line = file.line_at(line_index).unwrap_or_default();
-    if let Some((&last, rest)) = line.split_last()
-        && char_util::is_vertical_whitespace(last)
-    {
-        line = rest;
-        if let Some((&second, rest)) = line.split_last()
-            && (last ^ second) == (b'\r' ^ b'\n')
-        {
-            line = rest;
-        }
-    }
+    let line = trim_end_of_line(file.line_at(line_index).unwrap_or_default());
     Some(line[..trailing_horizontal_trim_end(line)].to_vec())
 }
 
@@ -599,7 +568,7 @@ impl Renderer<'_> {
             write!(out, " E{code:05}").unwrap();
         }
         out.extend_from_slice(b": ");
-        for (i, line) in diagnostic_lines(message).enumerate() {
+        for (i, line) in lines(message).enumerate() {
             if i > 0 {
                 out.extend_from_slice(b"    ");
             }
@@ -624,7 +593,7 @@ impl Renderer<'_> {
                 }
             }
         }
-        for line in diagnostic_lines(&body).filter(|line| !line.is_empty()) {
+        for line in lines(&body).filter(|line| !line.is_empty()) {
             out.extend_from_slice(b"    ");
             out.extend_from_slice(line);
             out.push(b'\n');

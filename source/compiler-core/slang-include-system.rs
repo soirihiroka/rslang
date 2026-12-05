@@ -5,8 +5,9 @@
 
 use std::sync::Arc;
 
-use crate::source_loc::{
-    PathInfo, PathKind, SourceFileRef, SourceManager, blob_string_bytes, c_string_prefix,
+use crate::{
+    source_loc::{PathInfo, PathKind, SourceFileRef, SourceManager, c_string_prefix},
+    string_util::get_slice,
 };
 
 pub type Blob = Arc<[u8]>;
@@ -239,7 +240,7 @@ impl<'a> IncludeSystem<'a> {
 }
 
 fn decoded_blob(blob: &Option<Blob>) -> &[u8] {
-    blob.as_deref().map_or(b"", blob_string_bytes)
+    get_slice(blob.as_deref()).unwrap_or_default()
 }
 
 fn is_absolute(path: &[u8]) -> bool {

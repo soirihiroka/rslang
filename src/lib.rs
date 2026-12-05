@@ -111,6 +111,9 @@ pub mod string_escape_util;
 #[path = "../source/core/slang-string-slice-pool.rs"]
 pub mod string_slice_pool;
 
+#[path = "../source/core/slang-string-util.rs"]
+pub mod string_util;
+
 #[path = "../source/core/slang-text-io.rs"]
 pub mod text_io;
 

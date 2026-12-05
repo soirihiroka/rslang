@@ -14,6 +14,7 @@ use crate::{
     include_system::{FAIL, OK, SlangResult},
     name_value::split_delimited,
     rich_diagnostics::{DiagnosticValue, definitions, emit_generated},
+    string_util::parse_int,
 };
 
 pub fn diagnostics_lookup() -> &'static DiagnosticsLookup<'static> {
@@ -35,31 +36,6 @@ pub fn diagnostics_lookup() -> &'static DiagnosticsLookup<'static> {
 
 pub fn find_diagnostic_by_name(name: &[u8]) -> Option<&'static DiagnosticInfo> {
     diagnostics_lookup().by_name(name)
-}
-
-fn diagnostic_number(identifier: &[u8]) -> Option<isize> {
-    let (negative, digits) = identifier
-        .strip_prefix(b"-")
-        .map_or((false, identifier), |v| (true, v));
-    let (radix, digits) = digits
-        .strip_prefix(b"0x")
-        .or_else(|| digits.strip_prefix(b"0X"))
-        .map_or((10, digits), |hex| (16, hex));
-    if !digits.first().copied().is_some_and(|c| {
-        if radix == 16 {
-            char_util::is_hex_digit(c)
-        } else {
-            char_util::is_digit(c)
-        }
-    }) {
-        return None;
-    }
-    let magnitude = usize::from_str_radix(std::str::from_utf8(digits).ok()?, radix).ok()?;
-    if negative && magnitude == isize::MIN.unsigned_abs() {
-        return Some(isize::MIN);
-    }
-    let magnitude = isize::try_from(magnitude).ok()?;
-    Some(if negative { -magnitude } else { magnitude })
 }
 
 /// An absent output sink emits validation diagnostics on the target sink.
@@ -84,7 +60,7 @@ pub fn override_diagnostic(
         .copied()
         .is_some_and(|c| char_util::is_digit(c) || c == b'-')
     {
-        let Some(id) = diagnostic_number(identifier) else {
+        let Some(id) = parse_int(identifier) else {
             return diagnose_unknown(out.unwrap_or(sink));
         };
         (id as i32, lookup.by_id(id as i64))

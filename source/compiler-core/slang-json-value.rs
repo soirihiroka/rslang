@@ -12,6 +12,7 @@ use crate::{
     source_loc::{SourceLoc, SourceManager},
     string_escape_util::{EscapeStyle, append_unquoted},
     string_slice_pool::{Handle, StringSlicePool, Style},
+    string_util::{parse_double, parse_int64},
 };
 
 pub type JsonKey = Handle;
@@ -582,35 +583,6 @@ impl JsonContainer {
     }
 }
 
-fn parse_integer(bytes: &[u8]) -> Option<i64> {
-    let negative = bytes.first() == Some(&b'-');
-    let digits = match bytes.first() {
-        Some(b'-' | b'+') => &bytes[1..],
-        _ => bytes,
-    };
-    let hexadecimal = digits
-        .strip_prefix(b"0x")
-        .or_else(|| digits.strip_prefix(b"0X"));
-    let Some(hex_digits) = hexadecimal else {
-        return std::str::from_utf8(bytes).ok()?.parse().ok();
-    };
-    let magnitude = u64::from_str_radix(std::str::from_utf8(hex_digits).ok()?, 16).ok()?;
-    if negative && magnitude == 1 << 63 {
-        Some(i64::MIN)
-    } else {
-        let value = i64::try_from(magnitude).ok()?;
-        Some(if negative { -value } else { value })
-    }
-}
-
-fn parse_float(bytes: &[u8]) -> f64 {
-    let mut terminated = Vec::with_capacity(bytes.len() + 1);
-    terminated.extend_from_slice(bytes);
-    terminated.push(0);
-    // SAFETY: the temporary byte buffer is NUL terminated and not retained by atof.
-    unsafe { libc::atof(terminated.as_ptr().cast()) }
-}
-
 fn decode_quoted_string(bytes: &[u8]) -> Vec<u8> {
     let handler = EscapeStyle::Json.handler().expect("JSON escape handler");
     let mut decoded = Vec::new();
@@ -687,7 +659,9 @@ impl JsonContainer {
     pub fn as_integer(&self, value: &JsonValue) -> i64 {
         match value.data {
             Data::Lexeme(LexemeKind::Integer, _) => {
-                parse_integer(&self.get_lexeme(value)).expect("integer JSON lexeme")
+                let integer = parse_int64(&self.get_lexeme(value));
+                debug_assert!(integer.is_some(), "integer JSON lexeme");
+                integer.unwrap_or(0)
             }
             Data::Lexeme(LexemeKind::Float, _) => self.as_float(value) as i64,
             _ => value.as_integer(),
@@ -697,7 +671,7 @@ impl JsonContainer {
     pub fn as_float(&self, value: &JsonValue) -> f64 {
         match value.data {
             Data::Lexeme(LexemeKind::Integer, _) => self.as_integer(value) as f64,
-            Data::Lexeme(LexemeKind::Float, _) => parse_float(&self.get_lexeme(value)),
+            Data::Lexeme(LexemeKind::Float, _) => parse_double(&self.get_lexeme(value)),
             _ => value.as_float(),
         }
     }
@@ -1065,11 +1039,12 @@ impl JsonListener for JsonBuilder<'_> {
         };
         if self.flags & CONVERT_LEXEMES != 0 {
             match value_type {
-                JsonType::IntegerLexeme => self.add_integer_value(
-                    parse_integer(bytes).expect("integer JSON lexeme"),
-                    location,
-                ),
-                JsonType::FloatLexeme => self.add_float_value(parse_float(bytes), location),
+                JsonType::IntegerLexeme => {
+                    let integer = parse_int64(bytes);
+                    debug_assert!(integer.is_some(), "integer JSON lexeme");
+                    self.add_integer_value(integer.unwrap_or(-1), location);
+                }
+                JsonType::FloatLexeme => self.add_float_value(parse_double(bytes), location),
                 JsonType::StringLexeme => {
                     self.add_string_value(&decode_quoted_string(bytes), location)
                 }

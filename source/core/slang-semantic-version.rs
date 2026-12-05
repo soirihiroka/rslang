@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use crate::string_util::{parse_int, split_into_complete};
+
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SemanticVersion {
     pub major: u16,
@@ -70,28 +72,23 @@ impl SemanticVersion {
         out: &mut Self,
     ) -> Result<(), InvalidVersion> {
         out.reset();
-        if bytes.is_empty() {
+        let mut parts: [&[u8]; 3] = [&[]; 3];
+        let mut count = 0;
+        if !split_into_complete(bytes, separator, &mut parts, &mut count) || count == 0 {
             return Err(InvalidVersion);
         }
         let mut values = [0i32; 3];
-        for (index, chunk) in bytes.split_inclusive(|&byte| byte == separator).enumerate() {
-            let (value, terminated) = match chunk.strip_suffix(&[separator]) {
-                Some(value) => (value, true),
-                None => (chunk, false),
-            };
-            if index >= values.len() || (index == 2 && terminated) {
-                return Err(InvalidVersion);
-            }
-            let number = parse_version_number(value).ok_or(InvalidVersion)?;
+        for (index, part) in parts[..count].iter().enumerate() {
+            let number = parse_int(part).ok_or(InvalidVersion)?;
             let max = if index == 2 {
-                i32::MAX
+                i32::MAX as isize
             } else {
-                u16::MAX.into()
+                u16::MAX as isize
             };
             if !(0..=max).contains(&number) {
                 return Err(InvalidVersion);
             }
-            values[index] = number;
+            values[index] = number as i32;
         }
         *out = Self::new(values[0], values[1], values[2]);
         Ok(())
@@ -108,26 +105,6 @@ impl SemanticVersion {
     pub const fn is_backwards_compatible_with(self, other: Self) -> bool {
         self.major == other.major && self.minor >= other.minor
     }
-}
-
-fn parse_version_number(bytes: &[u8]) -> Option<i32> {
-    let (negative, digits) = match bytes.first() {
-        Some(b'+') => (false, &bytes[1..]),
-        Some(b'-') => (true, &bytes[1..]),
-        _ => (false, bytes),
-    };
-    let (base, digits) = digits
-        .strip_prefix(b"0x")
-        .or_else(|| digits.strip_prefix(b"0X"))
-        .map_or((10, digits), |hex| (16, hex));
-    if digits
-        .first()
-        .is_some_and(|byte| matches!(byte, b'+' | b'-'))
-    {
-        return None;
-    }
-    let number = i32::from_str_radix(std::str::from_utf8(digits).ok()?, base).ok()?;
-    Some(if negative { -number } else { number })
 }
 
 impl fmt::Display for SemanticVersion {

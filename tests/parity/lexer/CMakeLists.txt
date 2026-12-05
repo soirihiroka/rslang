@@ -11,6 +11,7 @@ add_executable(
     primitive-types.cpp
     slang-lexer.cpp
     string-escape.cpp
+    string-util.cpp
     type-text.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-base-type-info.cpp
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
@@ -26,6 +27,8 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-bom.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-set-contents.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-escape.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-util.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string.cpp
 )
 target_compile_features(rslang-lexer-probe PRIVATE cxx_std_20)
 target_include_directories(rslang-lexer-probe PRIVATE ${slang_SOURCE_DIR}/tools)

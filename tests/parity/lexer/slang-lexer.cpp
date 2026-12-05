@@ -171,6 +171,7 @@ void printCommandCatalogCases();
 int printCommandLineCases();
 int printPerfectHashCases();
 int printPrimitiveTypes();
+void printStringUtilityCases();
 
 int main(int argc, char** argv)
 {
@@ -205,6 +206,11 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "string-escape")
     {
         writeStringEscapeCases();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "string-util")
+    {
+        printStringUtilityCases();
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "json")

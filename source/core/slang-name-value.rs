@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // Ported from source/core/slang-name-value.{h,cpp} at 3024065830519bee5e45a13599ee5a6051edd90b.
 
+pub(crate) use crate::string_util::split as split_delimited;
+
 pub type ValueInt = i32;
 
 // Empty slices also represent null C string pointers in the upstream entries.
@@ -113,13 +115,6 @@ pub fn get_names<'a>(kind: NameKind, options: &[impl NameEntry<'a>]) -> Vec<&'a 
 
 pub(crate) fn split_names(names: &[u8]) -> impl Iterator<Item = &[u8]> {
     split_delimited(c_string_prefix(names), b',')
-}
-
-/// A trailing separator terminates the last field. Leading and internal empty fields count.
-pub(crate) fn split_delimited(bytes: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
-    bytes
-        .split_inclusive(move |&byte| byte == separator)
-        .map(move |field| field.strip_suffix(&[separator]).unwrap_or(field))
 }
 
 fn c_string_prefix(bytes: &[u8]) -> &[u8] {

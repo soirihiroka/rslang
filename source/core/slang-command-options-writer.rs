@@ -7,10 +7,11 @@
 use std::{collections::HashMap, io::Write};
 
 use crate::{
-    char_util::{is_horizontal_whitespace, is_vertical_whitespace, is_whitespace, to_lower},
+    char_util::{is_horizontal_whitespace, is_vertical_whitespace, to_lower},
     command_options::{CategoryKind, CommandOptions, LookupKind, NameKey},
     name_value::{NamesDescriptionValue, split_delimited},
     string_slice_pool::{Handle, StringSlicePool, Style as PoolStyle},
+    string_util::{join, lines, split_on_whitespace},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,22 +64,6 @@ pub struct CommandOptionsWriter {
     link_map: HashMap<NameKey, Handle>,
 }
 
-fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut remaining = Some(text);
-    std::iter::from_fn(move || {
-        let text = remaining.take()?;
-        if let Some(end) = text.iter().position(|&byte| is_vertical_whitespace(byte)) {
-            let pair = text
-                .get(end + 1)
-                .is_some_and(|&next| (text[end] ^ next) == (b'\r' ^ b'\n'));
-            remaining = Some(&text[end + 1 + usize::from(pair)..]);
-            Some(&text[..end])
-        } else {
-            Some(text)
-        }
-    })
-}
-
 fn escape_markdown(out: &mut Vec<u8>, text: &[u8]) {
     for &byte in text {
         match byte {
@@ -89,15 +74,6 @@ fn escape_markdown(out: &mut Vec<u8>, text: &[u8]) {
             b']' => out.extend_from_slice(b"\\]"),
             _ => out.push(byte),
         }
-    }
-}
-
-fn join(out: &mut Vec<u8>, words: impl IntoIterator<Item = impl AsRef<[u8]>>, delimiter: &[u8]) {
-    for (index, word) in words.into_iter().enumerate() {
-        if index > 0 {
-            out.extend_from_slice(delimiter);
-        }
-        out.extend_from_slice(word.as_ref());
     }
 }
 
@@ -251,10 +227,7 @@ impl CommandOptionsWriter {
     }
 
     fn append_paragraph(&mut self, options: &CommandOptions, text: &[u8], links: bool) {
-        for word in text
-            .split(|&byte| is_whitespace(byte))
-            .filter(|word| !word.is_empty())
-        {
+        for word in split_on_whitespace(text) {
             if links {
                 self.append_linkable_word(options, word);
             } else {

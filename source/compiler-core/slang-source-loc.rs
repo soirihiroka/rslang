@@ -15,6 +15,7 @@ use crate::char_encode::{Encoding, code_point_count};
 use crate::source_map::SourceMap;
 use crate::string_escape_util::append_cpp_quoted;
 use crate::string_slice_pool::{Handle, StringSlicePool, Style};
+use crate::string_util::{create_string_blob, get_string, lines};
 
 /// A byte location in Slang's combined source space. Zero is invalid.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -174,10 +175,6 @@ impl PathInfo {
 
 pub(crate) fn c_string_prefix(bytes: &[u8]) -> &[u8] {
     bytes.split(|&byte| byte == 0).next().unwrap_or_default()
-}
-
-pub(crate) fn blob_string_bytes(blob: &[u8]) -> &[u8] {
-    blob.strip_suffix(&[0]).unwrap_or(blob)
 }
 
 impl PartialEq for PathInfo {
@@ -363,21 +360,9 @@ impl SourceFile {
                 return Vec::new();
             }
             let bytes = self.content();
-            let mut offsets = vec![0];
-            let mut cursor = 0;
-            while let Some(&byte) = bytes.get(cursor) {
-                cursor += 1;
-                if matches!(byte, b'\n' | b'\r') {
-                    if bytes
-                        .get(cursor)
-                        .is_some_and(|&next| byte ^ next == b'\r' ^ b'\n')
-                    {
-                        cursor += 1;
-                    }
-                    offsets.push(cursor as u32);
-                }
-            }
-            offsets
+            lines(bytes)
+                .map(|line| (line.as_ptr() as usize - bytes.as_ptr() as usize) as u32)
+                .collect()
         })
     }
 
@@ -526,7 +511,7 @@ impl SourceManager {
     pub(crate) fn resolve_verbose_path(&self, path: &[u8]) -> Vec<u8> {
         self.display_path_resolver()
             .and_then(|resolve| resolve(c_string_prefix(path)))
-            .map(|bytes| blob_string_bytes(&bytes).to_vec())
+            .map(|bytes| get_string(Some(&bytes)))
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| path.to_vec())
     }
@@ -592,7 +577,7 @@ impl SourceManager {
     }
 
     pub fn create_source_file_with_string(&self, path: PathInfo, bytes: &[u8]) -> SourceFileRef {
-        self.create_source_file_with_blob(path, Arc::from(bytes))
+        self.create_source_file_with_blob(path, create_string_blob(bytes))
     }
 
     pub fn create_source_file_with_blob(&self, path: PathInfo, blob: Arc<[u8]>) -> SourceFileRef {

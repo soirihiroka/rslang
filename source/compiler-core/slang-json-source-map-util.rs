@@ -19,6 +19,7 @@ use crate::{
     source_loc::{PathInfo, SourceLoc, SourceManager},
     source_map::{Entry, SourceMap},
     string_slice_pool::Handle,
+    string_util::split,
 };
 
 struct SourceMapFields {
@@ -112,12 +113,6 @@ fn encode_delta(delta: isize, out: &mut Vec<u8>) {
     }
 }
 
-fn split_mappings(bytes: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
-    bytes
-        .split_inclusive(move |&byte| byte == separator)
-        .map(move |chunk| chunk.strip_suffix(&[separator]).unwrap_or(chunk))
-}
-
 fn apply_delta(position: &mut isize, segment: &mut &[u8]) -> Conversion {
     let delta = decode_delta(segment)?;
     *position = position
@@ -129,13 +124,11 @@ fn apply_delta(position: &mut isize, segment: &mut &[u8]) -> Conversion {
 
 fn decode_mappings(bytes: &[u8], output: &mut SourceMap) -> Conversion {
     let mut entry = Entry::default();
-    output
-        .line_starts
-        .resize(split_mappings(bytes, b';').count() + 1, 0);
-    for (line_index, line) in split_mappings(bytes, b';').enumerate() {
+    output.line_starts.resize(split(bytes, b';').count() + 1, 0);
+    for (line_index, line) in split(bytes, b';').enumerate() {
         output.line_starts[line_index] = output.line_entries.len();
         entry.generated_column = 0;
-        for mut segment in split_mappings(line, b',') {
+        for mut segment in split(line, b',') {
             apply_delta(&mut entry.generated_column, &mut segment)?;
             if !segment.is_empty() {
                 apply_delta(&mut entry.source_file_index, &mut segment)?;
