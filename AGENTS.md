@@ -11,6 +11,16 @@
 - Use GitHub Actions for all builds and tests. Run a local build or test only if the user explicitly requests it.
 - Verify the workflow for the exact commit with `gh run list --commit <sha>` and `gh run watch <run-id> --exit-status`. Inspect failures with `gh run view <run-id> --log-failed`.
 
+## Required adversarial review
+
+- Before submitting a change, have an independent review agent challenge the diff. Ask it to look for upstream behavior mismatches, missed edge cases, missing parity checks, duplicated logic, and unnecessary code.
+- Fix actionable findings and ask the reviewer to recheck the fixes. Record the review outcome in `LOCAL.md` and include unresolved findings in the submission.
+
+## Local coordination
+
+- Create an ignored root `LOCAL.md` if it is missing. Read the first 25 and last 30 lines at task start and before editing shared files.
+- Append UTC-dated ownership, progress, requests, review outcomes, and handoffs. Preserve other agents' entries and check for pending requests before finishing.
+
 ## Git commits
 
 - Use UTC for both the Git author and committer timestamps on every commit. Set both explicitly when creating a commit, including an amend, and verify that both stored offsets are `+0000`.
