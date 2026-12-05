@@ -84,6 +84,9 @@ pub mod diagnostics;
 #[path = "../source/core/slang-file-system.rs"]
 pub mod file_system;
 
+#[path = "../source/slang/serialization/slang-fossil.rs"]
+pub mod fossil;
+
 #[path = "../source/slang/slang-hlsl-to-vulkan-layout-options.rs"]
 pub mod hlsl_to_vulkan_layout_options;
 

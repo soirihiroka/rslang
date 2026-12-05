@@ -71,13 +71,16 @@ target_link_libraries(
 add_executable(
     rslang-serialization-probe
     blob-builder.cpp
+    fossil.cpp
     serialization-source-loc.cpp
     serialization-types.cpp
+    ${slang_SOURCE_DIR}/source/slang/serialization/slang-fossil.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-types.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-ir-types.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-source-loc.cpp
 )
 target_compile_features(rslang-serialization-probe PRIVATE cxx_std_20)
+target_compile_definitions(rslang-serialization-probe PRIVATE SLANG_ENABLE_VALIDATION_FOSSIL=1)
 target_link_libraries(
     rslang-serialization-probe
     PRIVATE compiler-core core slang-fiddle-output slang-capability-defs SPIRV-Headers::SPIRV-Headers

@@ -267,6 +267,7 @@ static void writeIrRecords()
 
 int writeSourceLocations();
 int writeBlobBuilder();
+int readFossilFixture();
 
 int main(int argc, char* argv[])
 {
@@ -274,6 +275,8 @@ int main(int argc, char* argv[])
         return writeSourceLocations();
     if (argc == 2 && std::strcmp(argv[1], "blob-builder") == 0)
         return writeBlobBuilder();
+    if (argc == 2 && std::strcmp(argv[1], "fossil") == 0)
+        return readFossilFixture();
     writeTags();
     writeStringTable();
     writeRiffArrays();
