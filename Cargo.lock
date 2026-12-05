@@ -79,6 +79,7 @@ name = "rslang"
 version = "0.1.0"
 dependencies = [
  "fast-float2",
+ "libc",
  "libm",
  "sha1",
 ]

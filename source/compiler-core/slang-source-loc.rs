@@ -488,14 +488,8 @@ impl SourceFile {
     }
 
     pub fn verbose_path(&self) -> Vec<u8> {
-        let manager = self.source_manager();
-        let path = self.path.found_path.as_slice();
-        manager
-            .display_path_resolver()
-            .and_then(|resolve| resolve(c_string_prefix(path)))
-            .map(|bytes| blob_string_bytes(&bytes).to_vec())
-            .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| path.to_vec())
+        self.source_manager()
+            .resolve_verbose_path(&self.path.found_path)
     }
 }
 
@@ -560,6 +554,14 @@ impl SourceManager {
 
     pub fn set_display_path_resolver(&self, resolver: Option<DisplayPathResolver>) {
         *self.0.display_path_resolver.write().unwrap() = resolver;
+    }
+
+    pub(crate) fn resolve_verbose_path(&self, path: &[u8]) -> Vec<u8> {
+        self.display_path_resolver()
+            .and_then(|resolve| resolve(c_string_prefix(path)))
+            .map(|bytes| blob_string_bytes(&bytes).to_vec())
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| path.to_vec())
     }
 
     pub fn reset(&self) {

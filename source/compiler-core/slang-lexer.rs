@@ -11,6 +11,10 @@ use crate::char_encode::{
     decode_utf8_point, encode_utf8_point, is_utf8_continuation_byte, is_utf8_leading_byte,
 };
 use crate::char_util::{hex_digit_value, is_alpha_or_digit, is_vertical_whitespace};
+use crate::core_diagnostics::lexer as catalog;
+use crate::diagnostic_sink::{
+    DiagnosticArg, DiagnosticInfo, DiagnosticSink, Emission, Severity, format_diagnostic_message,
+};
 use crate::name::NamePool;
 use crate::source_loc::{SourceFile, SourceLoc};
 use crate::token::{
@@ -25,6 +29,8 @@ enum CodePoint {
 }
 
 use CodePoint::{Byte, End, NonAscii};
+
+const MAX_LEX_ERROR_COUNT: i32 = 100;
 
 /// A token sequence with its EOF sentinel stored after the readable tokens.
 pub struct TokenList<'source> {
@@ -246,7 +252,7 @@ impl<'source, 'names> Lexer<'source, 'names> {
         if self.suppress_diagnostics && !matches!(kind, DiagnosticKind::InvalidUtf8(_)) {
             return;
         }
-        if self.error_count > 100 {
+        if self.error_count > MAX_LEX_ERROR_COUNT as usize {
             return;
         }
         self.error_count += usize::from(kind.is_error());
@@ -1383,79 +1389,80 @@ pub enum DiagnosticKind {
     OutOfRangeCodePoint(u32),
 }
 
-impl DiagnosticKind {
-    pub fn id(&self) -> u32 {
-        match self {
-            Self::IllegalCharacterPrint(_) | Self::IllegalCharacterHex(_) => 10000,
-            Self::IllegalCharacterLiteral => 10001,
-            Self::OctalLiteral => 10002,
-            Self::InvalidDigit { .. } => 10003,
-            Self::EndOfFileInLiteral => 10004,
-            Self::NewlineInLiteral => 10005,
-            Self::InvalidUtf8(_) => 10006,
-            Self::InvalidStringEscape(_) => 10007,
-            Self::InvalidUnicodeStringEscape { .. } => 10008,
-            Self::OutOfRangeCodeUnit(_) => 10009,
-            Self::QuoteCannotBeDelimiter => 10010,
-            Self::UnexpectedEndOfInput => 10011,
-            Self::IntegerTooLarge => 10012,
-            Self::OutOfRangeCodePoint(_) => 10013,
+impl Diagnostic {
+    pub fn emit(&self, sink: &mut DiagnosticSink) -> Emission {
+        if sink.error_count() > MAX_LEX_ERROR_COUNT {
+            return Ok(false);
         }
+        self.kind
+            .with_arguments(|args| sink.diagnose(&self.loc, self.kind.info(), args))
+    }
+}
+
+impl DiagnosticKind {
+    pub fn info(&self) -> &'static DiagnosticInfo {
+        match self {
+            Self::IllegalCharacterPrint(_) => &catalog::ILLEGAL_CHARACTER_PRINT,
+            Self::IllegalCharacterHex(_) => &catalog::ILLEGAL_CHARACTER_HEX,
+            Self::IllegalCharacterLiteral => &catalog::ILLEGAL_CHARACTER_LITERAL,
+            Self::OctalLiteral => &catalog::OCTAL_LITERAL,
+            Self::InvalidDigit { .. } => &catalog::INVALID_DIGIT_FOR_BASE,
+            Self::EndOfFileInLiteral => &catalog::END_OF_FILE_IN_LITERAL,
+            Self::NewlineInLiteral => &catalog::NEWLINE_IN_LITERAL,
+            Self::InvalidUtf8(_) => &catalog::INVALID_UTF8_BYTE_SEQUENCE,
+            Self::InvalidStringEscape(_) => &catalog::INVALID_STRING_ESCAPE,
+            Self::InvalidUnicodeStringEscape { .. } => &catalog::INVALID_UNICODE_STRING_ESCAPE,
+            Self::OutOfRangeCodeUnit(_) => &catalog::OUT_OF_RANGE_CODE_UNIT,
+            Self::QuoteCannotBeDelimiter => &catalog::QUOTE_CANNOT_BE_DELIMITER,
+            Self::UnexpectedEndOfInput => &catalog::UNEXPECTED_END_OF_INPUT,
+            Self::IntegerTooLarge => &catalog::INTEGER_LITERAL_TOO_LARGE_FOR_ANY_TYPE,
+            Self::OutOfRangeCodePoint(_) => &catalog::OUT_OF_RANGE_CODE_POINT_FOR_UTF8,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.info().id as u32
     }
 
     pub fn is_error(&self) -> bool {
-        !matches!(self, Self::OctalLiteral)
+        self.info().severity >= Severity::ERROR
     }
 
     pub fn message_bytes(&self) -> Vec<u8> {
-        if let Self::InvalidStringEscape(bytes) = self {
-            let mut message = b"invalid string escape: '".to_vec();
-            message.extend_from_slice(bytes);
-            message.push(b'\'');
-            message
-        } else {
-            self.message().into_bytes()
-        }
+        self.with_arguments(|args| format_diagnostic_message(self.info().message_format, args))
     }
 
     pub fn message(&self) -> String {
+        String::from_utf8_lossy(&self.message_bytes()).into_owned()
+    }
+
+    fn with_arguments<T>(&self, format: impl FnOnce(&[DiagnosticArg<'_>]) -> T) -> T {
+        use DiagnosticArg::{Bytes, CStr, Unsigned};
         match self {
-            Self::IllegalCharacterPrint(byte) => format!("illegal character '{}'", char::from(*byte)),
-            Self::IllegalCharacterHex(byte) => format!("illegal character (0x{byte:X})"),
-            Self::IllegalCharacterLiteral => "illegal character literal".into(),
-            Self::OctalLiteral => "'0' prefix indicates octal literal".into(),
+            Self::IllegalCharacterPrint(byte) => format(&[CStr(&[*byte])]),
+            Self::IllegalCharacterHex(byte) => format(&[Bytes(format!("{byte:X}").as_bytes())]),
             Self::InvalidDigit { byte, base } => {
-                format!("invalid digit for base-{base} literal: '{}'", char::from(*byte))
+                format(&[CStr(&[*byte]), Unsigned(u64::from(*base))])
             }
-            Self::EndOfFileInLiteral => "end of file in literal".into(),
-            Self::NewlineInLiteral => "newline in literal".into(),
             Self::InvalidUtf8(bytes) => {
-                let mut message = String::from("invalid UTF-8 byte sequence:");
-                for byte in bytes {
-                    write!(message, " 0x{byte:02X}").unwrap();
+                let mut sequence = String::new();
+                for (index, byte) in bytes.iter().enumerate() {
+                    if index > 0 {
+                        sequence.push(' ');
+                    }
+                    write!(sequence, "0x{byte:02X}").unwrap();
                 }
-                message
+                format(&[Bytes(sequence.as_bytes())])
             }
-            Self::InvalidStringEscape(_) => String::from_utf8_lossy(&self.message_bytes()).into_owned(),
+            Self::InvalidStringEscape(bytes) => format(&[Bytes(bytes)]),
             Self::InvalidUnicodeStringEscape { escape, digits } => {
-                format!(
-                    "invalid string escape: \\{} must be followed by {digits} hex digits",
-                    char::from(*escape)
-                )
+                format(&[CStr(&[*escape]), Unsigned(*digits as u64)])
             }
-            Self::OutOfRangeCodeUnit(point) => {
-                format!("invalid string escape: code unit {point} (0x{point:X}) is out of range")
-            }
-            Self::QuoteCannotBeDelimiter => {
-                "'\"' encountered before '(' in raw string literal. '\"' cannot be a part of a delimiter.".into()
-            }
-            Self::UnexpectedEndOfInput => "unexpected end of input".into(),
-            Self::IntegerTooLarge => {
-                "integer literal is too large to be represented in any integer type".into()
-            }
-            Self::OutOfRangeCodePoint(point) => {
-                format!("invalid string escape: Unicode code point {point} (0x{point:X}) cannot be encoded as UTF-8")
-            }
+            Self::OutOfRangeCodeUnit(point) | Self::OutOfRangeCodePoint(point) => format(&[
+                Unsigned(u64::from(*point)),
+                Bytes(format!("{point:X}").as_bytes()),
+            ]),
+            _ => format(&[]),
         }
     }
 }
