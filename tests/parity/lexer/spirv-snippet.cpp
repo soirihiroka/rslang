@@ -28,8 +28,7 @@ static void writeHex(UnownedStringSlice bytes)
 
 static void writeTokens(const String& source)
 {
-    using namespace Misc;
-    for (const Token& token : TokenizeText("snippet.txt", source))
+    for (const Misc::Token& token : Misc::TokenizeText("snippet.txt", source))
     {
         const auto& position = token.Position;
         std::cout << int(token.Type) << '\t' << token.flags << '\t' << position.Line << '\t'
