@@ -255,7 +255,9 @@ public:
     VirtualFileArtifact(ArtifactDesc desc, const char* path)
         : Artifact(desc)
         , representation(
-              ExtFileArtifactRepresentation::create(path, OSFileSystem::getExtSingleton()))
+              ExtFileArtifactRepresentation::create(
+                  UnownedStringSlice(path),
+                  OSFileSystem::getExtSingleton()))
     {
     }
 
