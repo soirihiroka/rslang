@@ -72,6 +72,9 @@ pub mod json_value;
 #[path = "../source/compiler-core/slang-lexer.rs"]
 pub mod lexer;
 
+#[path = "../source/slang/slang-markdown.rs"]
+pub mod markdown;
+
 #[path = "../source/compiler-core/slang-name.rs"]
 pub mod name;
 

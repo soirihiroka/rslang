@@ -89,3 +89,11 @@ target_link_libraries(
     PRIVATE compiler-core core slang-fiddle-output slang-capability-defs slang-capability-lookup
             SPIRV-Headers::SPIRV-Headers
 )
+
+add_executable(
+    rslang-markdown-probe
+    markdown.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-markdown.cpp
+)
+target_compile_features(rslang-markdown-probe PRIVATE cxx_std_20)
+target_link_libraries(rslang-markdown-probe PRIVATE core libcmark-gfm)

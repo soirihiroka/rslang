@@ -4,7 +4,7 @@ rslang aims to port the [Slang shader compiler](https://github.com/shader-slang/
 
 The compatibility reference is [Slang commit `3024065830519bee5e45a13599ee5a6051edd90b`](https://github.com/shader-slang/slang/commit/3024065830519bee5e45a13599ee5a6051edd90b) on upstream's default branch, `master`.
 
-The Rust port follows the upstream `source/` layout. The port currently covers character encoding and classification, string escaping and utilities, text streams, perfect-hash lookup generation, bit encoding, shared primitive types, integer sets, semantic versions, name interning and normalization, source maps and source locations, JSON parsing and native value conversion, the lexer and its literal-value readers, include resolution and loading, diagnostic catalogs, sinks, renderers and warning overrides, preprocessing, capability and target-profile selection, artifact descriptions and output naming, command-line argument handling, command option catalogs and help rendering, compiler option sets, HLSL-to-Vulkan binding shifts, and the tables for language versions, targets, and compiler options. GitHub Actions compares these components directly with the pinned C++ implementation.
+The Rust port follows the upstream `source/` layout. The port currently covers character encoding and classification, string escaping and utilities, text streams, perfect-hash lookup generation, bit encoding, shared primitive types, integer sets, semantic versions, name interning and normalization, source maps and source locations, JSON parsing and native value conversion, the lexer and its literal-value readers, include resolution and loading, diagnostic catalogs, sinks, renderers and warning overrides, preprocessing, capability and target-profile selection, artifact descriptions and output naming, command-line argument handling, literate Markdown extraction, command option catalogs and help rendering, compiler option sets, HLSL-to-Vulkan binding shifts, and the tables for language versions, targets, and compiler options. GitHub Actions compares these components directly with the pinned C++ implementation.
 
 Still to port are Slang parsing and semantic checking, IR and optimizations, code generation for all targets, standard modules, reflection, the public API and CLI, and tooling. The upstream compiler test suite remains a parity milestone.
 
@@ -13,6 +13,8 @@ Use [generate-capability-tables.py](tools/generate-capability-tables.py) with th
 Use [generate-artifact-descriptors.py](tools/generate-artifact-descriptors.py) with the pinned checkout to regenerate public compile target IDs and the artifact kind, payload, and style hierarchies.
 
 Run [generate-rich-diagnostics.lua](tools/generate-rich-diagnostics.lua) with Lua from the pinned upstream checkout to regenerate the catalog block in [slang-rich-diagnostics.rs](source/slang/slang-rich-diagnostics.rs).
+
+Literate Slang uses the same cmark-gfm revision as the pinned Slang compiler. Initialize it with `git submodule update --init` when cloning without submodules. Cargo builds the dependency with CMake and a C/C++ toolchain.
 
 [GitHub Actions](https://github.com/soirihiroka/rslang/actions) builds and tests the repository. See [AGENTS.md](AGENTS.md) for the build and commit workflow.
 

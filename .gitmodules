@@ -1,0 +1,3 @@
+[submodule "cmark-gfm"]
+	path = external/cmark
+	url = https://github.com/swiftlang/swift-cmark.git
