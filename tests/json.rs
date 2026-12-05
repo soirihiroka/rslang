@@ -283,7 +283,8 @@ fn matches_pinned_json_and_source_maps() {
             [0,-0, 20,"escaped\n\uD800", "unknown\q"]"#),
         ('l', b"/*the rest of this line*/ null\r\n123"),
         ('l', b"  // previous scan starts in whitespace\n true"),
-        ('l', b"123\0trailing"),
+        // The odd byte length prevents Slang's BOM-less UTF-16 heuristic.
+        ('l', b"123\0trailing!"),
         ('l', br#""bad\u13x5""#),
         ('l', b"2.e+9"),
         ('l', b"-18e+"),
@@ -315,6 +316,7 @@ fn matches_pinned_json_and_source_maps() {
         ('a', br#"[-5,"at\u00e9"]"#),
     ];
     let probe = env::var_os("SLANG_LEXER_PROBE").expect("native probe");
+    let mut failures = Vec::new();
     for &(mode, bytes) in cases {
         let mut native = Command::new(&probe)
             .arg("json")
@@ -330,21 +332,23 @@ fn matches_pinned_json_and_source_maps() {
         };
         writeln!(native.stdin.take().unwrap(), "{mode} {input}").unwrap();
         let native = native.wait_with_output().unwrap();
-        assert!(
-            native.status.success(),
-            "{mode} {input}: {}: {}",
-            native.status,
-            String::from_utf8_lossy(&native.stderr)
-        );
+        if !native.status.success() {
+            failures.push(format!(
+                "operation {mode}, input {input}: native probe {}: {}",
+                native.status,
+                String::from_utf8_lossy(&native.stderr)
+            ));
+            continue;
+        }
         let rust = rust_result(mode, bytes);
         let native = String::from_utf8(native.stdout).unwrap();
-        assert_eq!(
-            rust,
-            native,
-            "operation {mode}, input {}",
-            String::from_utf8_lossy(bytes)
-        );
+        if rust != native {
+            failures.push(format!(
+                "operation {mode}, input {input}\nRust: {rust:?}\nSlang: {native:?}"
+            ));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
