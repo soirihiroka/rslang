@@ -9,9 +9,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock, RwLock, Weak},
 };
 
-use sha1::{Digest, Sha1};
-
 use crate::char_encode::{Encoding, code_point_count};
+use crate::crypto::Sha1;
 use crate::source_map::SourceMap;
 use crate::string_escape_util::append_cpp_quoted;
 use crate::string_slice_pool::{Handle, StringSlicePool, Style};
@@ -344,7 +343,7 @@ impl SourceFile {
     pub fn digest(&self) -> [u8; 20] {
         *self
             .digest
-            .get_or_init(|| Sha1::digest(self.content()).into())
+            .get_or_init(|| *Sha1::compute(self.content()).as_bytes())
     }
 
     pub fn set_line_break_offsets(&mut self, offsets: &[u32]) {

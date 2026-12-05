@@ -45,6 +45,9 @@ pub mod char_encode;
 #[path = "../source/core/slang-char-util.rs"]
 pub mod char_util;
 
+#[path = "../source/core/slang-crypto.rs"]
+pub mod crypto;
+
 #[path = "../source/core/slang-command-line.rs"]
 pub mod command_line;
 
@@ -137,6 +140,9 @@ pub mod perfect_hash;
 
 #[path = "../source/compiler-core/slang-perfect-hash-codegen.rs"]
 pub mod perfect_hash_codegen;
+
+#[path = "../source/core/slang-persistent-cache.rs"]
+pub mod persistent_cache;
 
 #[path = "../source/core/slang-platform.rs"]
 pub mod platform;

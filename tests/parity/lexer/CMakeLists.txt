@@ -29,6 +29,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-line-args.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-options-writer.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-compression.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-crypto.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-diagnostic-warning-level.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-file-system.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-io.cpp
@@ -38,6 +39,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-name-convention.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-offset-container.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-path.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-persistent-cache.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-riff.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-map.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-semantic-version.cpp
@@ -124,6 +126,7 @@ add_library(
     com-compression.cpp
     com-file-system.cpp
     com-shared-library.cpp
+    persistent-cache.cpp
     repro-validator.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-repro-validator.cpp
 )

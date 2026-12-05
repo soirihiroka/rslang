@@ -65,14 +65,18 @@ impl ComPtr<SlangBlob> {
     }
 
     /// Borrows the buffer for the lifetime of this reference to the blob.
-    /// A null buffer is represented by None even when the reported size is zero.
+    /// Returns None for a null buffer or a size outside Rust's slice range.
     pub fn buffer(&self) -> Option<&[u8]> {
         let pointer = self.buffer_pointer();
         if pointer.is_null() {
             return None;
         }
+        let size = self.buffer_size();
+        if size > isize::MAX as usize {
+            return None;
+        }
         // The blob's ABI contract keeps this buffer readable while retained.
-        Some(unsafe { slice::from_raw_parts(pointer, self.buffer_size()) })
+        Some(unsafe { slice::from_raw_parts(pointer, size) })
     }
 }
 

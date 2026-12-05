@@ -10,7 +10,7 @@ fast-float2 = "0.2"
 indexmap = "2"
 libc = "0.2"
 libm = "0.2"
-sha1 = "0.10.7"
+sha1 = { version = "0.10.7", features = ["compress"] }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = [

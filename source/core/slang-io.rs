@@ -1206,6 +1206,15 @@ impl<'a> LockFileGuard<'a> {
         file.lock(kind);
         Self(file)
     }
+
+    pub fn try_new(file: &'a LockFile, kind: LockType) -> Result<Self, SlangResult> {
+        let status = file.lock(kind);
+        if status < 0 {
+            Err(status)
+        } else {
+            Ok(Self(file))
+        }
+    }
 }
 
 impl Drop for LockFileGuard<'_> {

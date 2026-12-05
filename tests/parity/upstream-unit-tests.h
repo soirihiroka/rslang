@@ -2,6 +2,7 @@
 
 #include "unit-test/slang-unit-test.h"
 
+#include <atomic>
 #include <iostream>
 
 extern "C" IUnitTestModule* slangUnitTestGetModule();
@@ -9,7 +10,7 @@ extern "C" IUnitTestModule* slangUnitTestGetModule();
 class ProbeTestReporter : public ITestReporter
 {
 public:
-    bool passed = true;
+    std::atomic<bool> passed{true};
 
     SLANG_NO_THROW void SLANG_MCALL startTest(const char* name) override { std::cout << name << '\n'; }
     SLANG_NO_THROW void SLANG_MCALL endTest() override {}
@@ -17,7 +18,8 @@ public:
     SLANG_NO_THROW void SLANG_MCALL message(TestMessageType type, const char* message) override
     {
         std::cerr << message << '\n';
-        passed &= type == TestMessageType::Info;
+        if (type != TestMessageType::Info)
+            passed.store(false, std::memory_order_relaxed);
     }
     SLANG_NO_THROW void SLANG_MCALL addResult(TestResult result) override
     {
@@ -26,7 +28,8 @@ public:
             std::cout << "  skipped" << '\n';
             return;
         }
-        passed &= result == TestResult::Pass;
+        if (result != TestResult::Pass)
+            passed.store(false, std::memory_order_relaxed);
     }
     SLANG_NO_THROW void SLANG_MCALL
     addResultWithLocation(TestResult result, const char* text, const char* file, int line) override
@@ -58,5 +61,5 @@ inline int runUpstreamUnitTests()
         reporter.endTest();
     }
     module->setTestReporter(nullptr);
-    return reporter.passed ? 0 : 1;
+    return reporter.passed.load(std::memory_order_relaxed) ? 0 : 1;
 }
