@@ -1,1 +1,7 @@
 //! Rust port of the Slang shader compiler.
+
+#[path = "../source/core/slang-char-util.rs"]
+pub mod char_util;
+
+#[path = "../source/compiler-core/slang-token.rs"]
+pub mod token;

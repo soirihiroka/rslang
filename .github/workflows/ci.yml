@@ -15,3 +15,22 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
       - run: cargo +stable test --locked
+      - uses: actions/checkout@v7
+        with:
+          repository: shader-slang/slang
+          ref: 3024065830519bee5e45a13599ee5a6051edd90b
+          path: upstream-slang
+          persist-credentials: false
+      - name: Compare lexer foundations with Slang
+        run: |
+          git -C upstream-slang submodule update --init --depth 1 -- external/unordered_dense
+          c++ -std=c++20 -O2 \
+            -I upstream-slang/include \
+            -I upstream-slang/source \
+            -I upstream-slang/external/unordered_dense/include \
+            tests/parity/slang-lexer-foundations.cpp \
+            upstream-slang/source/core/slang-char-util.cpp \
+            upstream-slang/source/compiler-core/slang-token.cpp \
+            -o "$RUNNER_TEMP/slang-lexer-foundations"
+          SLANG_LEXER_FOUNDATIONS="$RUNNER_TEMP/slang-lexer-foundations" \
+            cargo +stable test --locked --test lexer_foundations -- --ignored

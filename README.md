@@ -2,7 +2,11 @@
 
 rslang aims to port the [Slang shader compiler](https://github.com/shader-slang/slang) to Rust with 1:1 feature parity. That includes the Slang language and standard library, HLSL compatibility, shader targets, optimization, reflection, and the public compiler interfaces and tooling.
 
-The initial compatibility reference is [Slang v2026.17](https://github.com/shader-slang/slang/releases/tag/v2026.17). This repository currently contains the project setup and CI workflow. As features land, compare their behavior with the reference release and use its test suite to verify compatibility.
+The compatibility reference is [Slang commit `3024065830519bee5e45a13599ee5a6051edd90b`](https://github.com/shader-slang/slang/commit/3024065830519bee5e45a13599ee5a6051edd90b) on upstream's default branch, `master`.
+
+The Rust port follows the upstream `source/` layout. The port currently covers ASCII byte classification and conversion, plus token kinds, descriptions, and flags. GitHub Actions compares these primitives directly with the pinned C++ implementation.
+
+Still to port are token storage and source locations, lexing and preprocessing, parsing and semantic checking, IR and optimizations, code generation for all targets, standard modules, reflection, the public API and CLI, and tooling. The upstream compiler test suite remains a parity milestone.
 
 [GitHub Actions](https://github.com/soirihiroka/rslang/actions) builds and tests the repository. See [AGENTS.md](AGENTS.md) for the build and commit workflow.
 
