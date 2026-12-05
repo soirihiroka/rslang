@@ -27,10 +27,15 @@ jobs:
           c++ -std=c++20 -O2 \
             -I upstream-slang/include \
             -I upstream-slang/source \
+            -I upstream-slang/tools \
             -I upstream-slang/external/unordered_dense/include \
             tests/parity/slang-lexer-foundations.cpp \
+            upstream-slang/source/core/slang-char-encode.cpp \
             upstream-slang/source/core/slang-char-util.cpp \
             upstream-slang/source/compiler-core/slang-token.cpp \
+            upstream-slang/tools/unit-test/slang-unit-test.cpp \
+            upstream-slang/tools/slang-unit-test/unit-test-utf8-decode.cpp \
             -o "$RUNNER_TEMP/slang-lexer-foundations"
+          "$RUNNER_TEMP/slang-lexer-foundations" upstream-unit-tests
           SLANG_LEXER_FOUNDATIONS="$RUNNER_TEMP/slang-lexer-foundations" \
-            cargo +stable test --locked --test lexer_foundations -- --ignored
+            cargo +stable test --locked --test lexer_foundations --test char_encode -- --ignored

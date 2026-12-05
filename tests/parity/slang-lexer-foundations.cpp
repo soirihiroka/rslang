@@ -1,7 +1,66 @@
 #include "compiler-core/slang-token.h"
+#include "core/slang-char-encode.h"
 #include "core/slang-char-util.h"
+#include "unit-test/slang-unit-test.h"
 
+#include <array>
+#include <cassert>
+#include <cstring>
 #include <iostream>
+#include <string>
+#include <string_view>
+
+extern "C" IUnitTestModule* slangUnitTestGetModule();
+
+class ProbeTestReporter : public ITestReporter
+{
+public:
+    bool passed = true;
+
+    SLANG_NO_THROW void SLANG_MCALL startTest(const char* name) override { std::cout << name << '\n'; }
+    SLANG_NO_THROW void SLANG_MCALL endTest() override {}
+    SLANG_NO_THROW void SLANG_MCALL addExecutionTime(double) override {}
+    SLANG_NO_THROW void SLANG_MCALL message(TestMessageType type, const char* message) override
+    {
+        std::cerr << message << '\n';
+        passed &= type == TestMessageType::Info;
+    }
+    SLANG_NO_THROW void SLANG_MCALL addResult(TestResult result) override
+    {
+        passed &= result == TestResult::Pass;
+    }
+    SLANG_NO_THROW void SLANG_MCALL
+    addResultWithLocation(TestResult result, const char* text, const char* file, int line) override
+    {
+        if (result != TestResult::Pass)
+            std::cerr << file << ':' << line << ": " << text << '\n';
+        addResult(result);
+    }
+    SLANG_NO_THROW void SLANG_MCALL
+    addResultWithLocation(bool result, const char* text, const char* file, int line) override
+    {
+        addResultWithLocation(result ? TestResult::Pass : TestResult::Fail, text, file, line);
+    }
+};
+
+int runUpstreamUnitTests()
+{
+    auto* module = slangUnitTestGetModule();
+    if (!module->getTestCount())
+        return 1;
+
+    ProbeTestReporter reporter;
+    UnitTestContext context{};
+    module->setTestReporter(&reporter);
+    for (SlangInt i = 0; i < module->getTestCount(); ++i)
+    {
+        reporter.startTest(module->getTestName(i));
+        module->getTestFunc(i)(&context);
+        reporter.endTest();
+    }
+    module->setTestReporter(nullptr);
+    return reporter.passed ? 0 : 1;
+}
 
 template<typename First, typename... Rest>
 void writeRow(First first, Rest... rest)
@@ -11,11 +70,124 @@ void writeRow(First first, Rest... rest)
     std::cout << '\n';
 }
 
-int main()
+std::string hexBytes(const void* data, size_t length)
+{
+    constexpr std::string_view digits = "0123456789abcdef";
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    std::string text;
+    for (size_t i = 0; i < length; ++i)
+    {
+        text += digits[bytes[i] >> 4];
+        text += digits[bytes[i] & 0xf];
+    }
+    return text;
+}
+
+void writeEncodingRow(std::initializer_list<Slang::Byte> input)
+{
+    using namespace Slang;
+    // The upstream UTF-32 decoder reads through a Char32 pointer.
+    std::array<Char32, 2> aligned{};
+    assert(input.size() <= aligned.size() * sizeof(Char32));
+    if (input.size())
+        std::memcpy(aligned.data(), input.begin(), input.size());
+    const auto* bytes = reinterpret_cast<const Byte*>(aligned.data());
+    const UnownedStringSlice slice(reinterpret_cast<const char*>(bytes), input.size());
+
+    bool invalid = false;
+    size_t cursor = 0;
+    size_t reads = 0;
+    const auto point = getUnicodePointFromUTF8(
+        [&]
+        {
+            ++reads;
+            return cursor < input.size() ? bytes[cursor++] : Byte(0);
+        },
+        &invalid);
+    size_t markLength = 0;
+    const auto detected = CharEncoding::determineEncoding(bytes, input.size(), markLength);
+    cursor = 0;
+    const auto utf32Point = getUnicodePointFromUTF32(
+        [&] { return cursor < input.size() ? bytes[cursor++] : Byte(0); });
+    std::cout << "decode\t" << hexBytes(bytes, input.size()) << '\t'
+              << (invalid ? -1 : int64_t(point)) << '\t' << reads << '\t' << utf32Point << '\t'
+              << int(detected) << '\t'
+              << markLength << '\t' << UTF8Util::calcCodePointCount(slice) << '\t'
+              << UTF8Util::calcUTF16CharCount(slice);
+    for (int i = 0; i < int(CharEncodeType::CountOf); ++i)
+    {
+        auto* encoding = CharEncoding::getEncoding(CharEncodeType(i));
+        List<Byte> encoded;
+        List<char> decoded;
+        encoded.add(0x6d);
+        decoded.add('m');
+        encoding->encode(slice, encoded);
+        encoding->decode(bytes, int(input.size()), decoded);
+        std::cout << '\t' << hexBytes(encoded.getBuffer(), encoded.getCount()) << '\t'
+                  << hexBytes(decoded.getBuffer(), decoded.getCount());
+    }
+    std::cout << '\n';
+}
+
+void writeEncodingCases()
+{
+    using namespace Slang;
+    writeEncodingRow({});
+    for (int byte = 0; byte < 256; ++byte)
+    {
+        writeEncodingRow({Byte(byte)});
+        writeEncodingRow({Byte(byte), 0x80, 'A'});
+        writeEncodingRow({Byte(byte), 0xbf, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf, 'B'});
+    }
+    writeEncodingRow({'A', 0, 'B', 0});
+    writeEncodingRow({0, 'A', 0, 'B'});
+    writeEncodingRow({0xef, 0xbb, 0xbf, 'A'});
+    writeEncodingRow({0xff, 0xfe, 'A', 0});
+    writeEncodingRow({0xfe, 0xff, 0, 'A'});
+    writeEncodingRow({0xff, 0xfe, 'A'});
+    writeEncodingRow({0x3d, 0xd8, 0x00, 0xde});
+    writeEncodingRow({0xd8, 0x3d, 0xde, 0x00});
+    writeEncodingRow({0x00, 0xd8});
+    writeEncodingRow({'A', 0, 0, 0});
+    writeEncodingRow({0, 0, 0, 'A'});
+    writeEncodingRow({0x0a, 0xf6, 0x01, 0, 0xff});
+    writeEncodingRow({0, 0x01, 0xf6, 0x0a, 0xff});
+    writeEncodingRow({0xed, 0xa0, 0x80});
+    writeEncodingRow({0xf4, 0x90, 0x80, 0x80});
+    writeEncodingRow({0xf8, 0x88, 0x80, 0x80, 0x80});
+    writeEncodingRow({0xfc, 0x84, 0x80, 0x80, 0x80, 0x80});
+    writeEncodingRow({0xfe, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80});
+    writeEncodingRow({0xfe, 0x83, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf});
+    writeEncodingRow({0xfe, 0x84, 0x80, 0x80, 0x80, 0x80, 0x80});
+
+    for (Char32 point : {0u, 0x7fu, 0x80u, 0x7ffu, 0x800u, 0xd800u, 0xffffu,
+                         0x10000u, 0x10ffffu, 0x1fffffu, 0x200000u, 0xffffffffu})
+    {
+        char buffer[4] = {'m', 'm', 'm', 'm'};
+        int length = encodeUnicodePointToUTF8(point, buffer);
+        Char16 normal[2] = {0x6d6d, 0x6d6d};
+        Char16 reversed[2] = {0x6d6d, 0x6d6d};
+        int normalLength = encodeUnicodePointToUTF16(point, normal);
+        int reversedLength = encodeUnicodePointToUTF16Reversed(point, reversed);
+        writeRow("encode", point, length, hexBytes(buffer, sizeof(buffer)),
+                 normalLength, normal[0], normal[1], reversedLength, reversed[0], reversed[1]);
+    }
+}
+
+int main(int argc, char** argv)
 {
     using Slang::CharUtil;
     using Slang::TokenFlag;
     using Slang::TokenType;
+
+    if (argc == 2 && std::string_view(argv[1]) == "upstream-unit-tests")
+        return runUpstreamUnitTests();
+
+    if (argc == 2 && std::string_view(argv[1]) == "char-encode")
+    {
+        writeEncodingCases();
+        return 0;
+    }
 
     std::cout << std::boolalpha;
     for (int value = 0; value < 256; ++value)
@@ -39,7 +211,9 @@ int main()
             int(static_cast<unsigned char>(CharUtil::toUpper(byte))),
             CharUtil::getDecimalDigitValue(byte),
             CharUtil::getHexDigitValue(byte),
-            CharUtil::getOctalDigitValue(byte));
+            CharUtil::getOctalDigitValue(byte),
+            Slang::isUtf8LeadingByte(byte),
+            Slang::isUtf8ContinuationByte(byte));
     }
     for (int value = 0; value < 16; ++value)
         writeRow("hex", value, int(CharUtil::getHexChar(value)));

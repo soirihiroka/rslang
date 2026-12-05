@@ -1,5 +1,8 @@
 //! Rust port of the Slang shader compiler.
 
+#[path = "../source/core/slang-char-encode.rs"]
+pub mod char_encode;
+
 #[path = "../source/core/slang-char-util.rs"]
 pub mod char_util;
 

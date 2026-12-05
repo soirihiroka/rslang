@@ -1,6 +1,6 @@
 use std::{env, fmt::Write, process::Command};
 
-use rslang::{char_util, token};
+use rslang::{char_encode, char_util, token};
 
 #[test]
 #[ignore = "requires the native Slang parity probe built by GitHub Actions"]
@@ -20,7 +20,7 @@ fn matches_upstream_slang() {
         let digit_value = |value: Option<u8>| value.map_or(-1, i16::from);
         writeln!(
             rust,
-            "byte\t{byte}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "byte\t{byte}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             char_util::flags(byte),
             char_util::is_digit(byte),
             char_util::is_lower(byte),
@@ -37,6 +37,8 @@ fn matches_upstream_slang() {
             digit_value(char_util::decimal_digit_value(byte)),
             digit_value(char_util::hex_digit_value(byte)),
             digit_value(char_util::octal_digit_value(byte)),
+            char_encode::is_utf8_leading_byte(byte),
+            char_encode::is_utf8_continuation_byte(byte),
         )
         .unwrap();
     }
