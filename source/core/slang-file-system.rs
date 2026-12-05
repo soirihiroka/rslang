@@ -56,7 +56,7 @@ pub enum FileSystemStyle {
 }
 
 impl FileSystemStyle {
-    fn supports(self, uuid: SlangUuid) -> bool {
+    pub(crate) fn supports(self, uuid: SlangUuid) -> bool {
         match uuid {
             SlangUnknown::UUID | SlangCastable::UUID | SlangFileSystem::UUID => true,
             SlangFileSystemExt::UUID => self >= Self::Ext,
@@ -69,7 +69,7 @@ impl FileSystemStyle {
 type FileOperation = unsafe extern "system" fn(*mut c_void, *const c_char) -> SlangResult;
 type BlobOperation =
     unsafe extern "system" fn(*mut c_void, *const c_char, *mut *mut SlangBlob) -> SlangResult;
-type PathCallback = unsafe extern "C" fn(u32, *const c_char, *mut c_void);
+pub(crate) type PathCallback = unsafe extern "C" fn(u32, *const c_char, *mut c_void);
 type Enumerate = unsafe extern "system" fn(
     *mut c_void,
     *const c_char,
@@ -160,7 +160,11 @@ unsafe impl SlangInterface for SlangMutableFileSystem {
     );
 }
 
-fn calc_combined_path(kind: u32, from: &[u8], path: &[u8]) -> Result<Vec<u8>, SlangResult> {
+pub(crate) fn calc_combined_path(
+    kind: u32,
+    from: &[u8],
+    path: &[u8],
+) -> Result<Vec<u8>, SlangResult> {
     let directory = match kind {
         0 => from,
         1 => io::path_parent(from),
@@ -459,7 +463,7 @@ impl OsFileSystemObject {
     }
 }
 
-unsafe fn path_bytes<'a>(path: *const c_char) -> &'a [u8] {
+pub(crate) unsafe fn path_bytes<'a>(path: *const c_char) -> &'a [u8] {
     if path.is_null() {
         b""
     } else {
@@ -467,7 +471,7 @@ unsafe fn path_bytes<'a>(path: *const c_char) -> &'a [u8] {
     }
 }
 
-unsafe fn write_blob(
+pub(crate) unsafe fn write_blob(
     result: Result<ComPtr<SlangBlob>, SlangResult>,
     out: *mut *mut SlangBlob,
 ) -> SlangResult {

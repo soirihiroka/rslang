@@ -75,6 +75,9 @@ pub mod file_system;
 #[path = "../source/slang/slang-hlsl-to-vulkan-layout-options.rs"]
 pub mod hlsl_to_vulkan_layout_options;
 
+#[path = "../source/core/slang-implicit-directory-collector.rs"]
+pub mod implicit_directory_collector;
+
 #[path = "../source/compiler-core/slang-include-system.rs"]
 pub mod include_system;
 
@@ -104,6 +107,9 @@ pub mod lexer;
 
 #[path = "../source/core/slang-lz4-compression-system.rs"]
 pub mod lz4_compression_system;
+
+#[path = "../source/core/slang-memory-file-system.rs"]
+pub mod memory_file_system;
 
 #[path = "../source/slang/slang-markdown.rs"]
 pub mod markdown;

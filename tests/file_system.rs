@@ -20,6 +20,155 @@ fn absent_extended_interface_has_no_dispatch_target() {
     missing.clear_cache();
 }
 
+#[test]
+fn memory_file_system_keeps_failed_save_slot_and_allows_retry() {
+    use std::ptr;
+
+    use rslang::{
+        blob::INVALID_ARG,
+        file_system::SlangFileSystem,
+        include_system::{FAIL, OK},
+        memory_file_system::MemoryFileSystem,
+    };
+
+    let file_system = MemoryFileSystem::create();
+    let raw = file_system.get();
+    let save = unsafe { (*(*raw).vtable).save_file };
+    let mutable = raw.cast();
+    let status = unsafe { save(mutable, c"item".as_ptr(), ptr::null(), 1) };
+    assert_eq!(status, INVALID_ARG);
+    let status = unsafe { save(mutable, c"item".as_ptr(), ptr::null(), usize::MAX) };
+    assert_eq!(status, INVALID_ARG);
+    let ext = file_system.query::<SlangFileSystemExt>().unwrap();
+    let mut kind = PathType::Directory;
+    assert_eq!(ext.get_path_type(c"item", &mut kind), OK);
+    assert_eq!(kind, PathType::File);
+
+    let load = file_system.query::<SlangFileSystem>().unwrap();
+    let (status, contents) = load.load_file(c"item");
+    assert_eq!(status, FAIL);
+    assert!(contents.is_null());
+
+    let input = b"shader\0";
+    let status = unsafe {
+        save(
+            mutable,
+            c"./item".as_ptr(),
+            input.as_ptr().cast(),
+            input.len(),
+        )
+    };
+    assert_eq!(status, OK);
+    let (status, contents) = load.load_file(c"/item");
+    assert_eq!(status, OK);
+    assert_eq!(contents.buffer().unwrap(), input);
+}
+
+#[test]
+fn memory_file_system_installs_new_contents_before_reentrant_release() {
+    use std::{cell::Cell, ffi::c_void, ptr};
+
+    use rslang::{
+        blob::{SlangBlob, SlangBlobVTable},
+        castable::{NO_INTERFACE, SlangUnknownVTable, SlangUuid},
+        file_system::SlangMutableFileSystem,
+        include_system::OK,
+        memory_file_system::MemoryFileSystem,
+    };
+
+    #[repr(C)]
+    struct ObservingBlob {
+        interface: SlangBlob,
+        owner: *mut SlangMutableFileSystem,
+        references: Cell<u32>,
+        references_seen_by_size: Cell<u32>,
+        observed: Cell<bool>,
+        checking: Cell<bool>,
+    }
+
+    impl ObservingBlob {
+        const VTABLE: SlangBlobVTable = SlangBlobVTable {
+            unknown: SlangUnknownVTable {
+                query_interface: Self::query,
+                add_ref: Self::add_ref,
+                release: Self::release,
+            },
+            get_buffer_pointer: Self::data,
+            get_buffer_size: Self::size,
+        };
+
+        unsafe extern "system" fn query(
+            _: *mut c_void,
+            _: *const SlangUuid,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            NO_INTERFACE
+        }
+
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            let blob = unsafe { &*this.cast::<Self>() };
+            let count = blob.references.get() + 1;
+            blob.references.set(count);
+            count
+        }
+
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            let blob = unsafe { &*this.cast::<Self>() };
+            let count = blob.references.get() - 1;
+            blob.references.set(count);
+            if count == 1 && !blob.checking.replace(true) {
+                let owner = blob.owner;
+                let mut current = ComPtr::<SlangBlob>::default();
+                let load = unsafe { (*(*owner).vtable).ext.load.load_file };
+                let status = unsafe { load(owner.cast(), c"same".as_ptr(), current.write_ref()) };
+                blob.observed
+                    .set(status == OK && current.buffer() == Some(b"new"));
+            }
+            count
+        }
+
+        unsafe extern "system" fn data(_: *mut c_void) -> *const c_void {
+            b"old".as_ptr().cast()
+        }
+
+        unsafe extern "system" fn size(this: *mut c_void) -> usize {
+            let blob = unsafe { &*this.cast::<Self>() };
+            blob.references_seen_by_size.set(blob.references.get());
+            3
+        }
+    }
+
+    let mut old = ObservingBlob {
+        interface: SlangBlob {
+            vtable: &ObservingBlob::VTABLE,
+        },
+        owner: ptr::null_mut(),
+        references: Cell::new(1),
+        references_seen_by_size: Cell::new(0),
+        observed: Cell::new(false),
+        checking: Cell::new(false),
+    };
+    let file_system = MemoryFileSystem::create();
+    let owner = file_system.get();
+    old.owner = owner;
+    let write = unsafe { &*(*owner).vtable };
+    let previous = unsafe {
+        (write.save_file_blob)(
+            owner.cast(),
+            c"same".as_ptr(),
+            ptr::from_mut(&mut old).cast(),
+        )
+    };
+    assert_eq!(previous, OK);
+    assert_eq!(old.references.get(), 2);
+    assert_eq!(old.references_seen_by_size.get(), 1);
+    let result =
+        unsafe { (write.save_file)(owner.cast(), c"same".as_ptr(), b"new".as_ptr().cast(), 3) };
+    assert_eq!(result, OK);
+    assert_eq!(old.references.get(), 1);
+    assert!(old.observed.get());
+}
+
 #[cfg(target_os = "linux")]
 mod native {
     use std::{
@@ -131,6 +280,80 @@ mod native {
         for (index, (actual, expected)) in actual.lines().zip(expected.lines()).enumerate() {
             assert_eq!(actual, expected, "{fixture} row {}", index + 1);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a C++ caller built against the pinned Slang filesystem interfaces"]
+    fn memory_and_implicit_directories_match_pinned_slang() {
+        use std::fmt::Write;
+
+        use rslang::{
+            file_system::SlangMutableFileSystem,
+            implicit_directory_collector::{ImplicitDirectoryCollector, State},
+            include_system::PathType,
+            memory_file_system::MemoryFileSystem,
+        };
+
+        let path = env::var_os("RSLANG_COM_ABI_PROBE").unwrap();
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let probe = unsafe { SharedLibrary::load_platform(&path) }.unwrap();
+        type Inspect =
+            unsafe extern "C" fn(*mut SlangMutableFileSystem, *mut c_char, usize) -> usize;
+        type InspectNative = unsafe extern "C" fn(*mut c_char, usize) -> usize;
+        let native: InspectNative =
+            unsafe { mem::transmute(lookup(&probe, c"inspectNativeMemoryFileSystem")) };
+        let inspect: Inspect =
+            unsafe { mem::transmute(lookup(&probe, c"inspectMemoryFileSystem")) };
+
+        let expected = capture(|out, size| unsafe { native(out, size) });
+        let memory = MemoryFileSystem::create();
+        let actual = capture(|out, size| unsafe { inspect(memory.get(), out, size) });
+        assert_rows(&actual, &expected, "memory filesystem");
+
+        let native: InspectNative =
+            unsafe { mem::transmute(lookup(&probe, c"inspectNativeImplicitDirectoryCollector")) };
+        let expected = capture(|out, size| unsafe { native(out, size) });
+        let mut actual = String::new();
+        let report = |out: &mut String, collector: &ImplicitDirectoryCollector| {
+            let mut entries = String::new();
+            let status = collector.enumerate(|kind, path| {
+                write!(entries, ":{}:{}", kind as u32, path.to_str().unwrap()).unwrap();
+            });
+            writeln!(
+                out,
+                "{}:{}:{}:{status}{entries}",
+                collector.state() as u32,
+                u8::from(collector.directory_exists()),
+                u8::from(collector.has_state(State::HasContent))
+            )
+            .unwrap();
+        };
+        for path in ["", ".", "/", "\\", "root", "other"] {
+            let mut collector = ImplicitDirectoryCollector::new(path.as_bytes(), false);
+            write!(
+                actual,
+                "{}:",
+                u8::from(ImplicitDirectoryCollector::is_root_path(path.as_bytes()))
+            )
+            .unwrap();
+            report(&mut actual, &collector);
+            collector.add_remaining_path(PathType::File, b"");
+            report(&mut actual, &collector);
+            collector.set_directory_exists(false);
+            for path in [
+                b".".as_slice(),
+                b"root/a",
+                b"root/sub/x",
+                b"root/sub/y",
+                b"root2/r",
+            ] {
+                collector.add_path(PathType::File, path);
+            }
+            collector.add_path(PathType::Directory, b"root/sub");
+            collector.add_remaining_path(PathType::File, b"z");
+            report(&mut actual, &collector);
+        }
+        assert_rows(&actual, &expected, "implicit directory collector");
     }
 
     fn compare_partial_blob_cache(probe: &SharedLibrary) {

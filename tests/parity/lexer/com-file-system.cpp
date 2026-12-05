@@ -1,4 +1,6 @@
 #include "core/slang-file-system.h"
+#include "core/slang-implicit-directory-collector.h"
+#include "core/slang-memory-file-system.h"
 
 #include <algorithm>
 #include <cstring>
@@ -35,9 +37,10 @@ struct DirectoryEntries
         static_cast<DirectoryEntries*>(user)->items.emplace_back(name, kind);
     }
 
-    void print(std::ostringstream& out, SlangResult status)
+    void print(std::ostringstream& out, SlangResult status, bool sortNames = true)
     {
-        std::sort(items.begin(), items.end());
+        if (sortNames)
+            std::sort(items.begin(), items.end());
         out << status;
         for (const auto& [name, type] : items)
             out << ':' << type << ':' << name;
@@ -365,6 +368,157 @@ extern "C" size_t inspectReentrantCache(
     std::ostringstream out;
     printBlob(out, status, result);
     auto rows = out.str();
+    if (rows.size() <= capacity)
+        std::memcpy(destination, rows.data(), rows.size());
+    return rows.size();
+}
+
+extern "C" size_t inspectMemoryFileSystem(
+    ISlangMutableFileSystem* fs,
+    char* destination,
+    size_t capacity)
+{
+    std::ostringstream out;
+    auto snapshot = [&](const char* path)
+    {
+        DirectoryEntries entries;
+        const auto status = fs->enumeratePathContents(path, DirectoryEntries::report, &entries);
+        entries.print(out, status, false);
+    };
+    auto kind = [&](const char* path)
+    {
+        auto type = SlangPathType(99);
+        const auto status = fs->getPathType(path, &type);
+        out << status << ':' << type << '\n';
+    };
+    void* unsupported = fs;
+    {
+        ComPtr<ISlangUnknown> unknown;
+        ComPtr<ISlangCastable> castable;
+        ComPtr<ISlangFileSystem> load;
+        ComPtr<ISlangFileSystemExt> ext;
+        ComPtr<ISlangMutableFileSystem> writable;
+        out << fs->queryInterface(SLANG_IID_PPV_ARGS(unknown.writeRef())) << ':'
+            << fs->queryInterface(SLANG_IID_PPV_ARGS(castable.writeRef())) << ':'
+            << fs->queryInterface(SLANG_IID_PPV_ARGS(load.writeRef())) << ':'
+            << fs->queryInterface(SLANG_IID_PPV_ARGS(ext.writeRef())) << ':'
+            << fs->queryInterface(SLANG_IID_PPV_ARGS(writable.writeRef())) << ':'
+            << (unknown.get() == fs && castable.get() == fs && load.get() == fs &&
+                ext.get() == fs && writable.get() == fs)
+            << ':' << fs->queryInterface(ISlangBlob::getTypeGuid(), &unsupported) << ':'
+            << (unsupported == fs) << ':' << (fs->castAs(ISlangUnknown::getTypeGuid()) == fs) << ':'
+            << (fs->castAs(ISlangBlob::getTypeGuid()) == nullptr) << '\n';
+    }
+    out << fs->addRef() << ':' << fs->release() << ':' << int(fs->getOSPathKind()) << '\n';
+
+    constexpr char bytes[] = {'A', 0, char(0xff), 'Z'};
+    out << fs->saveFile("d/b", bytes, sizeof(bytes)) << ':' << fs->createDirectory("d") << ':'
+        << fs->createDirectory("d") << ':' << fs->createDirectory("d/sub") << ':'
+        << fs->saveFile("/d/./b", bytes, sizeof(bytes)) << ':'
+        << fs->saveFile("d/sub/item", nullptr, 0) << ':' << fs->saveFile("d", bytes, sizeof(bytes))
+        << ':' << fs->saveFile("d/b/child", bytes, sizeof(bytes)) << '\n';
+
+    ComPtr<ISlangBlob> first;
+    auto status = fs->loadFile("d\\b", first.writeRef());
+    printBlob(out, status, first);
+    out << fs->saveFileBlob("d/alias", first.get()) << ':' << fs->saveFileBlob("d/no-blob", nullptr)
+        << ':' << fs->saveFile("d/partial", nullptr, 1) << '\n';
+    kind("d/no-blob");
+    kind("d/partial");
+    out << fs->saveFile("d/partial", nullptr, 0) << '\n';
+    fs->clearCache();
+    ComPtr<ISlangBlob> second;
+    status = fs->loadFile("d/alias", second.writeRef());
+    printBlob(out, status, second);
+    out << (first.get() == second.get()) << '\n';
+    status = fs->loadFile("d/partial", second.writeRef());
+    printBlob(out, status, second);
+
+    for (const auto* path : {".", "/", "d/./b", "d/missing", "../escape", ""})
+    {
+        kind(path);
+        status = fs->getFileUniqueIdentity(path, second.writeRef());
+        printBlob(out, status, second);
+        for (auto pathKind : {PathKind::Simplified, PathKind::Display, PathKind::OperatingSystem})
+        {
+            status = fs->getPath(pathKind, path, second.writeRef());
+            printBlob(out, status, second);
+        }
+    }
+    status = fs->calcCombinedPath(SLANG_PATH_TYPE_FILE, "/d/sub/item", ".././b", second.writeRef());
+    printBlob(out, status, second);
+    auto raw = reinterpret_cast<ISlangBlob*>(uintptr_t(1));
+    status = fs->loadFile("d/missing", &raw);
+    out << status << ':' << (raw == reinterpret_cast<ISlangBlob*>(uintptr_t(1))) << '\n';
+
+    snapshot(".");
+    snapshot("d");
+    snapshot("d/sub");
+    snapshot("d/b");
+    out << fs->remove("d") << ':' << fs->remove("/") << ':' << fs->remove("d/./b") << ':'
+        << fs->remove("d/./b") << ':' << fs->createDirectory("d/b") << '\n';
+    snapshot("d");
+
+    struct ReentrantListing
+    {
+        ISlangMutableFileSystem* system;
+        DirectoryEntries entries;
+        SlangResult removed = SLANG_FAIL;
+
+        static void report(SlangPathType type, const char* name, void* user)
+        {
+            auto& list = *static_cast<ReentrantListing*>(user);
+            if (list.entries.items.empty())
+                list.removed = list.system->remove("d/alias");
+            DirectoryEntries::report(type, name, &list.entries);
+        }
+    };
+    ReentrantListing listing{fs};
+    status = fs->enumeratePathContents("d", ReentrantListing::report, &listing);
+    listing.entries.print(out, status, false);
+    out << listing.removed << '\n';
+    snapshot("d");
+    printBlob(out, SLANG_OK, first);
+
+    const auto rows = out.str();
+    if (rows.size() <= capacity)
+        std::memcpy(destination, rows.data(), rows.size());
+    return rows.size();
+}
+
+extern "C" size_t inspectNativeMemoryFileSystem(char* destination, size_t capacity)
+{
+    ComPtr<ISlangMutableFileSystem> fs(new MemoryFileSystem);
+    return inspectMemoryFileSystem(fs.get(), destination, capacity);
+}
+
+extern "C" size_t inspectNativeImplicitDirectoryCollector(char* destination, size_t capacity)
+{
+    std::ostringstream out;
+    for (const char* path : {"", ".", "/", "\\", "root", "other"})
+    {
+        ImplicitDirectoryCollector collector{String(path)};
+        DirectoryEntries entries;
+        auto report = [&]()
+        {
+            auto status = collector.enumerate(DirectoryEntries::report, &entries);
+            out << int(collector.getState()) << ':' << collector.getDirectoryExists() << ':'
+                << collector.hasState(ImplicitDirectoryCollector::State::HasContent) << ':';
+            entries.print(out, status, false);
+            entries.items.clear();
+        };
+        out << collector.isRootPath(UnownedStringSlice(path)) << ':';
+        report();
+        collector.addRemainingPath(SLANG_PATH_TYPE_FILE, toSlice(""));
+        report();
+        collector.setDirectoryExists(false);
+        for (const char* candidate : {".", "root/a", "root/sub/x", "root/sub/y", "root2/r"})
+            collector.addPath(SLANG_PATH_TYPE_FILE, UnownedStringSlice(candidate));
+        collector.addPath(SLANG_PATH_TYPE_DIRECTORY, toSlice("root/sub"));
+        collector.addRemainingPath(SLANG_PATH_TYPE_FILE, toSlice("z"));
+        report();
+    }
+    const auto rows = out.str();
     if (rows.size() <= capacity)
         std::memcpy(destination, rows.data(), rows.size());
     return rows.size();
