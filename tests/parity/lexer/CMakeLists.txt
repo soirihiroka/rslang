@@ -1,6 +1,7 @@
 add_executable(
     rslang-lexer-probe
     command-line.cpp
+    command-options.cpp
     core-values.cpp
     diagnostics.cpp
     include-system.cpp
@@ -15,6 +16,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-byte-encode.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-line-args.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-options-writer.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-diagnostic-warning-level.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json-native.cpp

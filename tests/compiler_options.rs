@@ -8,6 +8,7 @@ use std::{
 
 use rslang::{
     capability::CapabilityName,
+    command_options::{CategoryKind, CommandOptions},
     compiler_options::{
         CompilerOptionEntry, CompilerOptionName as Name, CompilerOptionRawValue, CompilerOptionSet,
         CompilerOptionValue, CompilerOptionValueKind as ValueKind, SerializedOptionsData,
@@ -540,12 +541,19 @@ fn reconstructs_debug_arguments_in_option_order() {
     options.set(Name::EmitSpirvMethod, 2);
     options.set(Name::EmitCPUMethod, 1);
     let mut text = b"slangc".to_vec();
-    options.write_command_line_args(&mut text, |name| match name {
-        Name::Capability => Some(b"-capability,-cap"),
-        Name::Profile => Some(b"-profile"),
-        Name::TraceCoverageCounterByteWidth => Some(b"-trace-coverage-counter-width"),
-        _ => None,
-    });
+    let mut catalog = CommandOptions::default();
+    catalog.add_category(CategoryKind::Option, b"target", b"", 0);
+    for (key, names) in [
+        (Name::Capability, b"-capability,-cap".as_slice()),
+        (Name::Profile, b"-profile"),
+        (
+            Name::TraceCoverageCounterByteWidth,
+            b"-trace-coverage-counter-width",
+        ),
+    ] {
+        catalog.add_option(names, b"", b"", key.0, b"", &[]);
+    }
+    options.write_command_line_args(&mut text, &catalog);
     assert_eq!(
         text,
         b"slangc -capability spirv+vertex -DFEATURE=1 -I \"root dir\" -Xdxc -D ABC -Xdxc -Od -profile ps_6_0 -g2 -fvk-t-shift -4 3 -fvk-b-shift 5 all -trace-coverage-counter-width 64 -emit-spirv-directly -emit-cpu-via-cpp"

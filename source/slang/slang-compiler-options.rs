@@ -16,6 +16,7 @@ use sha1::{Digest, Sha1};
 use crate::{
     capability::CapabilityName,
     char_util::is_horizontal_whitespace,
+    command_options::CommandOptions,
     diagnostic_sink::{DiagnosticColor, DiagnosticSink, Emission, Severity, WarningLevel, flag},
     diagnostics::{override_diagnostic, override_diagnostics},
     hlsl_to_vulkan_layout_options::HlslToVulkanLayoutOptions,
@@ -822,16 +823,12 @@ impl CompilerOptionSet {
     }
 
     /// Reconstructs the settings represented in Slang's embedded debug command line.
-    /// `option_names` queries the session's command option catalog in registration order.
-    pub fn write_command_line_args<'a>(
-        &self,
-        out: &mut Vec<u8>,
-        mut option_names: impl FnMut(CompilerOptionName) -> Option<&'a [u8]>,
-    ) {
+    pub fn write_command_line_args(&self, out: &mut Vec<u8>, catalog: &CommandOptions) {
         use CompilerOptionName as Name;
         for (&key, values) in &self.options {
-            let name = option_names(key)
-                .and_then(|names| names.split(|&byte| byte == b',').next())
+            let name = catalog
+                .find_option_by_user_value(key.0)
+                .map(|index| catalog.first_name_for_option(index))
                 .unwrap_or_default();
 
             if key == Name::Capability {

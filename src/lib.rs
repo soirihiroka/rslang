@@ -21,6 +21,12 @@ pub mod command_line;
 #[path = "../source/compiler-core/slang-command-line-args.rs"]
 pub mod command_line_args;
 
+#[path = "../source/core/slang-command-options.rs"]
+pub mod command_options;
+
+#[path = "../source/core/slang-command-options-writer.rs"]
+pub mod command_options_writer;
+
 #[path = "../source/slang/slang-compiler.rs"]
 pub mod compiler;
 

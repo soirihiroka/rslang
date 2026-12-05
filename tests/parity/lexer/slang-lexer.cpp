@@ -167,6 +167,7 @@ void writeSourceLocCases()
               << '\t' << (empty.findSourceFileByContent(nullptr) == bomOnly) << '\n';
 }
 
+void printCommandCatalogCases();
 int printCommandLineCases();
 int printPerfectHashCases();
 int printPrimitiveTypes();
@@ -209,6 +210,11 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "json")
     {
         writeJsonCases();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "command-options")
+    {
+        printCommandCatalogCases();
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "command-line")
