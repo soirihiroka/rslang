@@ -188,8 +188,8 @@ fn append_embedded_bytes(
             output.extend_from_slice(b";\n");
         }
         Style::U8 | Style::U16 | Style::U32 | Style::U64 => {
-            let (element_type, width) = match style {
-                Style::U8 => (b"unsigned char".as_slice(), 1),
+            let (element_type, width): (&[u8], usize) = match style {
+                Style::U8 => (b"unsigned char", 1),
                 Style::U16 => (b"uint16_t", 2),
                 Style::U32 => (b"uint32_t", 4),
                 Style::U64 => (b"uint64_t", 8),
