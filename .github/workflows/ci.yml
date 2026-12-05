@@ -32,8 +32,11 @@ jobs:
             tests/parity/slang-lexer-foundations.cpp \
             upstream-slang/source/core/slang-char-encode.cpp \
             upstream-slang/source/core/slang-char-util.cpp \
+            upstream-slang/source/core/slang-free-list.cpp \
+            upstream-slang/source/core/slang-memory-arena.cpp \
             upstream-slang/source/core/slang-signal.cpp \
             upstream-slang/source/core/slang-string.cpp \
+            upstream-slang/source/core/slang-string-slice-pool.cpp \
             upstream-slang/source/compiler-core/slang-name.cpp \
             upstream-slang/source/compiler-core/slang-token.cpp \
             upstream-slang/tools/unit-test/slang-unit-test.cpp \
@@ -41,4 +44,5 @@ jobs:
             -o "$RUNNER_TEMP/slang-lexer-foundations"
           "$RUNNER_TEMP/slang-lexer-foundations" upstream-unit-tests
           SLANG_LEXER_FOUNDATIONS="$RUNNER_TEMP/slang-lexer-foundations" \
-            cargo +stable test --locked --test lexer_foundations --test char_encode --test name -- --ignored
+            cargo +stable test --locked --test lexer_foundations --test char_encode --test name \
+              --test string_slice_pool -- --ignored

@@ -2,6 +2,7 @@
 #include "compiler-core/slang-token.h"
 #include "core/slang-char-encode.h"
 #include "core/slang-char-util.h"
+#include "core/slang-string-slice-pool.h"
 #include "unit-test/slang-unit-test.h"
 
 #include <array>
@@ -204,6 +205,56 @@ void writeNameCases()
     }
 }
 
+void writeSlicePoolCases()
+{
+    using namespace Slang;
+    using Pool = StringSlicePool;
+    std::cout << std::boolalpha;
+    for (auto style : {Pool::Style::Default, Pool::Style::Empty})
+    {
+        Pool pool(style);
+        writeRow("initial", pool.getSlicesCount(), pool.getFirstAddedIndex(),
+                 pool.findIndex(UnownedStringSlice::fromLiteral("")));
+        if (style == Pool::Style::Default)
+            writeRow("default handles", unsigned(pool.add((const char*)nullptr)),
+                     pool.getSlice(Pool::kNullHandle).begin() == nullptr,
+                     pool.isDefaultHandle(Pool::kEmptyHandle));
+        writeRow("null representation", unsigned(pool.add((StringRepresentation*)nullptr)));
+        writeRow("empty c string", unsigned(pool.add("")));
+        auto held = pool.addAndGetSlice("held");
+        for (std::string_view bytes : {std::string_view("blue"), std::string_view(""),
+                                      std::string_view("a\0b", 3), std::string_view("blue"),
+                                      std::string_view("\x80", 1), std::string_view("a\0c", 3)})
+        {
+            Pool::Handle handle;
+            const UnownedStringSlice slice(bytes.data(), bytes.size());
+            bool found = pool.findOrAdd(slice, handle);
+            const auto& stored = pool.getSlice(handle);
+            writeRow("slice", hexBytes(bytes.data(), bytes.size()), unsigned(handle), found,
+                     pool.findIndex(slice), hexBytes(stored.begin(), stored.getLength() + 1),
+                     pool.getSlice(Pool::Handle(unsigned(handle))) == stored);
+        }
+        writeRow("held", hexBytes(held.begin(), held.getLength()));
+        auto copy = pool;
+        Pool assigned(style == Pool::Style::Default ? Pool::Style::Empty : Pool::Style::Default);
+        assigned = pool;
+        const auto blue = UnownedStringSlice::fromLiteral("blue");
+        writeRow("copy", copy == pool, assigned == pool, copy.findIndex(blue),
+                 assigned.has(UnownedStringSlice::fromLiteral("held")));
+        for (auto slice : copy.getAdded())
+            writeRow("added", hexBytes(slice.begin(), slice.getLength()));
+        pool.clear();
+        writeRow("cleared", pool == copy, pool.getSlicesCount());
+        pool.swapWith(copy);
+        writeRow("swapped", pool == assigned, copy.getSlicesCount());
+        Pool opposite(style == Pool::Style::Default ? Pool::Style::Empty : Pool::Style::Default);
+        opposite.add("other");
+        pool.swapWith(opposite);
+        writeRow("cross-style swap", int(pool.getStyle()), int(opposite.getStyle()),
+                 pool.findIndex(UnownedStringSlice::fromLiteral("other")), opposite.findIndex(blue));
+    }
+}
+
 int main(int argc, char** argv)
 {
     using Slang::CharUtil;
@@ -216,6 +267,12 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "name")
     {
         writeNameCases();
+        return 0;
+    }
+
+    if (argc == 2 && std::string_view(argv[1]) == "string-slice-pool")
+    {
+        writeSlicePoolCases();
         return 0;
     }
 

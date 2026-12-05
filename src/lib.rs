@@ -9,5 +9,8 @@ pub mod char_util;
 #[path = "../source/compiler-core/slang-name.rs"]
 pub mod name;
 
+#[path = "../source/core/slang-string-slice-pool.rs"]
+pub mod string_slice_pool;
+
 #[path = "../source/compiler-core/slang-token.rs"]
 pub mod token;
