@@ -59,6 +59,8 @@ fn artifact_helpers_and_representations_match_pinned_slang() {
     let sample = CString::new(sample.as_os_str().as_bytes()).unwrap();
     let helper = DefaultArtifactHelper::singleton();
     let handler = default_artifact_handler();
+    let handler_castable = handler.query::<SlangCastable>().unwrap();
+    assert_eq!(handler_castable.get(), handler.get().cast());
 
     type Inspect = unsafe extern "C" fn(
         *mut ArtifactHelperInterface,

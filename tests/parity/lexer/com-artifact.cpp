@@ -90,9 +90,11 @@ void inspectInterfaces(
         << (helper->castAs(IArtifactHelper::getTypeGuid()) == helper) << ':'
         << (helper->castAs(ICastable::getTypeGuid()) == nullptr) << ':' << helper->addRef() << ':'
         << helper->release() << '\n';
-    out << handler->queryInterface(SLANG_IID_PPV_ARGS(castable.writeRef())) << ':'
-        << (castable.get() == handler) << ':' << handler->addRef() << ':' << handler->release()
-        << '\n';
+    // The pinned handler's successful query asserts that its secondary interface is at offset zero.
+    void* missing = nullptr;
+    out << handler->queryInterface(IArtifactHelper::getTypeGuid(), &missing) << ':'
+        << (missing == nullptr) << ':' << (handler->castAs(ICastable::getTypeGuid()) == handler)
+        << ':' << handler->addRef() << ':' << handler->release() << '\n';
     out << artifact->queryInterface(SLANG_IID_PPV_ARGS(castable.writeRef())) << ':'
         << (castable.get() == artifact) << ':'
         << artifact->queryInterface(SLANG_IID_PPV_ARGS(result.writeRef())) << ':'
