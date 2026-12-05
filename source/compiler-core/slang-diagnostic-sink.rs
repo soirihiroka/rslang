@@ -212,7 +212,7 @@ impl DiagnosticArg<'_> {
     }
 }
 
-fn append_general_float(out: &mut Vec<u8>, value: f64) {
+pub(crate) fn append_general_float(out: &mut Vec<u8>, value: f64) {
     let mut buffer = [0u8; 128];
     // SAFETY: the buffer is writable for its entire length, the format is a
     // terminated literal with one double argument, and no pointers are retained.

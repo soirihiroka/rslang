@@ -21,6 +21,24 @@ pub mod diagnostics;
 #[path = "../source/compiler-core/slang-include-system.rs"]
 pub mod include_system;
 
+#[path = "../source/compiler-core/slang-json-diagnostics.rs"]
+pub mod json_diagnostics;
+
+#[path = "../source/compiler-core/slang-json-lexer.rs"]
+pub mod json_lexer;
+
+#[path = "../source/compiler-core/slang-json-native.rs"]
+pub mod json_native;
+
+#[path = "../source/compiler-core/slang-json-parser.rs"]
+pub mod json_parser;
+
+#[path = "../source/compiler-core/slang-json-source-map-util.rs"]
+pub mod json_source_map_util;
+
+#[path = "../source/compiler-core/slang-json-value.rs"]
+pub mod json_value;
+
 #[path = "../source/compiler-core/slang-lexer.rs"]
 pub mod lexer;
 

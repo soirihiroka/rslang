@@ -2,13 +2,17 @@ add_executable(
     rslang-lexer-probe
     diagnostics.cpp
     include-system.cpp
+    json.cpp
     name-convention.cpp
     slang-lexer.cpp
     string-escape.cpp
     type-text.cpp
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-diagnostic-warning-level.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json-native.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-name-convention.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-map.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-bom.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-set-contents.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-escape.cpp

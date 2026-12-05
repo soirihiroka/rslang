@@ -24,6 +24,8 @@ macro_rules! catalog {
     };
 }
 
+pub(crate) use catalog;
+
 pub mod misc {
     use crate::diagnostic_sink::{DiagnosticInfo, Severity, WarningLevel};
 

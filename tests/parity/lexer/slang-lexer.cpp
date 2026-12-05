@@ -12,6 +12,7 @@
 
 void writeDiagnosticCases();
 void writeIncludeCases();
+void writeJsonCases();
 void writeNameConventionCases();
 void writeTypeTextCases();
 void writeStringEscapeCases();
@@ -198,6 +199,11 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "string-escape")
     {
         writeStringEscapeCases();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "json")
+    {
+        writeJsonCases();
         return 0;
     }
     if (argc != 4)
