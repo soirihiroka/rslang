@@ -85,6 +85,8 @@ jobs:
           cp "$RUNNER_TEMP/slang-bin/librslang-platform-sample.so" \
             "$RUNNER_TEMP/slang-bin/libslang-llvm-rslang-fixture.so"
           "$RUNNER_TEMP/slang-bin/rslang-lexer-probe" upstream-unit-tests
+          RSLANG_COM_ABI_PROBE="$RUNNER_TEMP/slang-bin/librslang-com-abi-probe.so" \
+            cargo +stable test --locked --lib miniz_zip_layout_matches_native -- --ignored
           RSLANG_PLATFORM_VALUE="test platform value" \
           RSLANG_PLATFORM_LIBRARY="$RUNNER_TEMP/slang-bin/librslang-platform-sample.so" \
           RSLANG_PLATFORM_UNCLOSABLE_LIBRARY="$RUNNER_TEMP/slang-bin/libslang-llvm-rslang-fixture.so" \
@@ -102,7 +104,7 @@ jobs:
               --test command_options --test string_util --test artifact_descriptors --test markdown \
               --test com_blob --test platform --test io --test file_system --test artifact \
               --test source_embed --test offset_container --test stream --test riff \
-              --test compression -- --ignored
+              --test compression --test archive_file_system -- --ignored
 
   build-other-hosts:
     strategy:
@@ -116,6 +118,6 @@ jobs:
           submodules: true
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
-      - run: cargo +stable test --locked --test compression --test file_system
+      - run: cargo +stable test --locked --test compression --test file_system --test archive_file_system
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --test io --test stream

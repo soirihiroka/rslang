@@ -107,15 +107,15 @@ mod parity {
         let styles = [
             CompressionStyle::default(),
             CompressionStyle {
-                kind: CompressionStyleType::BestSpeed,
+                kind: CompressionStyleType::BEST_SPEED,
                 level: 1.0,
             },
             CompressionStyle {
-                kind: CompressionStyleType::BestCompression,
+                kind: CompressionStyleType::BEST_COMPRESSION,
                 level: 1.0,
             },
             CompressionStyle {
-                kind: CompressionStyleType::Level,
+                kind: CompressionStyleType::LEVEL,
                 level: 0.375,
             },
         ];
@@ -139,7 +139,7 @@ mod parity {
                     size_of::<CompressionStyle>() as u32,
                     align_of::<CompressionStyle>() as u32,
                     mem::offset_of!(CompressionStyle, level) as u32,
-                    CompressionStyleType::Default as u32,
+                    CompressionStyleType::DEFAULT.0 as u32,
                     1.0_f32.to_bits(),
                     1,
                     1,

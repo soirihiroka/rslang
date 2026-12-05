@@ -15,14 +15,21 @@ use crate::{
     include_system::{FAIL, OK, SlangResult},
 };
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(i32)]
-pub enum CompressionStyleType {
-    Level,
-    BestSpeed,
-    BestCompression,
-    #[default]
-    Default,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct CompressionStyleType(pub i32);
+
+impl CompressionStyleType {
+    pub const LEVEL: Self = Self(0);
+    pub const BEST_SPEED: Self = Self(1);
+    pub const BEST_COMPRESSION: Self = Self(2);
+    pub const DEFAULT: Self = Self(3);
+}
+
+impl Default for CompressionStyleType {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,7 +42,7 @@ pub struct CompressionStyle {
 impl Default for CompressionStyle {
     fn default() -> Self {
         Self {
-            kind: CompressionStyleType::Default,
+            kind: CompressionStyleType::DEFAULT,
             level: 1.0,
         }
     }

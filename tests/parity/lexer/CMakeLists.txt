@@ -116,6 +116,7 @@ target_link_libraries(rslang-markdown-probe PRIVATE core libcmark-gfm)
 
 add_library(
     rslang-com-abi-probe SHARED
+    com-archive-file-system.cpp
     com-artifact.cpp
     com-blob.cpp
     com-compression.cpp
@@ -124,7 +125,7 @@ add_library(
 )
 add_library(rslang-platform-sample SHARED platform-sample.cpp)
 target_compile_features(rslang-com-abi-probe PRIVATE cxx_std_20)
-target_link_libraries(rslang-com-abi-probe PRIVATE compiler-core core)
+target_link_libraries(rslang-com-abi-probe PRIVATE compiler-core core miniz)
 set_target_properties(
     rslang-com-abi-probe rslang-platform-sample
     PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"

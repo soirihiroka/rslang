@@ -1,5 +1,8 @@
 //! Rust port of the Slang shader compiler.
 
+#[path = "../source/core/slang-archive-file-system.rs"]
+pub mod archive_file_system;
+
 #[path = "../source/compiler-core/slang-artifact-desc-util.rs"]
 pub mod artifact_desc_util;
 
@@ -150,6 +153,9 @@ pub mod rich_diagnostics_render;
 #[path = "../source/core/slang-riff.rs"]
 pub mod riff;
 
+#[path = "../source/core/slang-riff-file-system.rs"]
+pub mod riff_file_system;
+
 #[path = "../source/core/slang-semantic-version.rs"]
 pub mod semantic_version;
 
@@ -194,3 +200,6 @@ pub mod type_system_shared;
 
 #[path = "../source/core/slang-uint-set.rs"]
 pub mod uint_set;
+
+#[path = "../source/core/slang-zip-file-system.rs"]
+pub mod zip_file_system;
