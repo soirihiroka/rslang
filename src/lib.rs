@@ -15,6 +15,12 @@ pub mod char_encode;
 #[path = "../source/core/slang-char-util.rs"]
 pub mod char_util;
 
+#[path = "../source/core/slang-command-line.rs"]
+pub mod command_line;
+
+#[path = "../source/compiler-core/slang-command-line-args.rs"]
+pub mod command_line_args;
+
 #[path = "../source/slang/slang-compiler.rs"]
 pub mod compiler;
 

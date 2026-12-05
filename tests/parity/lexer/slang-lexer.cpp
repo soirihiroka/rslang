@@ -167,6 +167,7 @@ void writeSourceLocCases()
               << '\t' << (empty.findSourceFileByContent(nullptr) == bomOnly) << '\n';
 }
 
+int printCommandLineCases();
 int printPrimitiveTypes();
 
 int main(int argc, char** argv)
@@ -209,6 +210,8 @@ int main(int argc, char** argv)
         writeJsonCases();
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "command-line")
+        return printCommandLineCases();
     if (argc == 2 && std::string_view(argv[1]) == "primitive-types")
         return printPrimitiveTypes();
     if (argc == 2 && std::string_view(argv[1]) == "core-values")
