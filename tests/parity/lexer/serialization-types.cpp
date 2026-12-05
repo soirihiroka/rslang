@@ -85,9 +85,7 @@ static void writeStringTable()
     entries.add(toSlice(""));
 
     List<char> table;
-    SerialStringTableUtil::encodeStringTable(
-        ConstArrayView<UnownedStringSlice>(entries.getBuffer(), entries.getCount()),
-        table);
+    SerialStringTableUtil::encodeStringTable(entries.getArrayView(), table);
     std::cout << "stringBytes\t" << table.getCount() << '\t';
     bytes(table.getBuffer(), table.getCount());
     std::cout << '\n';
@@ -98,7 +96,7 @@ static void writeStringTable()
     appended.add(toSlice("seed"));
     SerialStringTableUtil::appendDecodedStringTable(table.getBuffer(), table.getCount(), appended);
 
-    StringSlicePool remapped;
+    StringSlicePool remapped(StringSlicePool::Style::Default);
     remapped.add(toSlice("seed"));
     List<StringSlicePool::Handle> handles;
     SerialStringTableUtil::calcStringSlicePoolMap(decoded, remapped, handles);
@@ -109,7 +107,7 @@ static void writeStringTable()
                   << StringSlicePool::asIndex(handles[i]);
     std::cout << '\n';
 
-    StringSlicePool direct;
+    StringSlicePool direct(StringSlicePool::Style::Default);
     direct.add(toSlice("discard"));
     SerialStringTableUtil::decodeStringTable(table.getBuffer(), table.getCount(), direct);
     SerialStringTableUtil::encodeStringTable(direct, table);
@@ -129,9 +127,7 @@ static void writeStringTable()
     const char prefix[]{char(0xf8), char(0x88), char(0x80), char(0x80), char(0x80)};
     std::memcpy(extended.data(), prefix, sizeof(prefix));
     UnownedStringSlice payload(extended.data() + sizeof(prefix), size_t(longSize));
-    SerialStringTableUtil::encodeStringTable(
-        ConstArrayView<UnownedStringSlice>(&payload, 1),
-        table);
+    SerialStringTableUtil::encodeStringTable(makeConstArrayViewSingle(payload), table);
     SerialStringTableUtil::decodeStringTable(extended.data(), extended.size(), decoded);
     std::cout << "extended\t" << table.getCount() << '\t'
               << (table.getCount() == longSize &&
