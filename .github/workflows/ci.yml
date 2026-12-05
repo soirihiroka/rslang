@@ -86,7 +86,7 @@ jobs:
             "$RUNNER_TEMP/slang-bin/libslang-llvm-rslang-fixture.so"
           "$RUNNER_TEMP/slang-bin/rslang-lexer-probe" upstream-unit-tests
           RSLANG_COM_ABI_PROBE="$RUNNER_TEMP/slang-bin/librslang-com-abi-probe.so" \
-            cargo +stable test --locked --lib miniz_zip_layout_matches_native -- --ignored
+            cargo +stable test --locked --lib -- --ignored
           RSLANG_PLATFORM_VALUE="test platform value" \
           RSLANG_PLATFORM_LIBRARY="$RUNNER_TEMP/slang-bin/librslang-platform-sample.so" \
           RSLANG_PLATFORM_UNCLOSABLE_LIBRARY="$RUNNER_TEMP/slang-bin/libslang-llvm-rslang-fixture.so" \

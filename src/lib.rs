@@ -144,6 +144,9 @@ pub mod preprocessor;
 #[path = "../source/slang/slang-profile.rs"]
 pub mod profile;
 
+#[path = "../source/slang/slang-repro-validator.rs"]
+pub mod repro_validator;
+
 #[path = "../source/slang/slang-rich-diagnostics.rs"]
 pub mod rich_diagnostics;
 
