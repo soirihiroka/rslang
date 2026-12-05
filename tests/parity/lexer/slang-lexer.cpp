@@ -174,11 +174,17 @@ int printCommandLineCases();
 int printPerfectHashCases();
 int printPrimitiveTypes();
 void printStringUtilityCases();
+void printIoCases(const char* executable, const char* root);
 void printPlatformCases(const char* executable, const char* regular, const char* persistent);
 
 int main(int argc, char** argv)
 {
     using namespace Slang;
+    if (argc == 3 && std::string_view(argv[1]) == "io")
+    {
+        printIoCases(argv[0], argv[2]);
+        return 0;
+    }
     if (argc == 4 && std::string_view(argv[1]) == "platform")
     {
         printPlatformCases(argv[0], argv[2], argv[3]);

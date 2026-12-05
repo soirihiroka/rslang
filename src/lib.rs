@@ -57,6 +57,9 @@ pub mod hlsl_to_vulkan_layout_options;
 #[path = "../source/compiler-core/slang-include-system.rs"]
 pub mod include_system;
 
+#[path = "../source/core/slang-io.rs"]
+pub mod io;
+
 #[path = "../source/compiler-core/slang-json-diagnostics.rs"]
 pub mod json_diagnostics;
 

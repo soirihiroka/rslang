@@ -11,6 +11,8 @@ use std::{
 
 use crate::include_system::{FAIL, NOT_FOUND, OK, SlangResult};
 
+pub use crate::io::{combine_path_into, is_path_delimiter, path_file_name, path_parent};
+
 pub const NOT_IMPLEMENTED: SlangResult = 0x8000_4001_u32 as i32;
 pub const NOT_AVAILABLE: SlangResult = 0x8200_0007_u32 as i32;
 
@@ -92,40 +94,6 @@ pub const fn platform_kind() -> PlatformKind {
     } else {
         PlatformKind::Unknown
     }
-}
-
-pub fn is_path_delimiter(byte: u8) -> bool {
-    matches!(byte, b'/' | b'\\')
-}
-
-pub fn path_file_name(path: &[u8]) -> &[u8] {
-    path.rsplit(|&byte| is_path_delimiter(byte))
-        .next()
-        .unwrap_or_default()
-}
-
-pub fn path_parent(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|&byte| is_path_delimiter(byte)) {
-        Some(index) => &path[..index],
-        None => b"",
-    }
-}
-
-pub fn combine_path_into(parent: &[u8], name: &[u8], out: &mut Vec<u8>) {
-    out.clear();
-    out.extend_from_slice(parent);
-    if !parent.is_empty() && !name.is_empty() {
-        if !parent.last().copied().is_some_and(is_path_delimiter) {
-            let prefix = &parent[..parent.len().min(32)];
-            out.push(if cfg!(windows) && !prefix.contains(&b'/') {
-                b'\\'
-            } else {
-                b'/'
-            });
-        }
-        debug_assert!(!is_path_delimiter(name[0]));
-    }
-    out.extend_from_slice(name);
 }
 
 pub fn append_platform_file_name(name: &[u8], out: &mut Vec<u8>) {
@@ -395,7 +363,7 @@ mod native {
 
     use crate::{char_encode::Encoding, include_system::CANNOT_OPEN};
 
-    pub(super) fn wide(bytes: &[u8]) -> Vec<u16> {
+    pub(crate) fn wide(bytes: &[u8]) -> Vec<u16> {
         let mut encoded = Vec::new();
         Encoding::Utf16.encode(bytes, &mut encoded);
         let mut wide: Vec<_> = encoded
@@ -471,7 +439,7 @@ mod native {
     }
 
     pub fn instance_path(out: &mut Vec<u8>) -> SlangResult {
-        let path = windows_module_file_name(ptr::null_mut());
+        let path = crate::io::executable_path();
         out.clear();
         out.extend_from_slice(path_parent(&path));
         if out.is_empty() { FAIL } else { OK }
@@ -480,6 +448,12 @@ mod native {
     pub(crate) fn windows_module_file_name(
         handle: windows_sys::Win32::Foundation::HMODULE,
     ) -> Vec<u8> {
+        decode_wide(&windows_module_path_wide(handle))
+    }
+
+    pub(crate) fn windows_module_path_wide(
+        handle: windows_sys::Win32::Foundation::HMODULE,
+    ) -> Vec<u16> {
         use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 
         let mut name = vec![0; 1024];
@@ -490,7 +464,8 @@ mod native {
                 return Vec::new();
             }
             if len < name.len() {
-                return decode_wide(&name[..len]);
+                name.truncate(len);
+                return name;
             }
             name.resize(name.len() + name.len() / 2, 0);
         }
@@ -549,7 +524,10 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::windows_module_file_name;
+pub(crate) use native::{
+    decode_wide as windows_decode_wide, wide as windows_wide, windows_module_file_name,
+    windows_module_path_wide,
+};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("Slang platform support requires a Unix or Windows target");

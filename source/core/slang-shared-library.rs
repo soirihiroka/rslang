@@ -17,7 +17,8 @@ use crate::{
         SlangUnknownVTable, SlangUuid,
     },
     include_system::{OK, SlangResult},
-    platform::{SharedLibrary, combine_path_into},
+    io::combine_path_into,
+    platform::SharedLibrary,
     source_loc::c_string_prefix,
 };
 

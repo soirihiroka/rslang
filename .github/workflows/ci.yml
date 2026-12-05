@@ -96,7 +96,7 @@ jobs:
               --test name_convention --test type_text --test diagnostics --test generated_diagnostics \
               --test preprocessor --test string_escape --test json --test core_values --test capability_profiles \
               --test primitive_types --test command_line --test perfect_hash --test compiler_options \
-              --test command_options --test string_util --test artifact_descriptors --test markdown --test com_blob --test platform -- --ignored
+              --test command_options --test string_util --test artifact_descriptors --test markdown --test com_blob --test platform --test io -- --ignored
 
   build-other-hosts:
     strategy:
@@ -110,3 +110,5 @@ jobs:
           submodules: true
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
+      - if: runner.os == 'Windows'
+        run: cargo +stable test --locked --test io

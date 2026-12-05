@@ -8,6 +8,7 @@ use std::ffi::CStr;
 
 use crate::{
     include_system::{NOT_FOUND, OK, SlangResult},
+    io::{find_last_separator, path_extension, path_file_name, path_file_name_without_extension},
     profile::SourceLanguage,
     type_text_util::{compile_target as target, find_compile_target_from_extension},
 };
@@ -376,7 +377,7 @@ impl ArtifactDesc {
     }
 
     pub fn for_path(path: &[u8]) -> Self {
-        Self::for_extension(base_file_names(path).1.unwrap_or_default())
+        Self::for_extension(path_extension(path).unwrap_or_default())
     }
 
     fn default_extension(self) -> Option<(&'static [u8], &'static [u8])> {
@@ -429,7 +430,7 @@ impl ArtifactDesc {
     }
 
     pub fn base_name_from_path(self, path: &[u8]) -> &[u8] {
-        self.base_name_from_name(&path[file_name_start(path)..])
+        self.base_name_from_name(path_file_name(path))
     }
 
     pub fn base_name_from_name(self, name: &[u8]) -> &[u8] {
@@ -441,7 +442,7 @@ impl ArtifactDesc {
 
         match self.default_extension() {
             Some((extension, suffix)) if !extension.is_empty() || !suffix.is_empty() => {
-                base_file_names(name).0
+                path_file_name_without_extension(name)
             }
             _ => name,
         }
@@ -476,7 +477,7 @@ impl ArtifactDesc {
 
     pub fn calc_path(self, path: &[u8], output: &mut Vec<u8>) -> SlangResult {
         output.clear();
-        let (directory, base) = path.split_at(file_name_start(path));
+        let (directory, base) = path.split_at(find_last_separator(path).map_or(0, |pos| pos + 1));
         output.extend_from_slice(directory);
         self.calc_name(base, output)
     }
@@ -585,20 +586,5 @@ impl ArtifactPayload {
             Payload::SourceMap => b"map",
             _ => return None,
         })
-    }
-}
-
-fn file_name_start(path: &[u8]) -> usize {
-    path.iter()
-        .rposition(|&byte| matches!(byte, b'/' | b'\\'))
-        .map_or(0, |pos| pos + 1)
-}
-
-fn base_file_names(path: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let file = &path[file_name_start(path)..];
-    if let Some(dot) = file.iter().rposition(|&byte| byte == b'.') {
-        (&file[..dot], Some(&file[dot + 1..]))
-    } else {
-        (file, None)
     }
 }

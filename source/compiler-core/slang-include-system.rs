@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::{
+    io::is_absolute_path,
     source_loc::{PathInfo, PathKind, SourceFileRef, SourceManager, c_string_prefix},
     string_util::get_slice,
 };
@@ -103,7 +104,7 @@ impl<'a> IncludeSystem<'a> {
         from_path: &[u8],
         path: &[u8],
     ) -> Result<PathInfo, SlangResult> {
-        let combined = if from_path.is_empty() || is_absolute(path) {
+        let combined = if from_path.is_empty() || is_absolute_path(path) {
             self.simplify_path(path)
         } else {
             let blob = self.file_system.combined_path(
@@ -153,7 +154,7 @@ impl<'a> IncludeSystem<'a> {
         included_from: &[u8],
         mode: IncludeMode,
     ) -> Result<PathInfo, SlangResult> {
-        if is_absolute(path) {
+        if is_absolute_path(path) {
             return self.find_relative(PathType::Directory, b"", path);
         }
         if mode == IncludeMode::Quote {
@@ -241,19 +242,4 @@ impl<'a> IncludeSystem<'a> {
 
 fn decoded_blob(blob: &Option<Blob>) -> &[u8] {
     get_slice(blob.as_deref()).unwrap_or_default()
-}
-
-fn is_absolute(path: &[u8]) -> bool {
-    let delimiter = |byte| matches!(byte, b'/' | b'\\');
-    if path.first().copied().is_some_and(delimiter) {
-        return true;
-    }
-    if cfg!(windows) {
-        let first = path
-            .split(|&byte| delimiter(byte))
-            .next()
-            .unwrap_or_default();
-        return first.is_empty() || matches!(first, [letter, b':'] if letter.is_ascii_alphabetic());
-    }
-    false
 }

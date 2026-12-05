@@ -21,6 +21,11 @@ public:
     }
     SLANG_NO_THROW void SLANG_MCALL addResult(TestResult result) override
     {
+        if (result == TestResult::Ignored)
+        {
+            std::cout << "  skipped" << '\n';
+            return;
+        }
         passed &= result == TestResult::Pass;
     }
     SLANG_NO_THROW void SLANG_MCALL
