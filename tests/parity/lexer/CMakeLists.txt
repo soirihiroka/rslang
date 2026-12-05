@@ -14,3 +14,19 @@ add_executable(
 target_compile_features(rslang-lexer-probe PRIVATE cxx_std_20)
 target_include_directories(rslang-lexer-probe PRIVATE ${slang_SOURCE_DIR}/tools)
 target_link_libraries(rslang-lexer-probe PRIVATE compiler-core core)
+
+add_executable(
+    rslang-generated-diagnostics-probe
+    generated-diagnostics.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-diagnostics.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-rich-diagnostics.cpp
+)
+target_compile_features(rslang-generated-diagnostics-probe PRIVATE cxx_std_20)
+# This probe invokes the original compiler diagnostic definitions for scalar and name inputs.
+# Discard unused AST and IR diagnostic routines so the probe can link against compiler-core.
+target_compile_options(rslang-generated-diagnostics-probe PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(rslang-generated-diagnostics-probe PRIVATE -Wl,--gc-sections)
+target_link_libraries(
+    rslang-generated-diagnostics-probe
+    PRIVATE compiler-core core slang-fiddle-output slang-capability-defs SPIRV-Headers::SPIRV-Headers
+)
