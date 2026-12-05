@@ -266,11 +266,14 @@ static void writeIrRecords()
 }
 
 int writeSourceLocations();
+int writeBlobBuilder();
 
 int main(int argc, char* argv[])
 {
     if (argc == 2 && std::strcmp(argv[1], "source-loc") == 0)
         return writeSourceLocations();
+    if (argc == 2 && std::strcmp(argv[1], "blob-builder") == 0)
+        return writeBlobBuilder();
     writeTags();
     writeStringTable();
     writeRiffArrays();

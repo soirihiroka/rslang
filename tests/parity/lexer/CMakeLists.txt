@@ -70,6 +70,7 @@ target_link_libraries(
 
 add_executable(
     rslang-serialization-probe
+    blob-builder.cpp
     serialization-source-loc.cpp
     serialization-types.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-types.cpp

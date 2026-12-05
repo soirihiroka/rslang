@@ -27,6 +27,9 @@ pub mod base_type_info;
 #[path = "../source/core/slang-blob.rs"]
 pub mod blob;
 
+#[path = "../source/core/slang-blob-builder.rs"]
+pub mod blob_builder;
+
 #[path = "../source/core/slang-builtin-module-cache.rs"]
 pub mod builtin_module_cache;
 
@@ -161,6 +164,9 @@ pub mod preprocessor;
 
 #[path = "../source/slang/slang-profile.rs"]
 pub mod profile;
+
+#[path = "../source/core/slang-relative-ptr.rs"]
+pub mod relative_ptr;
 
 #[path = "../source/slang/slang-repro-validator.rs"]
 pub mod repro_validator;
