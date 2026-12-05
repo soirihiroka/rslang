@@ -27,6 +27,7 @@ The compiler invariant, test, and review guidance adapts the pinned upstream [AG
 
 - Use GitHub Actions for all builds and tests. Run a local build or test only if the user explicitly requests it.
 - Run relevant `slang-test` fixtures from the upstream checkout root. Start with the smallest fixture that reaches the changed compiler stage, then run the relevant broader suite. Use a direct native comparison for implementation files without a `slang-test` fixture. Compare the native and Rust implementations with the same inputs, options, and target profiles. Check diagnostic IDs, severity, and source locations when relevant.
+- For native SPIR-V validation in parity fixtures, set `SLANG_RUN_SPIRV_VALIDATION=1` and use the `slang-glslang` validator from the pinned upstream build.
 - Verify the workflow for the exact commit with `gh run list --commit <sha>` and `gh run watch <run-id> --exit-status`. Inspect failures with `gh run view <run-id> --log-failed`.
 
 ## Required adversarial review

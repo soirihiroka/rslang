@@ -85,7 +85,7 @@ jobs:
           cmake --build "$RUNNER_TEMP/slang-build" \
             --target rslang-markdown-probe rslang-lexer-probe rslang-generated-diagnostics-probe \
               rslang-preprocessor-probe rslang-capability-probe rslang-com-abi-probe rslang-platform-sample \
-              rslang-spirv-grammar-probe rslang-ir-insts-probe --parallel 4
+              rslang-spirv-grammar-probe rslang-ir-insts-probe rslang-serialization-probe --parallel 4
           cp "$RUNNER_TEMP/slang-bin/librslang-platform-sample.so" \
             "$RUNNER_TEMP/slang-bin/libslang-llvm-rslang-fixture.so"
           "$RUNNER_TEMP/slang-bin/rslang-lexer-probe" upstream-unit-tests
@@ -102,6 +102,7 @@ jobs:
             RSLANG_CAPABILITY_PROBE="$RUNNER_TEMP/slang-bin/rslang-capability-probe" \
             RSLANG_SPIRV_GRAMMAR_PROBE="$RUNNER_TEMP/slang-bin/rslang-spirv-grammar-probe" \
             RSLANG_IR_INSTS_PROBE="$RUNNER_TEMP/slang-bin/rslang-ir-insts-probe" \
+            RSLANG_SERIALIZATION_PROBE="$RUNNER_TEMP/slang-bin/rslang-serialization-probe" \
             SLANG_TEST_ROOT="$GITHUB_WORKSPACE/upstream-slang/tests" \
             cargo +stable test --locked --test lexer --test source_loc --test include_system \
               --test name_convention --test type_text --test diagnostics --test generated_diagnostics \
@@ -111,7 +112,8 @@ jobs:
               --test com_blob --test platform --test io --test file_system --test artifact \
               --test source_embed --test offset_container --test stream --test riff \
               --test compression --test archive_file_system --test builtin_module_cache \
-              --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts -- --ignored
+              --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts \
+              --test serialization_types -- --ignored
 
   build-other-hosts:
     strategy:
@@ -125,6 +127,6 @@ jobs:
           submodules: true
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
-      - run: cargo +stable test --locked --test compression --test file_system --test archive_file_system --test builtin_module_cache --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts
+      - run: cargo +stable test --locked --test compression --test file_system --test archive_file_system --test builtin_module_cache --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts --test serialization_types
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --test io --test stream

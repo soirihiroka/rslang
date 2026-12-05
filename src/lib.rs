@@ -180,6 +180,12 @@ pub mod riff_file_system;
 #[path = "../source/core/slang-semantic-version.rs"]
 pub mod semantic_version;
 
+#[path = "../source/slang/serialization/slang-serialize-ir-types.rs"]
+pub mod serialize_ir_types;
+
+#[path = "../source/slang/serialization/slang-serialize-types.rs"]
+pub mod serialize_types;
+
 #[path = "../source/core/slang-shared-library.rs"]
 pub mod shared_library;
 

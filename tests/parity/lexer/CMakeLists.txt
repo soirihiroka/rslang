@@ -68,6 +68,18 @@ target_link_libraries(
     PRIVATE compiler-core core slang-fiddle-output slang-capability-defs SPIRV-Headers::SPIRV-Headers
 )
 
+add_executable(
+    rslang-serialization-probe
+    serialization-types.cpp
+    ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-types.cpp
+    ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-ir-types.cpp
+)
+target_compile_features(rslang-serialization-probe PRIVATE cxx_std_20)
+target_link_libraries(
+    rslang-serialization-probe
+    PRIVATE compiler-core core slang-fiddle-output slang-capability-defs SPIRV-Headers::SPIRV-Headers
+)
+
 add_executable(rslang-spirv-grammar-probe spirv-core-grammar.cpp)
 target_compile_features(rslang-spirv-grammar-probe PRIVATE cxx_std_20)
 target_link_libraries(
