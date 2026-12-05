@@ -27,6 +27,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-byte-encode.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-line-args.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-options-writer.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-compression.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-diagnostic-warning-level.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-file-system.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-io.cpp
@@ -113,7 +114,14 @@ add_executable(
 target_compile_features(rslang-markdown-probe PRIVATE cxx_std_20)
 target_link_libraries(rslang-markdown-probe PRIVATE core libcmark-gfm)
 
-add_library(rslang-com-abi-probe SHARED com-artifact.cpp com-blob.cpp com-file-system.cpp com-shared-library.cpp)
+add_library(
+    rslang-com-abi-probe SHARED
+    com-artifact.cpp
+    com-blob.cpp
+    com-compression.cpp
+    com-file-system.cpp
+    com-shared-library.cpp
+)
 add_library(rslang-platform-sample SHARED platform-sample.cpp)
 target_compile_features(rslang-com-abi-probe PRIVATE cxx_std_20)
 target_link_libraries(rslang-com-abi-probe PRIVATE compiler-core core)

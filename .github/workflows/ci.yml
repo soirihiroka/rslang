@@ -52,7 +52,10 @@ jobs:
       - name: Compare compiler foundations with Slang
         shell: bash
         run: |
-          test "$(git -C external/cmark rev-parse HEAD)" = "$(git -C upstream-slang rev-parse HEAD:external/cmark)"
+          for dependency in cmark lz4 miniz; do
+            test "$(git -C "external/$dependency" rev-parse HEAD)" = \
+              "$(git -C upstream-slang rev-parse "HEAD:external/$dependency")"
+          done
           git -C upstream-slang submodule update --init --depth 1 --jobs 4 \
             external/cmark external/fast_float external/lua external/lz4 external/miniz \
             external/spirv-headers external/vulkan
@@ -98,7 +101,8 @@ jobs:
               --test primitive_types --test command_line --test perfect_hash --test compiler_options \
               --test command_options --test string_util --test artifact_descriptors --test markdown \
               --test com_blob --test platform --test io --test file_system --test artifact \
-              --test source_embed --test offset_container --test stream --test riff -- --ignored
+              --test source_embed --test offset_container --test stream --test riff \
+              --test compression -- --ignored
 
   build-other-hosts:
     strategy:
@@ -112,5 +116,6 @@ jobs:
           submodules: true
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
+      - run: cargo +stable test --locked --test compression
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --test io --test stream

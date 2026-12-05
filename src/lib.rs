@@ -60,6 +60,9 @@ pub mod compiler_options;
 #[path = "../source/compiler-core/slang-core-diagnostics.rs"]
 pub mod core_diagnostics;
 
+#[path = "../source/core/slang-deflate-compression-system.rs"]
+pub mod deflate_compression_system;
+
 #[path = "../source/compiler-core/slang-diagnostic-sink.rs"]
 pub mod diagnostic_sink;
 
@@ -98,6 +101,9 @@ pub mod json_value;
 
 #[path = "../source/compiler-core/slang-lexer.rs"]
 pub mod lexer;
+
+#[path = "../source/core/slang-lz4-compression-system.rs"]
+pub mod lz4_compression_system;
 
 #[path = "../source/slang/slang-markdown.rs"]
 pub mod markdown;

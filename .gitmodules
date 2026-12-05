@@ -1,3 +1,9 @@
 [submodule "cmark-gfm"]
 	path = external/cmark
 	url = https://github.com/swiftlang/swift-cmark.git
+[submodule "external/lz4"]
+	path = external/lz4
+	url = https://github.com/lz4/lz4
+[submodule "external/miniz"]
+	path = external/miniz
+	url = https://github.com/richgel999/miniz

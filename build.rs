@@ -2,6 +2,7 @@ use std::{env, io::Write, path::PathBuf, process::Stdio};
 
 fn main() {
     configure_backtrace();
+    build_compression_libraries();
     println!("cargo:rerun-if-changed=external/cmark");
     let build_directory = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("cmark");
     let library_directory = build_directory.join("lib");
@@ -20,6 +21,35 @@ fn main() {
         library_directory.display()
     );
     println!("cargo:rustc-link-lib=static=cmark-gfm");
+}
+
+fn build_compression_libraries() {
+    println!("cargo:rerun-if-changed=external/lz4/lib");
+    cc::Build::new()
+        .file("external/lz4/lib/lz4.c")
+        .compile("rslang-lz4");
+
+    println!("cargo:rerun-if-changed=external/miniz");
+    let build_directory = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("miniz");
+    let library_directory = build_directory.join("lib");
+    cmake::Config::new("external/miniz")
+        .out_dir(&build_directory)
+        .profile("Release")
+        .define("BUILD_SHARED_LIBS", "OFF")
+        .define("BUILD_EXAMPLES", "OFF")
+        .define("BUILD_TESTS", "OFF")
+        .define("INSTALL_PROJECT", "OFF")
+        .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON")
+        .define("CMAKE_ARCHIVE_OUTPUT_DIRECTORY", &library_directory)
+        .define("CMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE", &library_directory)
+        .build_target("miniz")
+        .build();
+
+    println!(
+        "cargo:rustc-link-search=native={}",
+        library_directory.display()
+    );
+    println!("cargo:rustc-link-lib=static=miniz");
 }
 
 fn configure_backtrace() {
