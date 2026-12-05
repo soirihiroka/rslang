@@ -560,7 +560,12 @@ impl TokenReader {
         let token = self.next_token(0);
         if token.kind != expected {
             return Err(TextFormatError(
-                [b"Text parsing error: unexpected '", &token.content, b"'."].concat(),
+                [
+                    b"Text parsing error: unexpected '".as_slice(),
+                    token.content.as_slice(),
+                    b"'.",
+                ]
+                .concat(),
             ));
         }
         self.read_token()?;
