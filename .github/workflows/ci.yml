@@ -78,4 +78,5 @@ jobs:
             SLANG_TEST_ROOT="$GITHUB_WORKSPACE/upstream-slang/tests" \
             cargo +stable test --locked --test lexer --test source_loc --test include_system \
               --test name_convention --test type_text --test diagnostics --test generated_diagnostics \
-              --test preprocessor --test string_escape --test json --test core_values --test capability_profiles -- --ignored
+              --test preprocessor --test string_escape --test json --test core_values --test capability_profiles \
+              --test primitive_types -- --ignored

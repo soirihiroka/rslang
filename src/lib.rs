@@ -1,5 +1,11 @@
 //! Rust port of the Slang shader compiler.
 
+#[path = "../source/slang/slang-base-type-info.rs"]
+pub mod base_type_info;
+
+#[path = "../source/core/slang-byte-encode-util.rs"]
+pub mod byte_encode_util;
+
 #[path = "../source/slang/slang-capability.rs"]
 pub mod capability;
 
@@ -86,6 +92,9 @@ pub mod token;
 
 #[path = "../source/core/slang-type-text-util.rs"]
 pub mod type_text_util;
+
+#[path = "../source/slang/slang-type-system-shared.rs"]
+pub mod type_system_shared;
 
 #[path = "../source/core/slang-uint-set.rs"]
 pub mod uint_set;

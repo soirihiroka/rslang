@@ -5,10 +5,13 @@ add_executable(
     include-system.cpp
     json.cpp
     name-convention.cpp
+    primitive-types.cpp
     slang-lexer.cpp
     string-escape.cpp
     type-text.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-base-type-info.cpp
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-byte-encode.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-diagnostic-warning-level.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json-native.cpp
