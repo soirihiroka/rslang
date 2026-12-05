@@ -135,6 +135,9 @@ pub mod rich_diagnostics;
 #[path = "../source/compiler-core/slang-rich-diagnostics-render.rs"]
 pub mod rich_diagnostics_render;
 
+#[path = "../source/core/slang-riff.rs"]
+pub mod riff;
+
 #[path = "../source/core/slang-semantic-version.rs"]
 pub mod semantic_version;
 

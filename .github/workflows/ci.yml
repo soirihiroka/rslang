@@ -98,7 +98,7 @@ jobs:
               --test primitive_types --test command_line --test perfect_hash --test compiler_options \
               --test command_options --test string_util --test artifact_descriptors --test markdown \
               --test com_blob --test platform --test io --test file_system --test artifact \
-              --test source_embed --test offset_container --test stream -- --ignored
+              --test source_embed --test offset_container --test stream --test riff -- --ignored
 
   build-other-hosts:
     strategy:

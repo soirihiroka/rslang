@@ -16,6 +16,7 @@ add_executable(
     slang-lexer.cpp
     source-embed.cpp
     stream.cpp
+    riff.cpp
     string-escape.cpp
     string-util.cpp
     type-text.cpp
@@ -35,6 +36,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-name-convention.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-offset-container.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-path.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-riff.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-map.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-semantic-version.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-embed-util.cpp

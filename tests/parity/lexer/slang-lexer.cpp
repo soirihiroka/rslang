@@ -176,6 +176,7 @@ int printPerfectHashCases();
 int printPrimitiveTypes();
 void printSourceEmbedCases();
 int printStreamCases(const char* root);
+void printRiffCases();
 void printStringUtilityCases();
 void printIoCases(const char* executable, const char* root);
 void printPlatformCases(const char* executable, const char* regular, const char* persistent);
@@ -190,6 +191,11 @@ int main(int argc, char** argv)
     }
     if (argc == 3 && std::string_view(argv[1]) == "stream")
         return printStreamCases(argv[2]);
+    if (argc == 2 && std::string_view(argv[1]) == "riff")
+    {
+        printRiffCases();
+        return 0;
+    }
     if (argc == 4 && std::string_view(argv[1]) == "platform")
     {
         printPlatformCases(argv[0], argv[2], argv[3]);
