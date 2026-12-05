@@ -15,6 +15,9 @@ pub mod lexer;
 #[path = "../source/compiler-core/slang-name.rs"]
 pub mod name;
 
+#[path = "../source/core/slang-name-value.rs"]
+pub mod name_value;
+
 #[path = "../source/compiler-core/slang-source-loc.rs"]
 pub mod source_loc;
 
@@ -26,3 +29,6 @@ pub mod string_slice_pool;
 
 #[path = "../source/compiler-core/slang-token.rs"]
 pub mod token;
+
+#[path = "../source/core/slang-type-text-util.rs"]
+pub mod type_text_util;
