@@ -56,6 +56,18 @@ target_compile_features(rslang-lexer-probe PRIVATE cxx_std_20)
 target_include_directories(rslang-lexer-probe PRIVATE ${slang_SOURCE_DIR}/tools)
 target_link_libraries(rslang-lexer-probe PRIVATE compiler-core core)
 
+add_executable(
+    rslang-ir-insts-probe
+    ir-insts.cpp
+    ${slang_SOURCE_DIR}/source/slang/ir/slang-ir-insts-info.cpp
+    ${slang_SOURCE_DIR}/source/slang/ir/slang-ir-insts-stable-names.cpp
+)
+target_compile_features(rslang-ir-insts-probe PRIVATE cxx_std_20)
+target_link_libraries(
+    rslang-ir-insts-probe
+    PRIVATE compiler-core core slang-fiddle-output slang-capability-defs SPIRV-Headers::SPIRV-Headers
+)
+
 add_executable(rslang-spirv-grammar-probe spirv-core-grammar.cpp)
 target_compile_features(rslang-spirv-grammar-probe PRIVATE cxx_std_20)
 target_link_libraries(

@@ -87,6 +87,12 @@ pub mod hlsl_to_vulkan_layout_options;
 #[path = "../source/core/slang-implicit-directory-collector.rs"]
 pub mod implicit_directory_collector;
 
+#[path = "../source/slang/ir/slang-ir-insts-info.rs"]
+pub mod ir_insts_info;
+
+#[path = "../source/slang/ir/slang-ir-insts-stable-names.rs"]
+pub mod ir_insts_stable_names;
+
 #[path = "../source/compiler-core/slang-include-system.rs"]
 pub mod include_system;
 
