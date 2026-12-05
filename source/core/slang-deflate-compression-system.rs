@@ -27,9 +27,9 @@ impl DeflateCompressionSystem {
     pub fn singleton() -> &'static CompressionSystem {
         static SYSTEM: CompressionSingleton = CompressionSingleton::new(&CompressionSystemVTable {
             unknown: CompressionSystem::SINGLETON_UNKNOWN,
-            system_type: Self::system_type,
-            compress: Self::compress,
-            decompress: Self::decompress,
+            system_type: DeflateCompressionSystem::system_type,
+            compress: DeflateCompressionSystem::compress,
+            decompress: DeflateCompressionSystem::decompress,
         });
         &SYSTEM.0
     }

@@ -171,9 +171,9 @@ impl Lz4CompressionSystem {
     pub fn singleton() -> &'static CompressionSystem {
         static SYSTEM: CompressionSingleton = CompressionSingleton::new(&CompressionSystemVTable {
             unknown: CompressionSystem::SINGLETON_UNKNOWN,
-            system_type: Self::system_type,
-            compress: Self::compress,
-            decompress: Self::decompress,
+            system_type: Lz4CompressionSystem::system_type,
+            compress: Lz4CompressionSystem::compress,
+            decompress: Lz4CompressionSystem::decompress,
         });
         &SYSTEM.0
     }
