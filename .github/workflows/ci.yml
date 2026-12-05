@@ -113,7 +113,7 @@ jobs:
               --test source_embed --test offset_container --test stream --test riff \
               --test compression --test archive_file_system --test builtin_module_cache \
               --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts \
-              --test serialization_types -- --ignored
+              --test serialization_types --test serialization_source_loc -- --ignored
 
   build-other-hosts:
     strategy:
@@ -127,6 +127,6 @@ jobs:
           submodules: true
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
-      - run: cargo +stable test --locked --test compression --test file_system --test archive_file_system --test builtin_module_cache --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts --test serialization_types
+      - run: cargo +stable test --locked --test compression --test file_system --test archive_file_system --test builtin_module_cache --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts --test serialization_types --test serialization_source_loc
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --test io --test stream

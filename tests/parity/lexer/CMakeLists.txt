@@ -70,9 +70,11 @@ target_link_libraries(
 
 add_executable(
     rslang-serialization-probe
+    serialization-source-loc.cpp
     serialization-types.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-types.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-ir-types.cpp
+    ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-source-loc.cpp
 )
 target_compile_features(rslang-serialization-probe PRIVATE cxx_std_20)
 target_link_libraries(

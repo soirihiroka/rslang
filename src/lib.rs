@@ -183,6 +183,9 @@ pub mod semantic_version;
 #[path = "../source/slang/serialization/slang-serialize-ir-types.rs"]
 pub mod serialize_ir_types;
 
+#[path = "../source/slang/serialization/slang-serialize-source-loc.rs"]
+pub mod serialize_source_loc;
+
 #[path = "../source/slang/serialization/slang-serialize-types.rs"]
 pub mod serialize_types;
 

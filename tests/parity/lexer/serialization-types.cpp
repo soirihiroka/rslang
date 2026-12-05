@@ -265,8 +265,12 @@ static void writeIrRecords()
     std::cout << '\n';
 }
 
-int main()
+int writeSourceLocations();
+
+int main(int argc, char* argv[])
 {
+    if (argc == 2 && std::strcmp(argv[1], "source-loc") == 0)
+        return writeSourceLocations();
     writeTags();
     writeStringTable();
     writeRiffArrays();
