@@ -30,3 +30,20 @@ target_link_libraries(
     rslang-generated-diagnostics-probe
     PRIVATE compiler-core core slang-fiddle-output slang-capability-defs SPIRV-Headers::SPIRV-Headers
 )
+
+add_executable(
+    rslang-preprocessor-probe
+    ../preprocessor/preprocessor.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-compiler.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-diagnostics.cpp
+    ${slang_SOURCE_DIR}/source/slang/slang-rich-diagnostics.cpp
+)
+target_compile_features(rslang-preprocessor-probe PRIVATE cxx_std_20)
+# The probe includes the preprocessor implementation to install its private warning tracker.
+# Drop the unused linkage overload and unrelated AST and IR diagnostic routines.
+target_compile_options(rslang-preprocessor-probe PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(rslang-preprocessor-probe PRIVATE -Wl,--gc-sections)
+target_link_libraries(
+    rslang-preprocessor-probe
+    PRIVATE compiler-core core slang-fiddle-output slang-capability-defs SPIRV-Headers::SPIRV-Headers
+)

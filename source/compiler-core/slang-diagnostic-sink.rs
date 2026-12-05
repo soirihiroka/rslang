@@ -155,7 +155,7 @@ impl AbortCompilation {
 pub type Emission<T = bool> = Result<T, AbortCompilation>;
 pub type SourceLocationLexer = fn(&[u8]) -> &[u8];
 
-pub trait SourceWarningStateTracker {
+pub trait SourceWarningStateTracker: std::any::Any {
     fn consume_warning_severity(&self, loc: SourceLoc, id: i32, severity: Severity) -> Severity;
 }
 

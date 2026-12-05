@@ -6,6 +6,9 @@ pub mod char_encode;
 #[path = "../source/core/slang-char-util.rs"]
 pub mod char_util;
 
+#[path = "../source/slang/slang-compiler.rs"]
+pub mod compiler;
+
 #[path = "../source/compiler-core/slang-core-diagnostics.rs"]
 pub mod core_diagnostics;
 
@@ -29,6 +32,9 @@ pub mod name_convention_util;
 
 #[path = "../source/core/slang-name-value.rs"]
 pub mod name_value;
+
+#[path = "../source/slang/preprocessor/slang-preprocessor.rs"]
+pub mod preprocessor;
 
 #[path = "../source/slang/slang-rich-diagnostics.rs"]
 pub mod rich_diagnostics;

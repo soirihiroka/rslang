@@ -200,8 +200,13 @@ impl PartialEq for PathInfo {
 
 impl Eq for PathInfo {}
 
-fn append_cpp_quoted_path(bytes: &[u8], output: &mut Vec<u8>) {
+pub(crate) fn append_cpp_quoted_path(bytes: &[u8], output: &mut Vec<u8>) {
     output.push(b'"');
+    append_cpp_escaped(bytes, output);
+    output.push(b'"');
+}
+
+pub(crate) fn append_cpp_escaped(bytes: &[u8], output: &mut Vec<u8>) {
     for (index, &byte) in bytes.iter().enumerate() {
         let escape = match byte {
             7 => b'a',
@@ -231,7 +236,6 @@ fn append_cpp_quoted_path(bytes: &[u8], output: &mut Vec<u8>) {
             output.push(byte);
         }
     }
-    output.push(b'"');
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -178,6 +178,22 @@ impl<'source> Token<'source> {
         self.flags |= NAME;
         self.spelling = Spelling::Name(name);
     }
+
+    pub(crate) fn add_flags(&mut self, flags: TokenFlags) {
+        self.flags |= flags & !NAME;
+    }
+
+    pub(crate) fn into_owned(self) -> Token<'static> {
+        Token {
+            kind: self.kind,
+            loc: self.loc,
+            flags: self.flags,
+            spelling: match self.spelling {
+                Spelling::Text(text) => Spelling::Text(Cow::Owned(text.into_owned())),
+                Spelling::Name(name) => Spelling::Name(name),
+            },
+        }
+    }
 }
 
 impl Default for Token<'_> {

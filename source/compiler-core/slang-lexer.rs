@@ -220,6 +220,22 @@ pub struct Lexer<'source, 'names> {
     suppress_diagnostics: bool,
 }
 
+/// A position between tokens, independent of the borrowed source bytes and name pool.
+#[derive(Clone, Copy)]
+pub(crate) struct LexerCheckpoint {
+    cursor: usize,
+    flags: TokenFlags,
+}
+
+impl Default for LexerCheckpoint {
+    fn default() -> Self {
+        Self {
+            cursor: 0,
+            flags: AT_START_OF_LINE | AFTER_WHITESPACE,
+        }
+    }
+}
+
 impl<'source, 'names> Lexer<'source, 'names> {
     pub fn new(
         input: &'source [u8],
@@ -240,6 +256,19 @@ impl<'source, 'names> Lexer<'source, 'names> {
 
     pub fn suppress_diagnostics(&mut self, suppress: bool) {
         self.suppress_diagnostics = suppress;
+    }
+
+    pub(crate) fn resume(&mut self, checkpoint: LexerCheckpoint) {
+        assert!(checkpoint.cursor <= self.input.len());
+        self.cursor = checkpoint.cursor;
+        self.flags = checkpoint.flags;
+    }
+
+    pub(crate) fn checkpoint(&self) -> LexerCheckpoint {
+        LexerCheckpoint {
+            cursor: self.cursor,
+            flags: self.flags,
+        }
     }
 
     pub fn diagnostics(&self) -> &[Diagnostic] {
