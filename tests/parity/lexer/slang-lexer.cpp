@@ -168,6 +168,7 @@ void writeSourceLocCases()
 }
 
 int printCommandLineCases();
+int printPerfectHashCases();
 int printPrimitiveTypes();
 
 int main(int argc, char** argv)
@@ -212,6 +213,8 @@ int main(int argc, char** argv)
     }
     if (argc == 2 && std::string_view(argv[1]) == "command-line")
         return printCommandLineCases();
+    if (argc == 2 && std::string_view(argv[1]) == "perfect-hash")
+        return printPerfectHashCases();
     if (argc == 2 && std::string_view(argv[1]) == "primitive-types")
         return printPrimitiveTypes();
     if (argc == 2 && std::string_view(argv[1]) == "core-values")

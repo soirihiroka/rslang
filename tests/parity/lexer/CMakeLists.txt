@@ -6,6 +6,7 @@ add_executable(
     include-system.cpp
     json.cpp
     name-convention.cpp
+    perfect-hash.cpp
     primitive-types.cpp
     slang-lexer.cpp
     string-escape.cpp

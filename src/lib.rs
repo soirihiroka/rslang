@@ -66,6 +66,12 @@ pub mod name_convention_util;
 #[path = "../source/core/slang-name-value.rs"]
 pub mod name_value;
 
+#[path = "../source/compiler-core/slang-perfect-hash.rs"]
+pub mod perfect_hash;
+
+#[path = "../source/compiler-core/slang-perfect-hash-codegen.rs"]
+pub mod perfect_hash_codegen;
+
 #[path = "../source/slang/preprocessor/slang-preprocessor.rs"]
 pub mod preprocessor;
 
@@ -92,6 +98,9 @@ pub mod string_escape_util;
 
 #[path = "../source/core/slang-string-slice-pool.rs"]
 pub mod string_slice_pool;
+
+#[path = "../source/core/slang-text-io.rs"]
+pub mod text_io;
 
 #[path = "../source/compiler-core/slang-token.rs"]
 pub mod token;
