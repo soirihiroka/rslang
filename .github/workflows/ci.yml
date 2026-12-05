@@ -98,7 +98,7 @@ jobs:
               --test primitive_types --test command_line --test perfect_hash --test compiler_options \
               --test command_options --test string_util --test artifact_descriptors --test markdown \
               --test com_blob --test platform --test io --test file_system --test artifact \
-              --test source_embed --test offset_container -- --ignored
+              --test source_embed --test offset_container --test stream -- --ignored
 
   build-other-hosts:
     strategy:
@@ -113,4 +113,4 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
       - if: runner.os == 'Windows'
-        run: cargo +stable test --locked --test io
+        run: cargo +stable test --locked --test io --test stream

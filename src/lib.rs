@@ -150,6 +150,9 @@ pub mod source_loc;
 #[path = "../source/compiler-core/slang-source-map.rs"]
 pub mod source_map;
 
+#[path = "../source/core/slang-stream.rs"]
+pub mod stream;
+
 #[path = "../source/core/slang-string-escape-util.rs"]
 pub mod string_escape_util;
 

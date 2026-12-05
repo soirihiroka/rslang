@@ -15,6 +15,7 @@ add_executable(
     primitive-types.cpp
     slang-lexer.cpp
     source-embed.cpp
+    stream.cpp
     string-escape.cpp
     string-util.cpp
     type-text.cpp
