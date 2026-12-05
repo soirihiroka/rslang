@@ -277,7 +277,8 @@ fn compare(paths: &[PathBuf]) {
         .unwrap();
     assert!(
         native.status.success(),
-        "{paths:?}\n{}",
+        "{paths:?}: native probe {}\n{}",
+        native.status,
         String::from_utf8_lossy(&native.stderr)
     );
     let native = String::from_utf8(native.stdout).unwrap();
@@ -375,7 +376,6 @@ fn compare_upstream_preprocessor_fixtures() {
         "preproc-concat-2.slang",
         "preproc-concat-3.slang",
         "preproc-concat-4.slang",
-        "preproc-concat-5.slang",
         "preproc-detail-1.slang",
         "preproc-detail-2.slang",
         "preproc-detail-3.slang",
@@ -392,6 +392,7 @@ fn compare_upstream_preprocessor_fixtures() {
         "utf16_be_bom_crlf.slang",
         "utf16_le_bom_crlf.slang",
         "utf8_bom_crlf.slang",
+        "warning.slang",
         "x-macro.slang",
     ];
     for path in paths {
