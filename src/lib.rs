@@ -3,6 +3,21 @@
 #[path = "../source/compiler-core/slang-artifact-desc-util.rs"]
 pub mod artifact_desc_util;
 
+#[path = "../source/compiler-core/slang-artifact-handler-impl.rs"]
+pub mod artifact_handler_impl;
+
+#[path = "../source/compiler-core/slang-artifact-helper.rs"]
+pub mod artifact_helper;
+
+#[path = "../source/compiler-core/slang-artifact-impl.rs"]
+pub mod artifact_impl;
+
+#[path = "../source/compiler-core/slang-artifact-representation-impl.rs"]
+pub mod artifact_representation_impl;
+
+#[path = "../source/compiler-core/slang-artifact-util.rs"]
+pub mod artifact_util;
+
 #[path = "../source/slang/slang-base-type-info.rs"]
 pub mod base_type_info;
 

@@ -106,10 +106,10 @@ add_executable(
 target_compile_features(rslang-markdown-probe PRIVATE cxx_std_20)
 target_link_libraries(rslang-markdown-probe PRIVATE core libcmark-gfm)
 
-add_library(rslang-com-abi-probe SHARED com-blob.cpp com-file-system.cpp com-shared-library.cpp)
+add_library(rslang-com-abi-probe SHARED com-artifact.cpp com-blob.cpp com-file-system.cpp com-shared-library.cpp)
 add_library(rslang-platform-sample SHARED platform-sample.cpp)
 target_compile_features(rslang-com-abi-probe PRIVATE cxx_std_20)
-target_link_libraries(rslang-com-abi-probe PRIVATE core)
+target_link_libraries(rslang-com-abi-probe PRIVATE compiler-core core)
 set_target_properties(
     rslang-com-abi-probe rslang-platform-sample
     PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"

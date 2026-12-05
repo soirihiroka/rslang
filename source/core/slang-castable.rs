@@ -341,6 +341,13 @@ pub fn get_castable(unknown: &ComPtr<SlangUnknown>) -> ComPtr<SlangCastable> {
     }
 }
 
+pub(crate) fn artifact_castable(unknown: &ComPtr<SlangUnknown>) -> ComPtr<SlangCastable> {
+    match unknown.query::<SlangCastable>() {
+        Ok(castable) if !castable.is_null() => castable,
+        _ => UnknownCastableAdapter::create(unknown.clone()),
+    }
+}
+
 impl ComPtr<SlangCastable> {
     /// Returns a borrowed pointer valid while the interface owner keeps it alive.
     pub fn cast_as(&self, uuid: &SlangUuid) -> *mut c_void {
@@ -440,7 +447,7 @@ pub struct BoxValue<T: BoxValueType> {
 }
 
 impl<T: BoxValueType> BoxValue<T> {
-    const VTABLE: BoxValueVTable = BoxValueVTable {
+    pub(crate) const VTABLE: BoxValueVTable = BoxValueVTable {
         castable: SlangCastableVTable {
             unknown: SlangUnknownVTable {
                 query_interface: Self::query_interface,
@@ -454,10 +461,18 @@ impl<T: BoxValueType> BoxValue<T> {
     };
 
     pub fn create(value: T) -> ComPtr<BoxValueInterface> {
+        unsafe { Self::create_with_vtable(value, &Self::VTABLE) }
+    }
+
+    /// # Safety
+    ///
+    /// The vtable must dispatch to the methods of this exact BoxValue type.
+    pub(crate) unsafe fn create_with_vtable(
+        value: T,
+        vtable: &'static BoxValueVTable,
+    ) -> ComPtr<BoxValueInterface> {
         let boxed = Box::new(Self {
-            interface: BoxValueInterface {
-                vtable: &Self::VTABLE,
-            },
+            interface: BoxValueInterface { vtable },
             reference_count: AtomicU32::new(1),
             value: UnsafeCell::new(value),
         });
