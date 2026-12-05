@@ -49,6 +49,7 @@ jobs:
             cargo +stable test --locked --test lexer_foundations --test char_encode --test name \
               --test source_map --test string_slice_pool -- --ignored
       - name: Compare compiler foundations with Slang
+        shell: bash
         run: |
           git -C upstream-slang submodule update --init --depth 1 --jobs 4 \
             external/cmark external/fast_float external/lua external/lz4 external/miniz \
