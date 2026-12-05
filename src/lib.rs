@@ -6,8 +6,14 @@ pub mod char_encode;
 #[path = "../source/core/slang-char-util.rs"]
 pub mod char_util;
 
+#[path = "../source/compiler-core/slang-lexer.rs"]
+pub mod lexer;
+
 #[path = "../source/compiler-core/slang-name.rs"]
 pub mod name;
+
+#[path = "../source/compiler-core/slang-source-loc.rs"]
+pub mod source_loc;
 
 #[path = "../source/compiler-core/slang-source-map.rs"]
 pub mod source_map;

@@ -5,6 +5,10 @@
 
 //! Token kinds, spellings, and flags used by the lexer.
 
+use std::borrow::Cow;
+
+use crate::{name::Name, source_loc::SourceLoc};
+
 macro_rules! define_token_types {
     ($($name:ident => $description:expr),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -109,3 +113,75 @@ pub const AT_START_OF_LINE: TokenFlags = 1 << 0;
 pub const AFTER_WHITESPACE: TokenFlags = 1 << 1;
 pub const SCRUBBING_NEEDED: TokenFlags = 1 << 2;
 pub const NAME: TokenFlags = 1 << 3;
+
+#[derive(Clone, Debug)]
+enum Spelling<'source> {
+    Text(Cow<'source, [u8]>),
+    Name(Name),
+}
+
+#[derive(Clone, Debug)]
+pub struct Token<'source> {
+    pub kind: TokenType,
+    pub loc: SourceLoc,
+    flags: TokenFlags,
+    spelling: Spelling<'source>,
+}
+
+impl<'source> Token<'source> {
+    pub fn new(
+        kind: TokenType,
+        text: impl Into<Cow<'source, [u8]>>,
+        loc: SourceLoc,
+        flags: TokenFlags,
+    ) -> Self {
+        Self {
+            kind,
+            loc,
+            flags: flags & !NAME,
+            spelling: Spelling::Text(text.into()),
+        }
+    }
+
+    pub fn flags(&self) -> TokenFlags {
+        self.flags
+    }
+
+    pub fn content(&self) -> &[u8] {
+        match &self.spelling {
+            Spelling::Text(text) => text,
+            Spelling::Name(name) => name.text(),
+        }
+    }
+
+    pub fn has_content(&self) -> bool {
+        !self.content().is_empty()
+    }
+
+    pub fn content_length(&self) -> usize {
+        self.content().len()
+    }
+
+    pub fn name(&self) -> Option<&Name> {
+        match &self.spelling {
+            Spelling::Text(_) => None,
+            Spelling::Name(name) => Some(name),
+        }
+    }
+
+    pub fn set_content(&mut self, text: impl Into<Cow<'source, [u8]>>) {
+        self.flags &= !NAME;
+        self.spelling = Spelling::Text(text.into());
+    }
+
+    pub fn set_name(&mut self, name: Name) {
+        self.flags |= NAME;
+        self.spelling = Spelling::Name(name);
+    }
+}
+
+impl Default for Token<'_> {
+    fn default() -> Self {
+        Self::new(TokenType::Unknown, &[][..], SourceLoc::default(), 0)
+    }
+}

@@ -4,3 +4,8 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
 repository = "https://github.com/soirihiroka/rslang"
+
+[dependencies]
+fast-float2 = "0.2"
+libm = "0.2"
+sha1 = "0.10.7"

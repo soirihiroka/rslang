@@ -4,9 +4,9 @@ rslang aims to port the [Slang shader compiler](https://github.com/shader-slang/
 
 The compatibility reference is [Slang commit `3024065830519bee5e45a13599ee5a6051edd90b`](https://github.com/shader-slang/slang/commit/3024065830519bee5e45a13599ee5a6051edd90b) on upstream's default branch, `master`.
 
-The Rust port follows the upstream `source/` layout. The port currently covers ASCII byte classification and conversion, source character encoding, token kinds and descriptions, interning for names and byte slices, and the in-memory source map. GitHub Actions compares these components directly with the pinned C++ implementation.
+The Rust port follows the upstream `source/` layout. The port currently covers character encoding and classification, interning, in-memory source maps and source locations, and the lexer and its literal-value readers. GitHub Actions compares these components directly with the pinned C++ implementation.
 
-Still to port are token storage, source locations and source-map serialization, lexing and preprocessing, parsing and semantic checking, IR and optimizations, code generation for all targets, standard modules, reflection, the public API and CLI, and tooling. The upstream compiler test suite remains a parity milestone.
+Still to port are source-map serialization, compiler diagnostic rendering, preprocessing, parsing and semantic checking, IR and optimizations, code generation for all targets, standard modules, reflection, the public API and CLI, and tooling. The upstream compiler test suite remains a parity milestone.
 
 [GitHub Actions](https://github.com/soirihiroka/rslang/actions) builds and tests the repository. See [AGENTS.md](AGENTS.md) for the build and commit workflow.
 

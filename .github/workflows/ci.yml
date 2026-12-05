@@ -20,6 +20,7 @@ jobs:
           repository: shader-slang/slang
           ref: 3024065830519bee5e45a13599ee5a6051edd90b
           path: upstream-slang
+          fetch-depth: 0
           persist-credentials: false
       - name: Compare lexer foundations with Slang
         run: |
@@ -47,3 +48,23 @@ jobs:
           SLANG_LEXER_FOUNDATIONS="$RUNNER_TEMP/slang-lexer-foundations" \
             cargo +stable test --locked --test lexer_foundations --test char_encode --test name \
               --test source_map --test string_slice_pool -- --ignored
+      - name: Compare tokenization with Slang
+        run: |
+          git -C upstream-slang submodule update --init --depth 1 --jobs 4 \
+            external/cmark external/fast_float external/lua external/lz4 external/miniz \
+            external/spirv-headers external/vulkan
+          printf '\nadd_subdirectory("%s/tests/parity/lexer" rslang-parity)\n' "$GITHUB_WORKSPACE" \
+            >> upstream-slang/CMakeLists.txt
+          cmake -S upstream-slang -B "$RUNNER_TEMP/slang-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
+            -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$RUNNER_TEMP/slang-bin" \
+            -DSLANG_SLANG_LLVM_FLAVOR=DISABLE -DSLANG_ENABLE_CUDA=OFF \
+            -DSLANG_ENABLE_DXIL=OFF -DSLANG_ENABLE_GFX=OFF -DSLANG_ENABLE_TESTS=OFF \
+            -DSLANG_ENABLE_EXAMPLES=OFF -DSLANG_ENABLE_SLANG_RHI=OFF \
+            -DSLANG_ENABLE_SLANG_GLSLANG=OFF -DSLANG_ENABLE_MIMALLOC=OFF \
+            -DSLANG_ENABLE_RECORD_REPLAY=OFF -DSLANG_ENABLE_SLANGI=OFF -DSLANG_ENABLE_SLANGD=OFF
+          cmake --build "$RUNNER_TEMP/slang-build" --target rslang-lexer-probe --parallel 4
+          "$RUNNER_TEMP/slang-bin/rslang-lexer-probe" upstream-unit-tests
+          SLANG_LEXER_PROBE="$RUNNER_TEMP/slang-bin/rslang-lexer-probe" \
+            SLANG_TEST_ROOT="$GITHUB_WORKSPACE/upstream-slang/tests" \
+            cargo +stable test --locked --test lexer --test source_loc -- --ignored
