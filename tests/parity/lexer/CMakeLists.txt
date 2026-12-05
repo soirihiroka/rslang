@@ -49,6 +49,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-escape.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-util.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-token-reader.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-unclosable-shared-library.cpp
 )
 target_compile_features(rslang-lexer-probe PRIVATE cxx_std_20)
@@ -65,6 +66,8 @@ target_link_libraries(
 add_executable(
     rslang-generated-diagnostics-probe
     generated-diagnostics.cpp
+    spirv-snippet.cpp
+    ${slang_SOURCE_DIR}/source/slang/emission/slang-ir-spirv-snippet.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-diagnostics.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-rich-diagnostics.cpp
 )
@@ -75,7 +78,8 @@ target_compile_options(rslang-generated-diagnostics-probe PRIVATE -ffunction-sec
 target_link_options(rslang-generated-diagnostics-probe PRIVATE -Wl,--gc-sections)
 target_link_libraries(
     rslang-generated-diagnostics-probe
-    PRIVATE compiler-core core slang-fiddle-output slang-capability-defs SPIRV-Headers::SPIRV-Headers
+    PRIVATE compiler-core core slang-fiddle-output slang-capability-defs slang-lookup-tables
+            SPIRV-Headers::SPIRV-Headers
 )
 
 add_executable(

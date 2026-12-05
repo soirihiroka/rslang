@@ -111,8 +111,15 @@ void writeOverrides()
 }
 }
 
-int main()
+int runSpirvSnippetProbe(std::string_view mode);
+
+int main(int argc, char* argv[])
 {
+    if (argc == 3 && std::string_view(argv[1]) == "spirv")
+        return runSpirvSnippetProbe(argv[2]);
+    if (argc != 1)
+        return 2;
+
     using namespace Slang;
     using namespace Slang::Diagnostics;
     writeCatalog();

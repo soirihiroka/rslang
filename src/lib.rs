@@ -114,6 +114,9 @@ pub mod json_value;
 #[path = "../source/compiler-core/slang-lexer.rs"]
 pub mod lexer;
 
+#[path = "../source/slang/slang-lookup-tables/slang-lookup-GLSLstd450.rs"]
+pub mod lookup_glsl_std_450;
+
 #[path = "../source/core/slang-lz4-compression-system.rs"]
 pub mod lz4_compression_system;
 
@@ -189,6 +192,9 @@ pub mod spirv_core_grammar;
 #[path = "../source/slang/slang-lookup-tables/slang-spirv-core-grammar-embed.rs"]
 mod spirv_core_grammar_embed;
 
+#[path = "../source/slang/emission/slang-ir-spirv-snippet.rs"]
+pub mod spirv_snippet;
+
 #[path = "../source/core/slang-stream.rs"]
 pub mod stream;
 
@@ -206,6 +212,9 @@ pub mod text_io;
 
 #[path = "../source/compiler-core/slang-token.rs"]
 pub mod token;
+
+#[path = "../source/core/slang-token-reader.rs"]
+pub mod token_reader;
 
 #[path = "../source/core/slang-type-convert-util.rs"]
 pub mod type_convert_util;
