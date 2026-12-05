@@ -322,8 +322,8 @@ extern "C" size_t inspectPartialBlobCache(
 
 extern "C" size_t inspectNativePartialBlobCache(char* destination, size_t capacity)
 {
-    ComPtr<ISlangFileSystemExt> cache =
-        new CacheFileSystem(partialBlobFileSystem(), CacheFileSystem::Hash);
+    ComPtr<ISlangFileSystemExt> cache(
+        new CacheFileSystem(partialBlobFileSystem(), CacheFileSystem::Hash));
     return inspectPartialBlobCache(cache, destination, capacity);
 }
 
