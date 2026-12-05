@@ -171,8 +171,12 @@ impl PathInfo {
     }
 }
 
-fn c_string_prefix(bytes: &[u8]) -> &[u8] {
+pub(crate) fn c_string_prefix(bytes: &[u8]) -> &[u8] {
     bytes.split(|&byte| byte == 0).next().unwrap_or_default()
+}
+
+pub(crate) fn blob_string_bytes(blob: &[u8]) -> &[u8] {
+    blob.strip_suffix(&[0]).unwrap_or(blob)
 }
 
 impl PartialEq for PathInfo {
@@ -489,12 +493,7 @@ impl SourceFile {
         manager
             .display_path_resolver()
             .and_then(|resolve| resolve(c_string_prefix(path)))
-            .map(|mut bytes| {
-                if bytes.last() == Some(&0) {
-                    bytes.pop();
-                }
-                bytes
-            })
+            .map(|bytes| blob_string_bytes(&bytes).to_vec())
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| path.to_vec())
     }
@@ -628,9 +627,35 @@ impl SourceManager {
     }
 
     pub fn create_source_file_with_blob(&self, path: PathInfo, blob: Arc<[u8]>) -> SourceFileRef {
+        self.register_file(self.source_file_from_blob(path, blob))
+    }
+
+    fn source_file_from_blob(&self, path: PathInfo, blob: Arc<[u8]>) -> SourceFile {
         let mut file = SourceFile::new(self, path, blob.len());
         file.set_contents(blob);
-        self.register_file(file)
+        file
+    }
+
+    /// Publishes a loaded file and its identity together. If another include
+    /// published the identity first, return that file without adding another.
+    pub(crate) fn cache_source_file_with_blob(
+        &self,
+        path: &PathInfo,
+        blob: Arc<[u8]>,
+    ) -> (SourceFileRef, bool) {
+        if let Some(existing) = self.find_source_file_recursively(&path.unique_identity) {
+            return (existing, false);
+        }
+        let file = Arc::new(RwLock::new(self.source_file_from_blob(path.clone(), blob)));
+        let mut state = self.0.state.write().unwrap();
+        if let Some(existing) = state.files_by_identity.get(&path.unique_identity) {
+            return (Arc::clone(existing), false);
+        }
+        state
+            .files_by_identity
+            .insert(path.unique_identity.clone(), Arc::clone(&file));
+        state.files.push(Arc::clone(&file));
+        (file, true)
     }
 
     fn register_file(&self, file: SourceFile) -> SourceFileRef {

@@ -10,6 +10,8 @@
 #include <string>
 #include <string_view>
 
+void writeIncludeCases();
+
 void writeHex(Slang::UnownedStringSlice bytes)
 {
     for (auto byte : bytes)
@@ -167,6 +169,11 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "source-loc")
     {
         writeSourceLocCases();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "include-system")
+    {
+        writeIncludeCases();
         return 0;
     }
     if (argc != 4)

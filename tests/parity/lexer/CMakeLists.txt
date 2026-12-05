@@ -1,5 +1,6 @@
 add_executable(
     rslang-lexer-probe
+    include-system.cpp
     slang-lexer.cpp
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-bom.cpp

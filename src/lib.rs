@@ -6,6 +6,9 @@ pub mod char_encode;
 #[path = "../source/core/slang-char-util.rs"]
 pub mod char_util;
 
+#[path = "../source/compiler-core/slang-include-system.rs"]
+pub mod include_system;
+
 #[path = "../source/compiler-core/slang-lexer.rs"]
 pub mod lexer;
 
