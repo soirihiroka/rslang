@@ -44,9 +44,17 @@ fn compare_rows(label: &str, rust: &str, native: &str) {
         native.lines().count(),
         "{label}\nRust\n{rust}\nC++\n{native}"
     );
-    for (index, (actual, expected)) in rust.lines().zip(native.lines()).enumerate() {
-        assert_eq!(actual, expected, "{label} row {}", index + 1);
-    }
+    let differences: Vec<_> = rust
+        .lines()
+        .zip(native.lines())
+        .enumerate()
+        .filter(|(_, (actual, expected))| actual != expected)
+        .map(|(index, (actual, expected))| (index + 1, actual, expected))
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "{label} (row, Rust, C++)\n{differences:#?}"
+    );
 }
 
 #[test]

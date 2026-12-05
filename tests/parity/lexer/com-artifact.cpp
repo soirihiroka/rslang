@@ -225,10 +225,12 @@ void inspectFiles(std::ostringstream& out, IArtifactHelper* helper, IArtifact* a
         path = held->getPath();
     out << initial << ':' << repeated << ':' << (held.get() == again.get()) << ':'
         << artifact->getRepresentations().count << ':' << File::exists(path) << '\n';
-    artifact->clear(IArtifact::ContainedKind::Representation);
+    artifact->removeAt(IArtifact::ContainedKind::Representation, 1);
     held.setNull();
-    out << File::exists(path) << ':';
+    out << artifact->getRepresentations().count << ':' << File::exists(path) << ':';
     again.setNull();
+    out << File::exists(path) << ':';
+    artifact->addRepresentationUnknown(StringBlob::create("replacement"));
     out << File::exists(path) << '\n';
 
     ComPtr<IOSFileArtifactRepresentation> lock;
@@ -317,8 +319,10 @@ void inspectOsBackings(
     out << loaded << ':' << (symbol ? reinterpret_cast<int (*)()>(symbol)() : 0) << ':'
         << generated->getRepresentations().count << ':' << File::exists(generatedPath) << '\n';
     generated->clear(IArtifact::ContainedKind::Representation);
-    out << File::exists(generatedPath) << ':';
+    out << generated->getRepresentations().count << ':' << File::exists(generatedPath) << ':';
     library.setNull();
+    out << File::exists(generatedPath) << ':';
+    generated.setNull();
     out << File::exists(generatedPath) << '\n';
 }
 
@@ -528,9 +532,9 @@ extern "C" size_t inspectArtifactReentry(
     char* destination,
     size_t capacity)
 {
+    ReenteringRepresentation representation;
     auto artifact =
         create(helper, ArtifactDesc::make(ArtifactKind::Source, ArtifactPayload::HLSL), "before");
-    ReenteringRepresentation representation;
     representation.artifact = artifact.get();
     artifact->addRepresentation(&representation);
 

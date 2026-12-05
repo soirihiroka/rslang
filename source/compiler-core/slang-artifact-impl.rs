@@ -214,6 +214,7 @@ const POST_EMIT_METADATA: SlangUuid = SlangUuid::new(
 // calls into foreign AddRef implementations.
 struct ArtifactList<I: SlangInterface> {
     pointers: Vec<*mut I>,
+    // Slang's List<ComPtr<I>> retains inactive slots until they are overwritten or deallocated.
     owners: Vec<Rc<ComPtr<I>>>,
 }
 
@@ -239,32 +240,46 @@ impl<I: SlangInterface> ArtifactList<I> {
     }
 
     fn snapshot(&self) -> Vec<Rc<ComPtr<I>>> {
-        self.owners.clone()
+        self.owners[..self.pointers.len()].to_vec()
     }
 
-    fn push(&mut self, value: ComPtr<I>) {
+    fn push(&mut self, value: ComPtr<I>) -> Option<Rc<ComPtr<I>>> {
+        let index = self.pointers.len();
+        // Publish the new slot before releasing its previous owner, which may call back into us.
         self.pointers.push(value.get());
-        self.owners.push(Rc::new(value));
+        let owner = Rc::new(value);
+        if index < self.owners.len() {
+            Some(std::mem::replace(&mut self.owners[index], owner))
+        } else {
+            self.owners.push(owner);
+            None
+        }
     }
 
-    fn remove(&mut self, index: usize) -> Rc<ComPtr<I>> {
+    fn remove(&mut self, index: usize) {
+        let count = self.pointers.len();
+        assert!(index <= count);
+        if index == count {
+            return;
+        }
         self.pointers.remove(index);
-        self.owners.remove(index)
+        // ComPtr move assignment swaps slots, leaving the removed owner just after the active range.
+        self.owners[index..count].rotate_left(1);
     }
 
-    fn drain(&mut self) -> Vec<Rc<ComPtr<I>>> {
+    fn clear(&mut self) {
         self.pointers.clear();
-        self.owners.drain(..).collect()
     }
 }
 
 struct Contents {
-    name: Vec<u8>,
-    expand_result: i32,
-    handler: Option<Rc<ComPtr<ArtifactHandlerInterface>>>,
-    representations: ArtifactList<SlangCastable>,
-    associated: ArtifactList<ArtifactInterface>,
+    // Rust drops fields in declaration order. C++ drops Artifact's fields in reverse order.
     children: ArtifactList<ArtifactInterface>,
+    associated: ArtifactList<ArtifactInterface>,
+    representations: ArtifactList<SlangCastable>,
+    handler: Option<Rc<ComPtr<ArtifactHandlerInterface>>>,
+    expand_result: i32,
+    name: Vec<u8>,
 }
 
 #[repr(C)]
@@ -286,12 +301,12 @@ impl ArtifactObject {
             reference_count: AtomicU32::new(1),
             desc,
             contents: RefCell::new(Contents {
-                name,
-                expand_result: UNINITIALIZED,
-                handler: None,
-                representations: ArtifactList::default(),
-                associated: ArtifactList::default(),
                 children: ArtifactList::default(),
+                associated: ArtifactList::default(),
+                representations: ArtifactList::default(),
+                handler: None,
+                expand_result: UNINITIALIZED,
+                name,
             }),
         });
         unsafe { ComPtr::from_owned(Box::into_raw(object).cast()) }
@@ -535,7 +550,8 @@ impl ArtifactObject {
         assert!(!artifact.is_null());
         let object = unsafe { &*this.cast::<Self>() };
         let artifact = unsafe { ComPtr::from_borrowed(artifact) };
-        object.contents.borrow_mut().associated.push(artifact);
+        let replaced = object.contents.borrow_mut().associated.push(artifact);
+        drop(replaced);
     }
 
     unsafe extern "system" fn add_representation(this: *mut c_void, castable: *mut SlangCastable) {
@@ -552,7 +568,8 @@ impl ArtifactObject {
             return;
         }
         let castable = unsafe { ComPtr::from_borrowed(castable) };
-        object.contents.borrow_mut().representations.push(castable);
+        let replaced = object.contents.borrow_mut().representations.push(castable);
+        drop(replaced);
     }
 
     unsafe extern "system" fn add_representation_unknown(
@@ -583,7 +600,8 @@ impl ArtifactObject {
             debug_assert!(false, "already have this artifact representation");
             return;
         }
-        object.contents.borrow_mut().representations.push(castable);
+        let replaced = object.contents.borrow_mut().representations.push(castable);
+        drop(replaced);
     }
 
     unsafe extern "system" fn set_children(
@@ -594,6 +612,7 @@ impl ArtifactObject {
         let object = unsafe { &*this.cast::<Self>() };
         let count = usize::try_from(count).expect("nonnegative child count");
         let mut children = ArtifactList::default();
+        // A caller can supply existing children. Keep them alive while retaining the new list.
         let existing = object.contents.borrow().children.snapshot();
         let pointers = if count == 0 {
             &[][..]
@@ -604,7 +623,8 @@ impl ArtifactObject {
         children.pointers.reserve(count);
         children.owners.reserve(count);
         for pointer in pointers {
-            children.push(unsafe { ComPtr::from_borrowed(pointer) });
+            let replaced = children.push(unsafe { ComPtr::from_borrowed(pointer) });
+            debug_assert!(replaced.is_none());
         }
         drop(existing);
         let old = {
@@ -785,24 +805,17 @@ impl ArtifactObject {
         debug_assert!(!object.contents.borrow().children.pointers.contains(&child));
         object.require_children(this);
         let child = unsafe { ComPtr::from_borrowed(child) };
-        object.contents.borrow_mut().children.push(child);
+        let replaced = object.contents.borrow_mut().children.push(child);
+        drop(replaced);
     }
 
     unsafe extern "system" fn clear(this: *mut c_void, kind: ContainedKind) {
         let object = unsafe { &*this.cast::<Self>() };
+        let mut contents = object.contents.borrow_mut();
         match kind {
-            ContainedKind::Representation => {
-                let removed = object.contents.borrow_mut().representations.drain();
-                drop(removed);
-            }
-            ContainedKind::Associated => {
-                let removed = object.contents.borrow_mut().associated.drain();
-                drop(removed);
-            }
-            ContainedKind::Children => {
-                let removed = object.contents.borrow_mut().children.drain();
-                drop(removed);
-            }
+            ContainedKind::Representation => contents.representations.clear(),
+            ContainedKind::Associated => contents.associated.clear(),
+            ContainedKind::Children => contents.children.clear(),
             _ => {}
         }
     }
@@ -810,19 +823,11 @@ impl ArtifactObject {
     unsafe extern "system" fn remove_at(this: *mut c_void, kind: ContainedKind, index: isize) {
         let object = unsafe { &*this.cast::<Self>() };
         let index = index as usize;
+        let mut contents = object.contents.borrow_mut();
         match kind {
-            ContainedKind::Representation => {
-                let removed = object.contents.borrow_mut().representations.remove(index);
-                drop(removed);
-            }
-            ContainedKind::Associated => {
-                let removed = object.contents.borrow_mut().associated.remove(index);
-                drop(removed);
-            }
-            ContainedKind::Children => {
-                let removed = object.contents.borrow_mut().children.remove(index);
-                drop(removed);
-            }
+            ContainedKind::Representation => contents.representations.remove(index),
+            ContainedKind::Associated => contents.associated.remove(index),
+            ContainedKind::Children => contents.children.remove(index),
             _ => {}
         }
     }
