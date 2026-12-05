@@ -76,10 +76,10 @@ pub fn load_archive_file_system(data: &[u8]) -> Result<ComPtr<SlangFileSystemExt
     } else {
         return Err(FAIL);
     };
-    let castable = system
-        .query::<crate::castable::SlangCastable>()
-        .map_err(|_| FAIL)?;
-    let archive = unsafe { &*castable.get() }.cast_interface::<ArchiveFileSystem>();
+    let file_system = system.get();
+    let cast = unsafe { (*(*file_system).vtable).ext.load.castable.cast_as };
+    let archive =
+        unsafe { cast(file_system.cast(), &ArchiveFileSystem::UUID) }.cast::<ArchiveFileSystem>();
     if archive.is_null() {
         return Err(FAIL);
     }
