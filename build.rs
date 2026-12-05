@@ -1,6 +1,7 @@
-use std::{env, path::PathBuf};
+use std::{env, io::Write, path::PathBuf, process::Stdio};
 
 fn main() {
+    configure_backtrace();
     println!("cargo:rerun-if-changed=external/cmark");
     let build_directory = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("cmark");
     let library_directory = build_directory.join("lib");
@@ -19,4 +20,42 @@ fn main() {
         library_directory.display()
     );
     println!("cargo:rustc-link-lib=static=cmark-gfm");
+}
+
+fn configure_backtrace() {
+    println!("cargo:rustc-check-cfg=cfg(slang_android_has_backtrace)");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
+        return;
+    }
+
+    // Use the same header and target API condition as the pinned C++ build.
+    let mut child = cc::Build::new()
+        .get_compiler()
+        .to_command()
+        .args(["-E", "-P", "-x", "c", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the Android NDK preprocessor");
+    child
+        .stdin
+        .take()
+        .expect("open Android NDK preprocessor input")
+        .write_all(b"#include <features.h>\n#if __ANDROID_API__ >= 33\nRSLANG_ANDROID_HAS_BACKTRACE\n#endif\n")
+        .expect("send Android NDK preprocessor input");
+    let output = child
+        .wait_with_output()
+        .expect("query Android NDK target API");
+    assert!(
+        output.status.success(),
+        "query Android NDK target API: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.trim() == "RSLANG_ANDROID_HAS_BACKTRACE")
+    {
+        println!("cargo:rustc-cfg=slang_android_has_backtrace");
+    }
 }

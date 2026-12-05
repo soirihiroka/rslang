@@ -9,6 +9,7 @@ add_executable(
     json.cpp
     name-convention.cpp
     perfect-hash.cpp
+    platform.cpp
     primitive-types.cpp
     slang-lexer.cpp
     string-escape.cpp
@@ -32,6 +33,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-escape.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-util.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-unclosable-shared-library.cpp
 )
 target_compile_features(rslang-lexer-probe PRIVATE cxx_std_20)
 target_include_directories(rslang-lexer-probe PRIVATE ${slang_SOURCE_DIR}/tools)
@@ -99,10 +101,11 @@ add_executable(
 target_compile_features(rslang-markdown-probe PRIVATE cxx_std_20)
 target_link_libraries(rslang-markdown-probe PRIVATE core libcmark-gfm)
 
-add_library(rslang-com-abi-probe SHARED com-blob.cpp)
+add_library(rslang-com-abi-probe SHARED com-blob.cpp com-shared-library.cpp)
+add_library(rslang-platform-sample SHARED platform-sample.cpp)
 target_compile_features(rslang-com-abi-probe PRIVATE cxx_std_20)
 target_link_libraries(rslang-com-abi-probe PRIVATE core)
 set_target_properties(
-    rslang-com-abi-probe
+    rslang-com-abi-probe rslang-platform-sample
     PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
 )

@@ -174,10 +174,16 @@ int printCommandLineCases();
 int printPerfectHashCases();
 int printPrimitiveTypes();
 void printStringUtilityCases();
+void printPlatformCases(const char* executable, const char* regular, const char* persistent);
 
 int main(int argc, char** argv)
 {
     using namespace Slang;
+    if (argc == 4 && std::string_view(argv[1]) == "platform")
+    {
+        printPlatformCases(argv[0], argv[2], argv[3]);
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "upstream-unit-tests")
         return runUpstreamUnitTests();
     if (argc == 3 && std::string_view(argv[1]) == "artifact-unsupported-extension")

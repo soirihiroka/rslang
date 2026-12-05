@@ -96,6 +96,9 @@ pub mod perfect_hash;
 #[path = "../source/compiler-core/slang-perfect-hash-codegen.rs"]
 pub mod perfect_hash_codegen;
 
+#[path = "../source/core/slang-platform.rs"]
+pub mod platform;
+
 #[path = "../source/slang/preprocessor/slang-preprocessor.rs"]
 pub mod preprocessor;
 
@@ -110,6 +113,9 @@ pub mod rich_diagnostics_render;
 
 #[path = "../source/core/slang-semantic-version.rs"]
 pub mod semantic_version;
+
+#[path = "../source/core/slang-shared-library.rs"]
+pub mod shared_library;
 
 #[path = "../source/compiler-core/slang-source-loc.rs"]
 pub mod source_loc;
