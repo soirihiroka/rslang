@@ -268,6 +268,9 @@ static void writeIrRecords()
 int writeSourceLocations();
 int writeBlobBuilder();
 int readFossilFixture();
+int writeFossilCodecFixture();
+int readFossilCodecFixture();
+int traceFossilCodecContexts();
 
 int main(int argc, char* argv[])
 {
@@ -277,6 +280,12 @@ int main(int argc, char* argv[])
         return writeBlobBuilder();
     if (argc == 2 && std::strcmp(argv[1], "fossil") == 0)
         return readFossilFixture();
+    if (argc == 2 && std::strcmp(argv[1], "fossil-codec-write") == 0)
+        return writeFossilCodecFixture();
+    if (argc == 2 && std::strcmp(argv[1], "fossil-codec-read") == 0)
+        return readFossilCodecFixture();
+    if (argc == 2 && std::strcmp(argv[1], "fossil-codec-contexts") == 0)
+        return traceFossilCodecContexts();
     writeTags();
     writeStringTable();
     writeRiffArrays();

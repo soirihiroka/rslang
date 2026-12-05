@@ -234,6 +234,10 @@ impl<'a> ValRef<'a> {
     pub fn data_offset(self) -> Option<usize> {
         self.data
     }
+    pub(crate) fn data_identity(self) -> Option<usize> {
+        self.data
+            .map(|offset| self.layout.image.0.as_ptr().wrapping_add(offset).addr())
+    }
     pub fn kind(self) -> Result<ValKind, ReadError> {
         self.layout.kind()
     }

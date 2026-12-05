@@ -189,6 +189,12 @@ pub mod riff_file_system;
 #[path = "../source/core/slang-semantic-version.rs"]
 pub mod semantic_version;
 
+#[path = "../source/slang/serialization/slang-serialize.rs"]
+pub mod serialize;
+
+#[path = "../source/slang/serialization/slang-serialize-fossil.rs"]
+pub mod serialize_fossil;
+
 #[path = "../source/slang/serialization/slang-serialize-ir-types.rs"]
 pub mod serialize_ir_types;
 

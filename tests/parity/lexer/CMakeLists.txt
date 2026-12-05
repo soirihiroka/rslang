@@ -72,9 +72,11 @@ add_executable(
     rslang-serialization-probe
     blob-builder.cpp
     fossil.cpp
+    fossil-codec.cpp
     serialization-source-loc.cpp
     serialization-types.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-fossil.cpp
+    ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-fossil.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-types.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-ir-types.cpp
     ${slang_SOURCE_DIR}/source/slang/serialization/slang-serialize-source-loc.cpp
