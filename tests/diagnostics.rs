@@ -450,7 +450,7 @@ fn verbose_path_callback_runs_without_source_guards() {
         let _file = file
             .try_write()
             .expect("resolver can write the source file");
-        Some(Arc::from(&b"/resolved/original.slang"[..]))
+        Some(b"/resolved/original.slang".to_vec())
     })));
     let mut sink = DiagnosticSink::new(Some(manager), None);
     sink.set_flag(flag::VERBOSE_PATH);
