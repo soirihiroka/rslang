@@ -1,4 +1,5 @@
 #include "compiler-core/slang-name.h"
+#include "compiler-core/slang-source-map.h"
 #include "compiler-core/slang-token.h"
 #include "core/slang-char-encode.h"
 #include "core/slang-char-util.h"
@@ -9,6 +10,7 @@
 #include <cassert>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -255,6 +257,75 @@ void writeSlicePoolCases()
     }
 }
 
+void writeSourceMapCases()
+{
+    using namespace Slang;
+    std::cout << std::boolalpha;
+    SourceMap map;
+    const auto alpha = UnownedStringSlice::fromLiteral("alpha.slang");
+    const auto beta = UnownedStringSlice::fromLiteral("beta.slang");
+    const auto alphaIndex = map.getSourceFileIndex(alpha);
+    const auto betaNameIndex = map.getNameIndex(beta);
+    const auto betaSourceIndex = map.getSourceFileIndex(beta);
+    const auto alphaNameIndex = map.getNameIndex(alpha);
+    writeRow("indices", alphaIndex, betaNameIndex, betaSourceIndex, alphaNameIndex,
+             map.getSourceFileIndex(alpha), map.getNameIndex(beta));
+    const auto file = map.getSourceFileName(betaSourceIndex);
+    writeRow("file", hexBytes(file.begin(), file.getLength()));
+    map.addEntry({8, alphaIndex, 1, 2, betaNameIndex});
+    map.addEntry({2, betaSourceIndex, 3, 4, alphaNameIndex});
+    map.addEntry({8, betaSourceIndex, 5, 6, alphaNameIndex});
+    map.advanceToLine(2);
+    map.advanceToLine(2);
+    map.addEntry({8, alphaIndex, 7, 8, betaNameIndex});
+    writeRow("lines", map.getGeneratedLineCount(), map.getEntriesForLine(0).getCount(),
+             map.getEntriesForLine(1).getCount(), map.getEntriesForLine(2).getCount());
+    for (Index line = 0; line < map.getGeneratedLineCount(); ++line)
+    {
+        for (Index col : {Index(8) - 0x7fffffff, Index(-1), Index(2), Index(5), Index(8),
+                          std::numeric_limits<Index>::max()})
+            writeRow("lookup", line, col, map.findEntry(line, col));
+    }
+    const auto& entry = map.getEntryByIndex(1);
+    writeRow("entry", entry.generatedColumn, entry.sourceFileIndex, entry.sourceLine,
+             entry.sourceColumn, entry.nameIndex);
+
+    auto changed = map;
+    writeRow("clone", map == changed);
+    std::swap(changed.m_lineEntries[0], changed.m_lineEntries[1]);
+    writeRow("entry order", map == changed);
+    changed = map;
+    changed.m_file = String("out");
+    const char fileWithNul[] = {'o', 'u', 't', 0, 'x'};
+    map.m_file = String(UnownedStringSlice(fileWithNul, sizeof(fileWithNul)));
+    writeRow("file metadata", map == changed);
+    changed.m_sourceRoot = String("root");
+    writeRow("root metadata", map == changed);
+    map.swapWith(changed);
+    changed.clear();
+    writeRow("swapped and cleared", map.getGeneratedLineCount(), changed.getGeneratedLineCount(),
+             changed.findEntry(0, 0));
+
+    // Only the reserved handles have well-defined remap values in the pinned
+    // implementation. Keep these comparisons in that domain.
+    SourceMap emptyName;
+    emptyName.getSourceFileIndex(UnownedStringSlice::fromLiteral(""));
+    SourceMap otherName;
+    otherName.getSourceFileIndex(alpha);
+    for (auto* candidate : {&emptyName, &otherName})
+    {
+        candidate->m_sources.add(StringSlicePool::kNullHandle);
+        candidate->m_names.add(StringSlicePool::kEmptyHandle);
+        candidate->m_names.add(StringSlicePool::kNullHandle);
+    }
+    writeRow("different pools", emptyName == otherName);
+    emptyName.addEntry({5, 1, 2, 3, 1});
+    otherName.addEntry({5, 1, 2, 3, 1});
+    writeRow("different pools with entries", emptyName == otherName);
+    otherName.m_lineEntries[0].nameIndex = 0;
+    writeRow("different mapped entry", emptyName == otherName);
+}
+
 int main(int argc, char** argv)
 {
     using Slang::CharUtil;
@@ -273,6 +344,12 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "string-slice-pool")
     {
         writeSlicePoolCases();
+        return 0;
+    }
+
+    if (argc == 2 && std::string_view(argv[1]) == "source-map")
+    {
+        writeSourceMapCases();
         return 0;
     }
 
