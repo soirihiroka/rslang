@@ -64,6 +64,9 @@ fn entrywise(b: &mut IrBuilder<'_>, id: InstId) -> Result<(), IrError> {
     if width == 0 {
         return Ok(());
     }
+    // Native uses a fresh module builder for pointer interning. The previous
+    // operation may already have retired its insertion anchor.
+    b.set_insert_location(InsertLocation::Detached);
     let ptr = b.get_type(IrOp::PtrType, &[Some(element)])?;
     b.set_insert_location(InsertLocation::Before(id));
     let result = b.emit_var(ty, None)?;

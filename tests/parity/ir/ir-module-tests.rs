@@ -10066,9 +10066,11 @@ fn native_and_rust_match_ssbo_and_cooperative_vectors() -> Result<(), crate::ir:
             };
             b.emit_return_value(Some(value))?;
             if pointers {
-                lower_glsl_shader_storage_buffer_objects_to_pointers(&mut m, &mut sink)?;
+                lower_glsl_shader_storage_buffer_objects_to_pointers(&mut m, &mut sink)
+                    .unwrap_or_else(|err| panic!("SSBO pointers mode {mode}: {err:?}"));
             } else {
-                lower_glsl_shader_storage_buffer_objects_to_structured_buffers(&mut m, &mut sink)?;
+                lower_glsl_shader_storage_buffer_objects_to_structured_buffers(&mut m, &mut sink)
+                    .unwrap_or_else(|err| panic!("SSBO structured_buffers mode {mode}: {err:?}"));
             }
             if mode == 5 {
                 let load = m.require(value)?.required_operand(0)?;
@@ -10121,7 +10123,8 @@ fn native_and_rust_match_ssbo_and_cooperative_vectors() -> Result<(), crate::ir:
         b.emit_inst(IrOp::CastIntToFloat, Some(floats), &[Some(mul)])?;
         b.emit_inst(IrOp::Neg, Some(cv), &[Some(made)])?;
         b.emit_return_value(Some(mul))?;
-        lower_cooperative_vectors(&mut m, &mut sink)?;
+        lower_cooperative_vectors(&mut m, &mut sink)
+            .unwrap_or_else(|err| panic!("cooperative vector width {lanes}: {err:?}"));
         let result = m.function_result_type(f)?.unwrap();
         let hint = m
             .find_decoration(result, IrOp::NameHintDecoration)?
