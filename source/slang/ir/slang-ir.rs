@@ -10706,6 +10706,15 @@ impl IrModule {
         self.string_value(id)
     }
 
+    pub(crate) fn capability_name_from_literal(
+        &self,
+        id: InstId,
+    ) -> Result<CapabilityName, IrError> {
+        // Slang's generated CapabilityName enum has a 32-bit signed underlying type.
+        let raw = u16::try_from(self.int_value(id)? as i32).map_err(|_| IrError::InvalidPayload)?;
+        CapabilityName::from_raw(raw).ok_or(IrError::InvalidPayload)
+    }
+
     pub fn capability_value(&self, id: InstId) -> Result<CapabilitySet, IrError> {
         let accepts = |op: IrOp| op.is_in(IrOp::FirstCapabilitySet, IrOp::LastCapabilitySet);
         let mut pending = vec![(id, false)];
@@ -10728,10 +10737,8 @@ impl IrModule {
                 IrOp::CapabilityConjunction => {
                     let mut caps = CapabilitySet::default();
                     for value in inst.operands() {
-                        let bits = self.int_value(value.ok_or(IrError::InvalidOperand)?)?;
-                        let raw =
-                            u16::try_from(bits as i32).map_err(|_| IrError::InvalidPayload)?;
-                        let name = CapabilityName::from_raw(raw).ok_or(IrError::InvalidPayload)?;
+                        let name = self
+                            .capability_name_from_literal(value.ok_or(IrError::InvalidOperand)?)?;
                         caps.add_capability(name);
                     }
                     caps

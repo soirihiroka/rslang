@@ -186,6 +186,12 @@ pub mod ir_mesh_output_reads;
 #[path = "../source/slang/ir-passes/slang-ir-resolve-varying-input-ref.rs"]
 pub mod ir_resolve_varying_input_ref;
 
+#[path = "../source/slang/ir-passes/slang-ir-deduplicate-generic-children.rs"]
+pub mod ir_deduplicate_generic_children;
+
+#[path = "../source/slang/ir-passes/slang-ir-specialize-target-switch.rs"]
+pub mod ir_specialize_target_switch;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 

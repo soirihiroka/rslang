@@ -11,6 +11,7 @@
 #include "slang/ir-passes/slang-ir-check-shader-parameter-type.h"
 #include "slang/ir-passes/slang-ir-check-specialize-generic-with-existential.h"
 #include "slang/ir-passes/slang-ir-dce.h"
+#include "slang/ir-passes/slang-ir-deduplicate-generic-children.h"
 #include "slang/ir-passes/slang-ir-dominators.h"
 #include "slang/ir-passes/slang-ir-entry-point-pass.h"
 #include "slang/ir-passes/slang-ir-entry-point-raw-ptr-params.h"
@@ -22,6 +23,7 @@
 #include "slang/ir-passes/slang-ir-reachability.h"
 #include "slang/ir-passes/slang-ir-resolve-varying-input-ref.h"
 #include "slang/ir-passes/slang-ir-specialize-matrix-layout.h"
+#include "slang/ir-passes/slang-ir-specialize-target-switch.h"
 #include "slang/ir-passes/slang-ir-strip-debug-info.h"
 #include "slang/ir-passes/slang-ir-strip-default-construct.h"
 #include "slang/ir-passes/slang-ir-strip-legalization-insts.h"
@@ -44,6 +46,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
@@ -4011,8 +4014,122 @@ static int exerciseOutputs()
     return 0;
 }
 
+static int exerciseSwitch()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* i = b.getIntType();
+        auto* one = b.getIntValue(i, 1);
+        auto* gen = b.emitGeneric();
+        b.setInsertInto(gen);
+        auto* block = b.emitBlock();
+        auto* x = b.emitParam(i);
+        auto* y = b.emitParam(i);
+        auto* first = b.emitAdd(i, x, one);
+        auto* second = b.emitAdd(i, x, one);
+        auto* other = b.emitAdd(i, y, one);
+        auto* use = b.emitSub(i, first, other);
+        auto* repeated = b.emitSub(i, second, other);
+        auto* reverse = b.emitSub(i, other, second);
+        auto* ret = b.emitReturn(repeated);
+        bool changed = deduplicateGenericChildren(module);
+        bool again = deduplicateGenericChildren(gen);
+        int n = 0;
+        for (auto child : block->getChildren())
+            ++n;
+        std::cout << "dedup\t" << changed << again << (ret->getOperand(0) == use)
+                  << (use->getOperand(0) == first) << (use->getOperand(1) == other)
+                  << (first->firstUse && first->firstUse->getUser() == reverse &&
+                      first->firstUse->nextUse && first->firstUse->nextUse->getUser() == use &&
+                      !first->firstUse->nextUse->nextUse)
+                  << '\t' << n << '\n';
+    }
+
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("switch.slang"),
+        String("target\n"));
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    using Cap = Slang::CapabilityName;
+    auto run = [&](Cap target, std::initializer_list<IRIntegerValue> cases, bool nested)
+    {
+        TargetRequest request(session->getBuiltinLinkage(), CodeGenTarget::SPIRV);
+        request.setTargetCaps(CapabilitySet(target));
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* i = b.getIntType();
+        auto* signature = b.getFuncType(0, nullptr, b.getVoidType());
+        if (nested)
+        {
+            auto* g = b.emitGeneric();
+            b.setInsertInto(g);
+            b.emitBlock();
+        }
+        auto* f = b.createFunc();
+        f->setFullType(signature);
+        if (nested)
+            b.emitReturn(f);
+        b.setInsertInto(f);
+        auto* first = b.emitBlock();
+        auto* stop = b.emitBlock();
+        b.emitReturn();
+        std::vector<IRInst*> args{stop};
+        std::vector<IRBlock*> labels;
+        for (auto c : cases)
+        {
+            b.setInsertInto(f);
+            auto* block = b.emitBlock();
+            b.emitReturn();
+            labels.push_back(block);
+            auto* literal = b.getIntValue(c > INT32_MAX ? b.getType(kIROp_Int64Type) : i, c);
+            if (getIntVal(literal) != c)
+                std::abort();
+            args.push_back(literal);
+            args.push_back(block);
+        }
+        b.setInsertInto(first);
+        b.emitIntrinsicInst(nullptr, kIROp_TargetSwitch, UInt(args.size()), args.data())
+            ->sourceLoc = view->getRange().begin;
+        DiagnosticSink sink(&sources, nullptr);
+        specializeTargetSwitch(&request, module, &sink);
+        auto* term = first->getTerminator();
+        int index = -1;
+        if (term->getOp() == kIROp_UnconditionalBranch)
+            for (size_t n = 0; n < labels.size(); ++n)
+                if (term->getOperand(0) == labels[n])
+                    index = int(n);
+        int blocks = 0;
+        for (auto block : f->getBlocks())
+            ++blocks;
+        std::cout << int(term->getOp()) << '\t' << index << '\t' << blocks << '\t'
+                  << sink.getErrorCount() << '\n';
+        auto text = sink.outputBuffer.getUnownedSlice();
+        std::cout.write(text.begin(), std::streamsize(text.getLength()));
+    };
+    run(Cap::hlsl, {0, int(Cap::metal), int(Cap::hlsl)}, false);
+    run(Cap::hlsl, {0x100000000ll + int(Cap::hlsl), 0}, true);
+    run(Cap::glsl, {int(Cap::metal)}, false);
+    run(Cap::metal, {int(Cap::glsl), 0, 0}, false);
+    run(Cap::spirv_1_0, {int(Cap::spirv_1_5)}, false);
+    run(Cap::spirv_1_0, {int(Cap::spirv_1_5), 0}, false);
+    run(Cap::spirv_1_5, {int(Cap::spirv_1_0), int(Cap::spirv_1_5)}, true);
+    // tests/language-feature/capability/specializeTargetSwitch.slang, WILL_ERROR2
+    run(Cap::_GLSL_130, {int(Cap::_GLSL_150)}, false);
+    run(Cap::_GLSL_130, {int(Cap::_GLSL_150), 0}, false);
+    run(Cap::metal, {}, false);
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-switch") == 0)
+        return exerciseSwitch();
     if (argc == 2 && std::strcmp(argv[1], "ir-outputs") == 0)
         return exerciseOutputs();
     if (argc == 2 && std::strcmp(argv[1], "ir-params") == 0)

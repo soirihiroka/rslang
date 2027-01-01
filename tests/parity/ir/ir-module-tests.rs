@@ -7556,3 +7556,165 @@ fn native_and_rust_match_entry_casts_varying_resolution_and_mesh_outputs() {
     row(&mut output, "mesh", &checks);
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_generic_dedup_and_target_switches() {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_deduplicate_generic_children::{
+            deduplicate_generic_children, deduplicate_generic_children_in_generic,
+        },
+        ir_specialize_target_switch::specialize_target_switch,
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-switch")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[]).unwrap();
+        let one = b.get_int_value(i, 1).unwrap();
+        let generic = b.emit_generic().unwrap();
+        b.set_insert_location(InsertLocation::AtEnd(generic));
+        let block = b.emit_block().unwrap();
+        let x = b.emit_param(Some(i)).unwrap();
+        let y = b.emit_param(Some(i)).unwrap();
+        let first = b.emit_add(i, x, one).unwrap();
+        let second = b.emit_add(i, x, one).unwrap();
+        let other = b.emit_add(i, y, one).unwrap();
+        let used = b.emit_sub(i, first, other).unwrap();
+        let repeated = b.emit_sub(i, second, other).unwrap();
+        let reverse = b.emit_sub(i, other, second).unwrap();
+        let ret = b.emit_return_value(Some(repeated)).unwrap();
+        let changed = deduplicate_generic_children(&mut m).unwrap();
+        let again = deduplicate_generic_children_in_generic(&mut m, generic).unwrap();
+        output.push_str("dedup\t");
+        for check in [
+            changed,
+            again,
+            m.require(ret).unwrap().operand(0) == Some(used),
+            m.require(used).unwrap().operand(0) == Some(first),
+            m.require(used).unwrap().operand(1) == Some(other),
+            m.uses(first)
+                .unwrap()
+                .map(|edge| edge.user)
+                .eq([reverse, used]),
+        ] {
+            write!(output, "{}", u8::from(check)).unwrap();
+        }
+        writeln!(output, "\t{}", m.children(block).unwrap().count()).unwrap();
+        assert_eq!(output, "dedup\t101111\t7\n");
+    }
+
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"switch.slang".to_vec()),
+        b"target\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    let mut run = |name: CapabilityName, cases: &[i64], nested: bool| {
+        let caps = CapabilitySet::from_capability(name);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[]).unwrap();
+        let v = b.get_type(IrOp::VoidType, &[]).unwrap();
+        let signature = b.get_func_type(v, &[], None).unwrap();
+        if nested {
+            let generic = b.emit_generic().unwrap();
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            b.emit_block().unwrap();
+        }
+        let f = b.create_func().unwrap();
+        b.set_data_type(f, signature).unwrap();
+        if nested {
+            b.emit_return_value(Some(f)).unwrap();
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let first = b.emit_block().unwrap();
+        let stop = b.emit_block().unwrap();
+        b.emit_return().unwrap();
+        let mut args = vec![Some(stop)];
+        let mut labels = Vec::new();
+        for &case in cases {
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            let block = b.emit_block().unwrap();
+            b.emit_return().unwrap();
+            labels.push(block);
+            let ty = if case > i64::from(i32::MAX) {
+                b.get_type(IrOp::Int64Type, &[]).unwrap()
+            } else {
+                i
+            };
+            let literal = b.get_int_value(ty, case).unwrap();
+            assert_eq!(b.module().int_value(literal), Ok(case));
+            args.push(Some(literal));
+            args.push(Some(block));
+        }
+        b.set_insert_location(InsertLocation::AtEnd(first));
+        let switch = b.emit_inst(IrOp::TargetSwitch, None, &args).unwrap();
+        m.set_source_loc(switch, loc).unwrap();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        specialize_target_switch(&caps, &mut m, &mut sink).unwrap();
+        let term = m
+            .require(m.block_terminator(first).unwrap().unwrap())
+            .unwrap();
+        let index = if term.op() == IrOp::UnconditionalBranch {
+            labels
+                .iter()
+                .position(|&id| Some(id) == term.operand(0))
+                .unwrap() as i32
+        } else {
+            assert_eq!(term.op(), IrOp::MissingReturn);
+            -1
+        };
+        writeln!(
+            output,
+            "{}\t{index}\t{}\t{}",
+            term.op().raw(),
+            m.children(f).unwrap().count(),
+            sink.error_count()
+        )
+        .unwrap();
+        output.push_str(std::str::from_utf8(sink.output()).unwrap());
+    };
+    let [hlsl, metal, glsl, old, new] = [
+        b"hlsl".as_slice(),
+        b"metal",
+        b"glsl",
+        b"spirv_1_0",
+        b"spirv_1_5",
+    ]
+    .map(CapabilityName::lookup);
+    let id = |name: CapabilityName| i64::from(name.raw());
+    run(hlsl, &[0, id(metal), id(hlsl)], false);
+    run(hlsl, &[0x100000000 + id(hlsl), 0], true);
+    run(glsl, &[id(metal)], false);
+    run(metal, &[id(glsl), 0, 0], false);
+    run(old, &[id(new)], false);
+    run(old, &[id(new), 0], false);
+    run(new, &[id(old), id(new)], true);
+    let glsl130 = CapabilityName::lookup(b"_GLSL_130");
+    let glsl150 = CapabilityName::lookup(b"_GLSL_150");
+    run(glsl130, &[id(glsl150)], false);
+    run(glsl130, &[id(glsl150), 0], false);
+    run(metal, &[], false);
+    assert!(output.contains("E41011"), "{output}");
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}

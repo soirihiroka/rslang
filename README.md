@@ -14,7 +14,7 @@ The [source inventory](PORT_STATUS.md) links each tracked upstream `.cpp` under 
 | --- | --- |
 | Front end | Lexer and literal readers, include resolution, preprocessing, source maps and locations, diagnostic catalogs, sinks, renderers and warning overrides |
 | Intermediate representation | Opcode metadata and stable names, graph and builder, validation, address checks, cloning, deduplication, dominance, reachability, call graphs, type layouts and dumps |
-| IR passes | Entry-point traversal and raw-pointer conversion, varying input resolution, mesh output legalization, dead code elimination, matrix layout specialization, uniform-buffer loads, type hints, default constructor cleanup, metadata and debug stripping |
+| IR passes | Entry-point traversal and raw-pointer conversion, varying input resolution, mesh output legalization, generic child deduplication, target switch specialization, dead code elimination, matrix layout specialization, uniform-buffer loads, type hints, default constructor cleanup, metadata and debug stripping |
 | IR diagnostics | Recursion, invalid indexing, missing returns, optional values, shift overflow, push-constant conflicts, Metal parameter restrictions and mesh output reads. The specialization check marks existential arguments for later diagnostics. |
 | Targets and options | Capabilities, profiles, language versions, command-line arguments and help, compiler options, HLSL-to-Vulkan binding shifts, SPIR-V grammar, GLSL.std.450 lookup and SPIR-V snippet parsing |
 | Serialization | Binary types, string tables, serialized debug locations and IR modules, fossil codec, relative pointers, aligned blobs, repro validation, RIFF, ZIP, LZ4 and Deflate |
