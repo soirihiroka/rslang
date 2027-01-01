@@ -692,6 +692,11 @@ enum Policy<'a> {
 }
 impl Policy<'_> {
     fn consider(&mut self, m: &mut IrModule, call: InstId) -> ResultIr<bool> {
+        self.consider_with_builder(&mut IrBuilder::new(m), call)
+    }
+
+    fn consider_with_builder(&mut self, b: &mut IrBuilder<'_>, call: InstId) -> ResultIr<bool> {
+        let m = b.module_mut();
         let Some(site) = eligible(m, call)? else {
             return Ok(false);
         };
@@ -713,7 +718,7 @@ impl Policy<'_> {
             return Ok(false);
         }
         let parent = m.parent_func(call)?;
-        IrBuilder::new(m).transact(|b| expand(b, site))?;
+        b.transact(|b| expand(b, site))?;
         if let Self::Mandatory(Some(modified)) = self
             && let Some(f) = parent
         {
@@ -767,7 +772,11 @@ impl Policy<'_> {
 }
 
 pub fn inline_call(m: &mut IrModule, call: InstId) -> ResultIr<bool> {
-    Policy::Custom.consider(m, call)
+    inline_call_with_builder(&mut IrBuilder::new(m), call)
+}
+
+pub(crate) fn inline_call_with_builder(b: &mut IrBuilder<'_>, call: InstId) -> ResultIr<bool> {
+    b.with_fresh_context(|b| Policy::Custom.consider_with_builder(b, call))
 }
 pub fn perform_mandatory_early_inlining(
     m: &mut IrModule,

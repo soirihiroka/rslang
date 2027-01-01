@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-out-parameters.h"
 #include "slang/ir-passes/slang-ir-specialize-resources.h"
 #include "slang/ir-passes/slang-ir-inline.h"
 #include "slang/ir-passes/slang-ir-specialize-resource-selections.h"
@@ -15112,6 +15113,153 @@ static int exerciseResourceUsage()
     return 0;
 }
 
+static int exerciseOutParameters()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int force = 0; force < 2; force++)
+        for (int mode = 0; mode < 20; mode++)
+        {
+            std::cout << "case " << force << " " << mode << "\n" << std::flush;
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType* i = b.getIntType();
+            auto one = b.getIntValue(1);
+            auto out = b.getType(kIROp_OutParamType, i);
+            auto io = b.getType(kIROp_BorrowInOutParamType, i);
+            bool isVoid =
+                mode == 0 || mode == 2 || mode == 4 || mode == 6 || mode == 8 || mode == 15;
+            IRType* result = isVoid ? b.getVoidType() : i;
+            List<IRType*> types;
+            if (mode != 0)
+            {
+                if (mode == 1 || mode == 7 || mode == 8 || mode == 13 || mode == 17)
+                    types.add(i);
+                if (mode >= 2 && mode != 4 && mode != 5)
+                    types.add(out);
+                if (mode >= 4 && mode <= 7)
+                    types.add(io);
+                if (mode == 6 || mode == 8 || mode == 13)
+                    types.add(out);
+                if (mode == 7 || mode == 8)
+                    types.add(i);
+            }
+            auto sig = b.getFuncType(types.getCount(), types.getBuffer(), result);
+            auto f = b.createFunc();
+            f->setFullType(sig);
+            auto keep = b.addDecoration(f, kIROp_KeepAliveDecoration);
+            IRInst* ep = nullptr;
+            IRInst* entryName = nullptr;
+            if (mode == 19 || mode == 17)
+            {
+                entryName = b.getStringValue(toSlice("main"));
+                auto stage = b.getIntValue((IRIntegerValue)Stage::Compute);
+                ep = b.addDecoration(f, kIROp_EntryPointDecoration, stage, entryName, entryName);
+            }
+            if (mode == 18)
+                b.addNameHintDecoration(f, UnownedStringSlice("init\0suffix", 11));
+            else if (mode >= 5)
+                b.addNameHintDecoration(f, toSlice("entry"));
+            if (mode == 9 || mode == 10)
+                b.addSemanticDecoration(f, toSlice("SV_Target"), 4);
+            if (mode == 10 || mode == 11 || mode == 12)
+            {
+                IRTypeLayout::Builder scalar(&b);
+                auto ty = scalar.build();
+                IRVarLayout::Builder var(&b, ty);
+                if (mode == 12)
+                    var.setUserSemantic(String("TEXCOORD"), 1);
+                else
+                    var.setSystemValueSemantic(String("SV_Position"), 2);
+                auto layout = var.build();
+                b.addLayoutDecoration(f, b.getEntryPointLayout(layout, layout));
+            }
+            b.setInsertInto(f);
+            auto first = b.emitBlock();
+            List<IRInst*> args;
+            for (auto ty : types)
+            {
+                auto p = b.emitParam(ty);
+                args.add(p);
+                if (mode >= 5 && ty != i)
+                {
+                    if (mode == 18)
+                        b.addNameHintDecoration(p, UnownedStringSlice("out\0suffix", 10));
+                    else
+                        b.addNameHintDecoration(
+                            p,
+                            ty == io ? toSlice("value") : toSlice("written"));
+                    b.addSemanticDecoration(p, toSlice("COLOR"), args.getCount() - 1);
+                    if (mode == 13)
+                        b.addSemanticDecoration(p, toSlice("TEXCOORD"));
+                }
+            }
+            IRInst* ret = one;
+            for (Index j = 0; j < types.getCount(); j++)
+            {
+                if (types[j] == i)
+                    ret = b.emitAdd(i, ret, args[j]);
+                else
+                {
+                    if (types[j] == io)
+                        ret = b.emitAdd(i, ret, b.emitLoad(args[j]));
+                    if (mode != 14)
+                        b.emitStore(args[j], ret);
+                }
+            }
+            if (mode == 15 || mode == 16)
+            {
+                b.setInsertInto(f);
+                auto yes = b.emitBlock();
+                auto no = b.emitBlock();
+                auto end = b.emitBlock();
+                b.setInsertInto(first);
+                b.emitIfElse(b.getBoolValue(true), yes, no, end);
+                b.setInsertInto(yes);
+                if (isVoid)
+                    b.emitReturn();
+                else
+                    b.emitReturn(one);
+                b.setInsertInto(no);
+                b.emitBranch(end);
+                b.setInsertInto(end);
+            }
+            if (isVoid)
+                b.emitReturn();
+            else
+                b.emitReturn(ret);
+            if (mode == 17)
+            {
+                b.setInsertInto(root);
+                auto g = b.createFunc();
+                g->setFullType(b.getFuncType(0, nullptr, i));
+                b.setInsertInto(g);
+                b.emitBlock();
+                IRInst* inputs[] = {one, b.emitVar(i)};
+                b.emitReturn(b.emitCallInst(i, f, 2, inputs));
+            }
+            auto lowered = lowerOutParameters(f, nullptr, force != 0);
+            std::cout << (lowered == f) << "\n";
+            std::cout << (keep->getParent() == nullptr) << "\n";
+            if (ep)
+                std::cout << (ep->getParent() == nullptr) << " " << (ep->getOperand(1) == entryName)
+                          << "\n";
+            for (auto inst : m->getGlobalInsts())
+                if (as<IRFunc>(inst) || as<IRStructType>(inst) || as<IRStructKey>(inst))
+                {
+                    if (mode == 18)
+                        if (auto hint = inst->findDecoration<IRNameHintDecoration>())
+                            std::cout << "length " << hint->getName().getLength() << "\n";
+                    showFunction(inst, sources);
+                }
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -15256,6 +15404,8 @@ int main(int argc, char** argv)
         return exerciseInlining();
     if (argc == 2 && std::strcmp(argv[1], "ir-resource-usage") == 0)
         return exerciseResourceUsage();
+    if (argc == 2 && std::strcmp(argv[1], "ir-lower-out") == 0)
+        return exerciseOutParameters();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

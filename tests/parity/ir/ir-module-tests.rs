@@ -22402,3 +22402,215 @@ fn native_and_rust_match_resource_usage() -> Result<(), crate::ir::IrDiagnosticE
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_lower_out_parameters() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, TypeLayoutBuilder, TypeLayoutShape, VarLayoutBuilder},
+        ir_lower_out_parameters::lower_out_parameters,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for force in [false, true] {
+        for mode in 0..20 {
+            writeln!(output, "case {} {mode}", u8::from(force)).unwrap();
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let one = b.get_default_int_value(1)?;
+            let out = b.get_type(IrOp::OutParamType, &[Some(i)])?;
+            let io = b.get_type(IrOp::BorrowInOutParamType, &[Some(i)])?;
+            let is_void = matches!(mode, 0 | 2 | 4 | 6 | 8 | 15);
+            let result = if is_void {
+                b.get_type(IrOp::VoidType, &[])?
+            } else {
+                i
+            };
+            let mut types = Vec::new();
+            if matches!(mode, 1 | 7 | 8 | 13 | 17) {
+                types.push(i);
+            }
+            if mode >= 2 && mode != 4 && mode != 5 {
+                types.push(out);
+            }
+            if (4..=7).contains(&mode) {
+                types.push(io);
+            }
+            if matches!(mode, 6 | 8 | 13) {
+                types.push(out);
+            }
+            if mode == 7 || mode == 8 {
+                types.push(i);
+            }
+            let sig = b.get_func_type(result, &types, None)?;
+            let f = b.create_func()?;
+            b.set_full_type(f, sig)?;
+            let keep = b.add_decoration(f, IrOp::KeepAliveDecoration, &[])?;
+            let entry_info = if mode == 19 || mode == 17 {
+                let name = b.get_string_value(b"main")?;
+                let stage =
+                    b.get_default_int_value(i64::from(crate::profile::Stage::Compute.raw()))?;
+                let ep = b.add_decoration(
+                    f,
+                    IrOp::EntryPointDecoration,
+                    &[stage, name, name].map(Some),
+                )?;
+                Some((ep, name))
+            } else {
+                None
+            };
+            if mode == 18 {
+                b.add_name_hint_decoration(f, b"init\0suffix")?;
+            } else if mode >= 5 {
+                b.add_name_hint_decoration(f, b"entry")?;
+            }
+            macro_rules! semantic {
+                ($target:expr,$name:expr,$index:expr) => {{
+                    let index = b.get_default_int_value($index)?;
+                    let name = b.get_string_value($name)?;
+                    b.add_decoration(
+                        $target,
+                        IrOp::SemanticDecoration,
+                        &[Some(name), Some(index)],
+                    )?;
+                }};
+            }
+            if mode == 9 || mode == 10 {
+                semantic!(f, b"SV_Target", 4);
+            }
+            if (10..=12).contains(&mode) {
+                let ty = TypeLayoutBuilder::new(TypeLayoutShape::Plain).build(&mut b)?;
+                let mut var = VarLayoutBuilder::new(ty);
+                if mode == 12 {
+                    var.set_user_semantic(&mut b, b"TEXCOORD", 1)?;
+                } else {
+                    var.set_system_value_semantic(&mut b, b"SV_Position", 2)?;
+                }
+                let layout = var.build(&mut b)?;
+                let entry = b.get_entry_point_layout(Some(layout), Some(layout))?;
+                b.add_layout_decoration(f, Some(entry))?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            let first = b.emit_block()?;
+            let mut args = Vec::new();
+            for &ty in &types {
+                let p = b.emit_param(Some(ty))?;
+                args.push(p);
+                if mode >= 5 && ty != i {
+                    b.add_name_hint_decoration(
+                        p,
+                        if mode == 18 {
+                            b"out\0suffix"
+                        } else if ty == io {
+                            b"value"
+                        } else {
+                            b"written"
+                        },
+                    )?;
+                    semantic!(p, b"COLOR", args.len() as i64 - 1);
+                    if mode == 13 {
+                        semantic!(p, b"TEXCOORD", -1);
+                    }
+                }
+            }
+            let mut ret = one;
+            for (ty, arg) in types.into_iter().zip(args) {
+                if ty == i {
+                    ret = b.emit_add(i, ret, arg)?;
+                } else {
+                    if ty == io {
+                        let load = b.emit_load(arg)?;
+                        ret = b.emit_add(i, ret, load)?;
+                    }
+                    if mode != 14 {
+                        b.emit_store(arg, ret)?;
+                    }
+                }
+            }
+            if mode == 15 || mode == 16 {
+                b.set_insert_location(InsertLocation::AtEnd(f));
+                let yes = b.emit_block()?;
+                let no = b.emit_block()?;
+                let end = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(first));
+                let truth = b.get_bool_value(true)?;
+                b.emit_if_else(truth, yes, no, end)?;
+                b.set_insert_location(InsertLocation::AtEnd(yes));
+                if is_void {
+                    b.emit_return()?;
+                } else {
+                    b.emit_return_value(Some(one))?;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(no));
+                b.emit_branch(end, &[])?;
+                b.set_insert_location(InsertLocation::AtEnd(end));
+            }
+            if is_void {
+                b.emit_return()?;
+            } else {
+                b.emit_return_value(Some(ret))?;
+            }
+            if mode == 17 {
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let g = b.create_func()?;
+                let sig = b.get_func_type(i, &[], None)?;
+                b.set_full_type(g, sig)?;
+                b.set_insert_location(InsertLocation::AtEnd(g));
+                b.emit_block()?;
+                let var = b.emit_var(i, None)?;
+                let call = b.emit_call(Some(i), f, &[Some(one), Some(var)])?;
+                b.emit_return_value(Some(call))?;
+            }
+            let lowered = lower_out_parameters(&mut m, f, force)
+                .unwrap_or_else(|err| panic!("force {force} mode {mode} {err:?}"));
+            writeln!(output, "{}", u8::from(lowered == f)).unwrap();
+            writeln!(output, "{}", u8::from(m.require(keep)?.parent().is_none())).unwrap();
+            if let Some((ep, name)) = entry_info {
+                writeln!(
+                    output,
+                    "{} {}",
+                    u8::from(m.require(ep)?.parent().is_none()),
+                    u8::from(m.require(ep)?.operand(1) == Some(name))
+                )
+                .unwrap();
+            }
+            for inst in m.children(root)? {
+                if matches!(
+                    m.require(inst)?.op(),
+                    IrOp::Func | IrOp::StructType | IrOp::StructKey
+                ) {
+                    if mode == 18
+                        && let Some(name) = m.name_hint(inst)?
+                    {
+                        writeln!(output, "length {}", name.len()).unwrap();
+                    }
+                    show_function(&m, inst, &sources, &mut output);
+                }
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-lower-out")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}
