@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-propagate-func-properties.h"
 #include "slang/ir-passes/slang-ir-cleanup-void.h"
 #include "slang/ir-passes/slang-ir-lower-optional-type.h"
 #include "slang/ir-passes/slang-ir-entry-point-decorations.h"
@@ -7333,6 +7334,136 @@ static int exerciseVoidCleanup()
     return 0;
 }
 
+static int exerciseFuncProperties()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto m = IRModule::create(session);
+    IRBuilder b(m);
+    b.setInsertInto(m->getModuleInst());
+    auto i = b.getIntType();
+    auto sig = b.getFuncType(0, nullptr, i);
+    auto one = b.getIntValue(1);
+    auto global = b.createGlobalVar(i);
+    auto buffer = b.createGlobalParam(b.getType(kIROp_HLSLStructuredBufferType, i));
+    IRFunc* funcs[18];
+    for (auto& f : funcs)
+    {
+        f = b.createFunc();
+        f->setFullType(sig);
+    }
+    b.addDecoration(funcs[8], kIROp_ReadNoneDecoration);
+    b.addDecoration(funcs[9], kIROp_NoSideEffectDecoration);
+    b.addTargetIntrinsicDecoration(funcs[10], CapabilitySet(), toSlice("target"));
+    auto generic = b.emitGeneric();
+    b.setInsertInto(generic);
+    b.emitBlock();
+    auto nested = b.createFunc();
+    nested->setFullType(sig);
+    b.emitReturn(nested);
+    b.setInsertInto(nested);
+    b.emitBlock();
+    b.emitReturn(one);
+    b.setInsertInto(m->getModuleInst());
+    auto spec = b.emitSpecializeInst(sig, generic, 0, nullptr);
+    auto container = b.emitGeneric();
+    b.setInsertInto(container);
+    auto block = b.emitBlock();
+    auto hidden = [&](IRInst* callee)
+    {
+        b.setInsertInto(block);
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        b.setInsertInto(f);
+        b.emitBlock();
+        b.emitReturn(b.emitCallInst(i, callee, 0, nullptr));
+        return f;
+    };
+    auto viaSpec = hidden(spec);
+    auto viaCall = hidden(funcs[2]);
+    b.setInsertInto(block);
+    b.emitReturn(one);
+    for (int n = 0; n < 18; ++n)
+    {
+        if (n == 8 || n == 9 || n == 11)
+            continue;
+        b.setInsertInto(funcs[n]);
+        b.emitBlock();
+        IRInst* result = one;
+        auto call = [&](IRInst* callee) { return b.emitCallInst(i, callee, 0, nullptr); };
+        switch (n)
+        {
+        case 0:
+        case 1:
+        case 3:
+            result = call(funcs[n + 1]);
+            break;
+        case 2:
+            {
+                auto local = b.emitVar(i);
+                b.emitStore(local, one);
+                result = b.emitLoad(local);
+                break;
+            }
+        case 4:
+            result = b.emitLoad(global);
+            break;
+        case 5:
+            b.emitStore(global, one);
+            break;
+        case 6:
+            result = call(funcs[8]);
+            break;
+        case 7:
+            result = call(funcs[9]);
+            break;
+        case 12:
+            result = call(spec);
+            break;
+        case 13:
+            result = call(funcs[13]);
+            break;
+        case 14:
+            result = call(funcs[11]);
+            break;
+        case 15:
+            {
+                IRInst* args[] = {buffer, one};
+                result = b.emitIntrinsicInst(i, kIROp_StructuredBufferLoad, 2, args);
+                break;
+            }
+        case 16:
+            result = call(funcs[10]);
+            break;
+        case 17:
+            result = call(funcs[5]);
+            break;
+        }
+        b.emitReturn(result);
+    }
+    auto print = [&](bool changed)
+    {
+        std::cout << changed;
+        auto flags = [](IRFunc* f)
+        {
+            std::cout << ' ' << (f->findDecoration<IRReadNoneDecoration>() != nullptr)
+                      << (f->findDecoration<IRNoSideEffectDecoration>() != nullptr);
+        };
+        for (auto f : funcs)
+            flags(f);
+        flags(nested);
+        flags(viaSpec);
+        flags(viaCall);
+        std::cout << '\n';
+    };
+    print(propagateFuncProperties(m));
+    print(propagateFuncProperties(m));
+    print(propagatePropertiesForSingleFunc(m, funcs[11]));
+    print(propagatePropertiesForSingleFunc(m, funcs[11]));
+    print(propagateFuncProperties(m));
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -7387,6 +7518,8 @@ int main(int argc, char** argv)
         return exerciseOptionalTypes();
     if (argc == 2 && std::strcmp(argv[1], "ir-cleanup-void") == 0)
         return exerciseVoidCleanup();
+    if (argc == 2 && std::strcmp(argv[1], "ir-function-properties") == 0)
+        return exerciseFuncProperties();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

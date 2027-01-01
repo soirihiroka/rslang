@@ -12109,3 +12109,137 @@ fn native_and_rust_match_void_cleanup() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_function_property_propagation() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        capability::CapabilitySet,
+        ir::{IrBuilder, IrError},
+        ir_propagate_func_properties::{
+            propagate_func_properties, propagate_properties_for_single_func,
+        },
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let sig = b.get_func_type(i, &[], None)?;
+    let one = b.get_default_int_value(1)?;
+    let global = b.create_global_var(i, None)?;
+    let ty = b.get_type(IrOp::HLSLStructuredBufferType, &[Some(i)])?;
+    let buffer = b.create_global_param(Some(ty))?;
+    let mut funcs = Vec::new();
+    for _ in 0..18 {
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        funcs.push(f);
+    }
+    b.add_decoration(funcs[8], IrOp::ReadNoneDecoration, &[])?;
+    b.add_decoration(funcs[9], IrOp::NoSideEffectDecoration, &[])?;
+    b.add_target_intrinsic_decoration(funcs[10], &CapabilitySet::default(), b"target", None)?;
+    let generic = b.emit_generic()?;
+    b.set_insert_location(InsertLocation::AtEnd(generic));
+    b.emit_block()?;
+    let nested = b.create_func()?;
+    b.set_full_type(nested, sig)?;
+    b.emit_return_value(Some(nested))?;
+    b.set_insert_location(InsertLocation::AtEnd(nested));
+    b.emit_block()?;
+    b.emit_return_value(Some(one))?;
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let spec = b.emit_specialize(Some(sig), generic, &[])?;
+    // Neither nested function is returned. Only use edges can enqueue them.
+    let container = b.emit_generic()?;
+    b.set_insert_location(InsertLocation::AtEnd(container));
+    let block = b.emit_block()?;
+    let mut hidden = |callee| -> Result<InstId, IrError> {
+        b.set_insert_location(InsertLocation::AtEnd(block));
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let value = b.emit_call(Some(i), callee, &[])?;
+        b.emit_return_value(Some(value))?;
+        Ok(f)
+    };
+    let via_spec = hidden(spec)?;
+    let via_call = hidden(funcs[2])?;
+    b.set_insert_location(InsertLocation::AtEnd(block));
+    b.emit_return_value(Some(one))?;
+    for (n, &f) in funcs.iter().enumerate() {
+        if matches!(n, 8 | 9 | 11) {
+            continue;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let result = match n {
+            0 | 1 | 3 => b.emit_call(Some(i), funcs[n + 1], &[])?,
+            2 => {
+                let local = b.emit_var(i, None)?;
+                b.emit_store(local, one)?;
+                b.emit_load(local)?
+            }
+            4 => b.emit_load(global)?,
+            5 => {
+                b.emit_store(global, one)?;
+                one
+            }
+            6 | 7 => b.emit_call(Some(i), funcs[n + 2], &[])?,
+            12 => b.emit_call(Some(i), spec, &[])?,
+            13 => b.emit_call(Some(i), f, &[])?,
+            14 => b.emit_call(Some(i), funcs[11], &[])?,
+            15 => b.emit_inst(
+                IrOp::StructuredBufferLoad,
+                Some(i),
+                &[buffer, one].map(Some),
+            )?,
+            16 => b.emit_call(Some(i), funcs[10], &[])?,
+            17 => b.emit_call(Some(i), funcs[5], &[])?,
+            _ => one,
+        };
+        b.emit_return_value(Some(result))?;
+    }
+    let mut dump = |changed: bool, m: &IrModule| -> Result<(), IrError> {
+        write!(output, "{}", u8::from(changed)).unwrap();
+        for &f in funcs.iter().chain([&nested, &via_spec, &via_call]) {
+            write!(
+                output,
+                " {}{}",
+                u8::from(m.find_decoration(f, IrOp::ReadNoneDecoration)?.is_some()),
+                u8::from(
+                    m.find_decoration(f, IrOp::NoSideEffectDecoration)?
+                        .is_some()
+                )
+            )
+            .unwrap();
+        }
+        writeln!(output).unwrap();
+        Ok(())
+    };
+    for _ in 0..2 {
+        dump(propagate_func_properties(&mut m)?, &m)?;
+    }
+    for _ in 0..2 {
+        dump(propagate_properties_for_single_func(&mut m, funcs[11])?, &m)?;
+    }
+    dump(propagate_func_properties(&mut m)?, &m)?;
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-function-properties")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
