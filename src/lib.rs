@@ -336,6 +336,9 @@ pub mod ir_sccp;
 #[path = "../source/slang/ir-passes/slang-ir-peephole.rs"]
 pub mod ir_peephole;
 
+#[path = "../source/slang/ir-passes/slang-ir-ssa-simplification.rs"]
+pub mod ir_ssa_simplification;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

@@ -16579,3 +16579,198 @@ fn native_and_rust_match_peephole() -> Result<(), crate::ir::IrError> {
     assert_eq!(actual, expected);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+fn profile_calls(name: &std::ffi::CStr) -> u32 {
+    let snapshot = crate::performance_profiler::PerformanceProfiler::get_profiler().snapshot();
+    (0..snapshot.entry_count() as u32)
+        .filter(|&i| snapshot.entry_name(i) == Some(name))
+        .map(|i| snapshot.entry_invocation_times(i))
+        .sum()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ssa_simplification() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        compiler_options::{CompilerOptionName, CompilerOptionSet},
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_layout::LayoutTarget,
+        ir_peephole::PeepholeTarget,
+        ir_sccp::apply_sparse_conditional_constant_propagation_for_inst,
+        ir_ssa_simplification::*,
+        ir_util::CalleeSideEffectCache,
+        type_text_util::compile_target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"pipeline.slang".to_vec()),
+        b"x / 0\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    for driver in 0..3 {
+        for mode in 0..14 {
+            let minimal = mode == 3 || mode == 4;
+            let mut options = CompilerOptionSet::default();
+            options.set(CompilerOptionName::MinimumSlangOptimization, minimal);
+            options.set(CompilerOptionName::PreserveParameters, mode == 4);
+            let opts = (mode != 0).then_some(&options);
+            let t = opts.map(|opts| PeepholeTarget {
+                layout: LayoutTarget::new(compile_target::HLSL, opts),
+                emit_spirv_directly: false,
+                minimum_optimizations: minimal,
+            });
+            let mut cache = CalleeSideEffectCache::new();
+            let mut opt = if mode == 2 || mode == 4 || mode >= 12 {
+                IrSimplificationOptions::fast(opts)
+            } else {
+                IrSimplificationOptions::for_target(opts)
+            };
+            opt.remove_redundancy = mode == 1 || mode == 5 || mode >= 12;
+            opt.hoist_loop_invariant_insts = mode == 5 || mode == 13;
+            opt.peephole_options.is_prelinking = mode == 11;
+            writeln!(
+                output,
+                "{driver} {mode} {}{}{}{}{}",
+                u8::from(opt.cfg_options.remove_trivial_single_iteration_loops),
+                u8::from(opt.cfg_options.remove_side_effect_free_loops),
+                u8::from(opt.minimal_optimization),
+                u8::from(opt.dead_code_elim_options.keep_global_params_alive),
+                u8::from(opt.dead_code_elim_options.use_fast_analysis)
+            )
+            .unwrap();
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let zero = b.get_default_int_value(0)?;
+            let one = b.get_default_int_value(1)?;
+            let two = b.get_default_int_value(2)?;
+            let unused = b.create_global_param(Some(i))?;
+            let lookup = if mode == 10 || mode == 11 {
+                let iface = b.create_interface_type(&[])?;
+                let table = b.create_witness_table(iface, Some(i))?;
+                let key = b.create_struct_key()?;
+                b.create_witness_table_entry(Some(table), key, Some(two))?;
+                b.add_decoration(table, IrOp::UserExternDecoration, &[])?;
+                Some([Some(table), Some(key)])
+            } else {
+                None
+            };
+            let sig = b.get_func_type(i, &[i], None)?;
+            let helper = b.create_func()?;
+            b.set_full_type(helper, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(helper));
+            b.emit_block()?;
+            let p = b.emit_param(Some(i))?;
+            let result = b.emit_add(i, p, zero)?;
+            b.emit_return_value(Some(result))?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let f = b.create_func()?;
+            b.add_decoration(f, IrOp::KeepAliveDecoration, &[])?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            let start = b.emit_block()?;
+            let x = b.emit_param(Some(i))?;
+            b.emit_call(Some(i), helper, &[Some(x)])?;
+            let v = b.emit_var(i, None)?;
+            let cond = b.emit_less(if mode <= 1 { zero } else { x }, one)?;
+            let a = b.emit_block()?;
+            let c = b.emit_block()?;
+            let join = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            b.emit_if_else(cond, a, c, join)?;
+            b.set_insert_location(InsertLocation::AtEnd(a));
+            let sum = b.emit_add(i, one, one)?;
+            b.emit_store(v, sum)?;
+            b.emit_branch(join, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(c));
+            b.emit_store(v, if mode == 5 { two } else { x })?;
+            b.emit_branch(join, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(join));
+            let y = b.emit_load(v)?;
+            let mut z = b.emit_add(i, y, zero)?;
+            if mode == 6 || mode == 7 {
+                z = b.emit_inst(IrOp::Div, Some(i), &[Some(z), Some(zero)])?;
+                b.set_inst_source_loc(z, loc)?;
+            }
+            if let Some(args) = lookup {
+                let value = b.emit_inst(IrOp::LookupWitnessMethod, Some(i), &args)?;
+                z = b.emit_add(i, z, value)?;
+            }
+            if mode >= 12 {
+                let header = b.emit_block()?;
+                let body = b.emit_block()?;
+                let end = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(join));
+                b.emit_loop(header, end, header, &[Some(z)])?;
+                b.set_insert_location(InsertLocation::AtEnd(header));
+                let p = b.emit_param(Some(i))?;
+                let cond = b.emit_less(p, x)?;
+                b.emit_if_else(cond, body, end, body)?;
+                b.set_insert_location(InsertLocation::AtEnd(body));
+                let invariant = b.emit_add(i, x, two)?;
+                let next = b.emit_add(i, p, invariant)?;
+                b.emit_branch(header, &[Some(next)])?;
+                b.set_insert_location(InsertLocation::AtEnd(end));
+                z = p;
+            }
+            b.emit_return_value(Some(z))?;
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            if mode == 7 {
+                apply_sparse_conditional_constant_propagation_for_inst(
+                    &mut m,
+                    f,
+                    t.map(|t| t.layout),
+                    Some(&mut sink),
+                    None,
+                )?;
+            }
+            cache.insert(Some(unused), true);
+            if mode != 9 {
+                opt.dead_code_elim_options.callee_side_effect_cache = Some(&mut cache);
+            }
+            let calls = profile_calls(c"simplifyIR");
+            match driver {
+                0 => simplify_ir(&mut m, t, opt, Some(&mut sink))?,
+                1 => simplify_non_ssa_ir(&mut m, t, opt, Some(&mut sink))?,
+                _ => simplify_func(&mut m, t, f, opt, Some(&mut sink))?,
+            }
+            write!(output, "{} ", profile_calls(c"simplifyIR") - calls).unwrap();
+            let live = |id| u8::from(m.inst(id).and_then(|v| v.parent()).is_some());
+            writeln!(
+                output,
+                "{} {} {} {} {}",
+                sink.error_count(),
+                cache.len(),
+                u8::from(cache.contains_key(&Some(unused))),
+                live(unused),
+                live(helper)
+            )
+            .unwrap();
+            output.extend_from_slice(sink.output());
+            show_function(&m, f, &sources, &mut output);
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-simplification")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

@@ -1,5 +1,6 @@
 // Exercises pinned Slang module serialization at 3024065830519bee5e45a13599ee5a6051edd90b.
 #include "compiler-core/slang-diagnostic-sink.h"
+#include "core/slang-performance-profiler.h"
 #include "core/slang-blob.h"
 #include "core/slang-render-api-util.h"
 #include "core/slang-riff.h"
@@ -7,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-ssa-simplification.h"
 #include "slang/ir-passes/slang-ir-peephole.h"
 #include "slang/ir-passes/slang-ir-sccp.h"
 #include "slang/ir-passes/slang-ir-thread-switch-on-constant-phi.h"
@@ -10884,6 +10886,150 @@ static int exercisePeephole()
     return 0;
 }
 
+static uint32_t profileCalls(const char* name)
+{
+    SlangProfiler snapshot(PerformanceProfiler::getProfiler());
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < snapshot.getEntryCount(); i++)
+        if (std::strcmp(snapshot.getEntryName(i), name) == 0)
+            count += snapshot.getEntryInvocationTimes(i);
+    return count;
+}
+
+static int exerciseSimplification()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("pipeline.slang"),
+        String("x / 0\n"));
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (int driver = 0; driver < 3; driver++)
+        for (int mode = 0; mode < 14; mode++)
+        {
+            TargetRequest request(linkage, CodeGenTarget::HLSL);
+            TargetProgram target(program, &request);
+            bool minimal = mode == 3 || mode == 4;
+            target.getOptionSet().set(CompilerOptionName::MinimumSlangOptimization, minimal);
+            target.getOptionSet().set(CompilerOptionName::PreserveParameters, mode == 4);
+            auto t = mode == 0 ? nullptr : &target;
+            auto opt = (mode == 2 || mode == 4 || mode >= 12) ? IRSimplificationOptions::getFast(t)
+                                                : IRSimplificationOptions::getDefault(t);
+            opt.removeRedundancy = mode == 1 || mode == 5 || mode >= 12;
+            opt.hoistLoopInvariantInsts = mode == 5 || mode == 13;
+            opt.peepholeOptions.isPrelinking = mode == 11;
+            std::cout << driver << " " << mode << " "
+                      << opt.cfgOptions.removeTrivialSingleIterationLoops
+                      << opt.cfgOptions.removeSideEffectFreeLoops << opt.minimalOptimization
+                      << opt.deadCodeElimOptions.keepGlobalParamsAlive
+                      << opt.deadCodeElimOptions.useFastAnalysis << "\n";
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            b.setInsertInto(m->getModuleInst());
+            auto i = b.getIntType();
+            auto zero = b.getIntValue(0);
+            auto one = b.getIntValue(1);
+            auto two = b.getIntValue(2);
+            auto unused = b.createGlobalParam(i);
+            IRInst* lookupArgs[2] = {};
+            if (mode == 10 || mode == 11)
+            {
+                auto table = b.createWitnessTable(b.createInterfaceType(0, nullptr), i);
+                auto key = b.createStructKey();
+                b.createWitnessTableEntry(table, key, two);
+                b.addDecoration(table, kIROp_UserExternDecoration);
+                lookupArgs[0] = table;
+                lookupArgs[1] = key;
+            }
+            IRType* param = i;
+            auto sig = b.getFuncType(1, &param, i);
+            auto helper = b.createFunc();
+            helper->setFullType(sig);
+            b.setInsertInto(helper);
+            b.emitBlock();
+            auto p = b.emitParam(i);
+            b.emitReturn(b.emitAdd(i, p, zero));
+            b.setInsertInto(m->getModuleInst());
+            auto f = b.createFunc();
+            b.addDecoration(f, kIROp_KeepAliveDecoration);
+            f->setFullType(sig);
+            b.setInsertInto(f);
+            auto start = b.emitBlock();
+            IRInst* x = b.emitParam(i);
+            b.emitCallInst(i, helper, 1, &x);
+            auto v = b.emitVar(i);
+            auto cond = b.emitLess(mode == 0 || mode == 1 ? zero : x, one);
+            auto a = b.emitBlock();
+            auto c = b.emitBlock();
+            auto join = b.emitBlock();
+            b.setInsertInto(start);
+            b.emitIfElse(cond, a, c, join);
+            b.setInsertInto(a);
+            b.emitStore(v, b.emitAdd(i, one, one));
+            b.emitBranch(join);
+            b.setInsertInto(c);
+            b.emitStore(v, mode == 5 ? two : x);
+            b.emitBranch(join);
+            b.setInsertInto(join);
+            auto y = b.emitLoad(v);
+            auto z = b.emitAdd(i, y, zero);
+            if (mode == 6 || mode == 7)
+            {
+                IRInst* args[] = {z, zero};
+                z = b.emitIntrinsicInst(i, kIROp_Div, 2, args);
+                z->sourceLoc = loc;
+            }
+            if (mode == 10 || mode == 11)
+            {
+                auto value = b.emitIntrinsicInst(i, kIROp_LookupWitnessMethod, 2, lookupArgs);
+                z = b.emitAdd(i, z, value);
+            }
+            if (mode >= 12)
+            {
+                auto header = b.emitBlock();
+                auto body = b.emitBlock();
+                auto end = b.emitBlock();
+                b.setInsertInto(join);
+                b.emitLoop(header, end, header, 1, &z);
+                b.setInsertInto(header);
+                auto p = b.emitParam(i);
+                b.emitIfElse(b.emitLess(p, x), body, end, body);
+                b.setInsertInto(body);
+                auto invariant = b.emitAdd(i, x, two);
+                auto next = b.emitAdd(i, p, invariant);
+                b.emitBranch(header, 1, &next);
+                b.setInsertInto(end);
+                z = p;
+            }
+            b.emitReturn(z);
+            DiagnosticSink sink(&sources, nullptr);
+            if (mode == 7)
+                applySparseConditionalConstantPropagation((IRInst*)f, t, &sink);
+            Dictionary<IRInst*, bool> cache;
+            cache.add(unused, true);
+            if (mode != 9)
+                opt.deadCodeElimOptions.calleeSideEffectCache = &cache;
+            auto calls = profileCalls("simplifyIR");
+            if (driver == 0)
+                simplifyIR(m, t, opt, &sink);
+            if (driver == 1)
+                simplifyNonSSAIR(m, t, opt, &sink);
+            if (driver == 2)
+                simplifyFunc(t, f, opt, &sink);
+            std::cout << (profileCalls("simplifyIR") - calls) << " ";
+            std::cout << sink.getErrorCount() << " " << cache.getCount() << " "
+                      << cache.containsKey(unused) << " " << (unused->getParent() != nullptr) << " "
+                      << (helper->getParent() != nullptr) << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            showFunction(f, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -10982,6 +11128,8 @@ int main(int argc, char** argv)
         return exerciseSCCP();
     if (argc == 2 && std::strcmp(argv[1], "ir-peephole") == 0)
         return exercisePeephole();
+    if (argc == 2 && std::strcmp(argv[1], "ir-simplification") == 0)
+        return exerciseSimplification();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
