@@ -8420,3 +8420,138 @@ fn native_and_rust_match_texture_formats_and_metal_buffer_wrapping()
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_source_emitter_base() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        emit_base::{SourceEmitterBase, extract_base_type, get_specialized_value, get_var_layout},
+        ir::{IrBuilder, IrError},
+        type_system_shared::BaseType,
+    };
+    #[derive(Default)]
+    struct RecordingEmitter {
+        calls: usize,
+        value: Option<InstId>,
+    }
+    impl SourceEmitterBase for RecordingEmitter {
+        fn handle_required_capabilities_impl(
+            &mut self,
+            _: &IrModule,
+            inst: Option<InstId>,
+        ) -> Result<(), IrError> {
+            self.calls += 1;
+            self.value = inst;
+            Ok(())
+        }
+    }
+    let mut output = String::new();
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    for ty in BaseType::PRIMITIVES {
+        let id = b.get_basic_type(ty)?;
+        write!(
+            output,
+            "{} ",
+            extract_base_type(b.module(), Some(id))? as i32
+        )
+        .unwrap();
+    }
+    let f = b.get_basic_type(BaseType::Float)?;
+    let vec = b.get_vector_type(f, 3)?;
+    let attributed = b.get_attributed_type(vec, &[])?;
+    let nested = b.get_vector_type(attributed, 2)?;
+    let wrapped = b.get_attributed_type(nested, &[])?;
+    let four = b.get_default_int_value(4)?;
+    let array = b.get_array_type_base(IrOp::ArrayType, vec, Some(four), None)?;
+    for id in [Some(nested), Some(wrapped), Some(array), None] {
+        write!(output, "{} ", extract_base_type(b.module(), id)? as i32).unwrap();
+    }
+    let param = b.create_global_param(Some(f))?;
+    let plain = b.get_type_layout(IrOp::TypeLayoutBase, &[])?;
+    let layout = b.get_var_layout(&[Some(plain)])?;
+    let before = get_var_layout(b.module(), param)?;
+    b.add_layout_decoration(param, Some(layout))?;
+    let after = get_var_layout(b.module(), param)?;
+    let generic = |b: &mut IrBuilder<'_>, result| -> Result<InstId, IrError> {
+        let g = b.emit_generic()?;
+        b.set_insert_location(InsertLocation::AtEnd(g));
+        b.emit_block()?;
+        if let Some(id) = result {
+            b.emit_return_value(Some(id))?;
+        } else {
+            b.emit_unreachable()?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        Ok(g)
+    };
+    let kind = b.get_type(IrOp::TypeKind, &[])?;
+    let spec = |b: &mut IrBuilder<'_>, base| b.emit_specialize(Some(kind), base, &[]);
+    let empty = b.emit_generic()?;
+    let no_return = generic(&mut b, None)?;
+    let inner = generic(&mut b, Some(param))?;
+    let outer = generic(&mut b, Some(inner))?;
+    let once = spec(&mut b, outer)?;
+    let twice = spec(&mut b, once)?;
+    let returns_twice = generic(&mut b, Some(twice))?;
+    let returned_spec = spec(&mut b, returns_twice)?;
+    let on_empty = spec(&mut b, empty)?;
+    let on_no_return = spec(&mut b, no_return)?;
+    let null_return = b.emit_generic()?;
+    b.set_insert_location(InsertLocation::AtEnd(null_return));
+    b.emit_block()?;
+    b.emit_return_value(None)?;
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let on_null_return = spec(&mut b, null_return)?;
+    let on_param = spec(&mut b, param)?;
+    let recursive = b.emit_generic()?;
+    let producer = generic(&mut b, Some(recursive))?;
+    let repeat = spec(&mut b, producer)?;
+    let middle = spec(&mut b, repeat)?;
+    let deep = spec(&mut b, middle)?;
+    b.set_insert_location(InsertLocation::AtEnd(recursive));
+    b.emit_block()?;
+    b.emit_return_value(Some(repeat))?;
+    for check in [
+        before.is_none(),
+        after == Some(layout),
+        get_specialized_value(&m, on_empty)? == Some(empty),
+        get_specialized_value(&m, on_no_return)? == Some(no_return),
+        get_specialized_value(&m, on_null_return)?.is_none(),
+        get_specialized_value(&m, on_param)? == Some(param),
+        get_specialized_value(&m, once)? == Some(inner),
+        get_specialized_value(&m, twice)? == Some(param),
+        get_specialized_value(&m, returned_spec)? == Some(twice),
+        get_specialized_value(&m, deep)? == Some(repeat),
+    ] {
+        write!(output, "{}", u8::from(check)).unwrap();
+    }
+    let mut emitter = RecordingEmitter::default();
+    for id in [Some(param), Some(once), Some(returned_spec), None] {
+        emitter.handle_required_capabilities(&m, id)?;
+        write!(
+            output,
+            "{}{}{}{}",
+            emitter.calls,
+            u8::from(emitter.value == Some(param)),
+            u8::from(emitter.value == Some(inner)),
+            u8::from(emitter.value.is_none())
+        )
+        .unwrap();
+    }
+    output.push('\n');
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("emitter-base")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+    Ok(())
+}

@@ -46,6 +46,27 @@ pub enum BaseType {
     CountOf = 17,
 }
 
+impl BaseType {
+    pub const PRIMITIVES: [Self; Self::CountOfPrimitives as usize] = [
+        Self::Void,
+        Self::Bool,
+        Self::Int8,
+        Self::Int16,
+        Self::Int,
+        Self::Int64,
+        Self::UInt8,
+        Self::UInt16,
+        Self::UInt,
+        Self::UInt64,
+        Self::Half,
+        Self::Float,
+        Self::Double,
+        Self::Char,
+        Self::IntPtr,
+        Self::UIntPtr,
+    ];
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum SamplerStateFlavor {

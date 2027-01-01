@@ -96,6 +96,9 @@ pub mod downstream_compiler;
 #[path = "../source/compiler-core/slang-downstream-compiler-set.rs"]
 pub mod downstream_compiler_set;
 
+#[path = "../source/slang/emission/slang-emit-base.rs"]
+pub mod emit_base;
+
 #[path = "../source/slang/emission/slang-emit-metal-prelude.rs"]
 pub mod emit_metal_prelude;
 

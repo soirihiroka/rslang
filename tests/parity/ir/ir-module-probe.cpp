@@ -5,6 +5,7 @@
 #include "core/slang-riff.h"
 #include "core/slang-test-tool-util.h"
 #include "core/slang-writer.h"
+#include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
 #include "slang/ir-passes/slang-ir-call-graph.h"
 #include "slang/ir-passes/slang-ir-check-optional-none-usage.h"
@@ -4721,10 +4722,101 @@ static int exerciseTestTools(int argc, char** argv)
     return 0;
 }
 
+static int exerciseEmitterBase()
+{
+    struct RecordingEmitter : SourceEmitterBase
+    {
+        IRInst* value = nullptr;
+        int calls = 0;
+        void handleRequiredCapabilitiesImpl(IRInst* inst) override
+        {
+            value = inst;
+            ++calls;
+        }
+    } emitter;
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto module = IRModule::create(session);
+    IRBuilder b(module);
+    auto root = module->getModuleInst();
+    b.setInsertInto(root);
+    auto printType = [&](IRType* type) { std::cout << int(emitter.extractBaseType(type)) << ' '; };
+    for (int i = 0; i < int(BaseType::CountOfPrimitives); ++i)
+        printType(b.getBasicType(BaseType(i)));
+    auto f = b.getFloatType();
+    auto vec = b.getVectorType(f, 3);
+    auto nested = b.getVectorType(b.getAttributedType(vec, 0, nullptr), 2);
+    printType(nested);
+    printType(b.getAttributedType(nested, 0, nullptr));
+    printType(b.getArrayTypeBase(kIROp_ArrayType, vec, b.getIntValue(4)));
+    printType(nullptr);
+    auto param = b.createGlobalParam(f);
+    auto plain = IRTypeLayout::Builder(&b).build();
+    auto layout = IRVarLayout::Builder(&b, plain).build();
+    std::cout << (emitter.getVarLayout(param) == nullptr);
+    b.addLayoutDecoration(param, layout);
+    std::cout << (emitter.getVarLayout(param) == layout);
+
+    auto generic = [&](IRInst* result)
+    {
+        auto g = b.emitGeneric();
+        b.setInsertInto(g);
+        b.emitBlock();
+        if (result)
+            b.emitReturn(result);
+        else
+            b.emitUnreachable();
+        b.setInsertInto(root);
+        return g;
+    };
+    auto spec = [&](IRInst* base)
+    { return as<IRSpecialize>(b.emitSpecializeInst(b.getTypeKind(), base, 0, nullptr)); };
+    auto empty = b.emitGeneric();
+    auto noReturn = generic(nullptr);
+    auto nullReturn = b.emitGeneric();
+    b.setInsertInto(nullReturn);
+    b.emitBlock();
+    b.emitReturn(nullptr);
+    b.setInsertInto(root);
+    auto inner = generic(param);
+    auto outer = generic(inner);
+    auto once = spec(outer);
+    auto twice = spec(once);
+    auto returnedSpec = spec(generic(twice));
+    std::cout << (emitter.getSpecializedValue(spec(empty)) == empty)
+              << (emitter.getSpecializedValue(spec(noReturn)) == noReturn)
+              << (emitter.getSpecializedValue(spec(nullReturn)) == nullptr)
+              << (emitter.getSpecializedValue(spec(param)) == param)
+              << (emitter.getSpecializedValue(once) == inner)
+              << (emitter.getSpecializedValue(twice) == param)
+              << (emitter.getSpecializedValue(returnedSpec) == twice);
+    auto recursive = b.emitGeneric();
+    auto repeat = spec(generic(recursive));
+    auto deep = spec(spec(repeat));
+    b.setInsertInto(recursive);
+    b.emitBlock();
+    b.emitReturn(repeat);
+    std::cout << (emitter.getSpecializedValue(deep) == repeat);
+    for (IRInst* inst :
+         {static_cast<IRInst*>(param),
+          static_cast<IRInst*>(once),
+          static_cast<IRInst*>(returnedSpec),
+          static_cast<IRInst*>(nullptr)})
+    {
+        emitter.handleRequiredCapabilities(inst);
+        std::cout << emitter.calls << (emitter.value == param) << (emitter.value == inner)
+                  << (emitter.value == nullptr);
+    }
+    std::cout << '\n';
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
         return exerciseTestTools(argc, argv);
+    if (argc == 2 && std::strcmp(argv[1], "emitter-base") == 0)
+        return exerciseEmitterBase();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

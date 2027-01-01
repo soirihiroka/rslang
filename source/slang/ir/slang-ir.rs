@@ -269,6 +269,11 @@ pub struct IrInst {
 }
 
 impl IrInst {
+    pub fn basic_type(&self) -> Option<BaseType> {
+        let offset = self.op.main_op().raw() - IrOp::FirstBasicType.raw();
+        BaseType::PRIMITIVES.get(offset as usize).copied()
+    }
+
     pub fn op(&self) -> IrOp {
         self.op
     }
@@ -4309,9 +4314,9 @@ impl IrModule {
         self.match_id_through_attributed_type(candidate, |op| op.main_op() == IrOp::Func)
     }
 
-    pub fn generic_return_value(&self, generic: InstId) -> Result<Option<InstId>, IrError> {
+    pub(crate) fn generic_return_inst(&self, generic: InstId) -> Result<Option<&IrInst>, IrError> {
         let inst = self
-            .match_through_attributed_type(Some(generic), |op| op == IrOp::Generic)?
+            .match_through_attributed_type(Some(generic), |op| op.main_op() == IrOp::Generic)?
             .ok_or(IrError::InvalidInstruction)?;
         let Some(block) = inst.last_child else {
             return Ok(None);
@@ -4320,12 +4325,14 @@ impl IrModule {
         if block.is_decoration() {
             return Ok(None);
         }
-        if block.op != IrOp::Block {
+        if block.op.main_op() != IrOp::Block {
             return Err(IrError::InvalidOperand);
         }
-        let Some(ret) =
-            self.match_through_attributed_type(block.last_child, |op| op == IrOp::Return)?
-        else {
+        self.match_through_attributed_type(block.last_child, |op| op.main_op() == IrOp::Return)
+    }
+
+    pub fn generic_return_value(&self, generic: InstId) -> Result<Option<InstId>, IrError> {
+        let Some(ret) = self.generic_return_inst(generic)? else {
             return Ok(None);
         };
         ret.operands().next().ok_or(IrError::InvalidOperand)

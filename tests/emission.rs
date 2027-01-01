@@ -90,26 +90,7 @@ fn operator_matrix_extensions_and_metal_prelude_match_slang() {
         .unwrap();
     }
     use BaseType as T;
-    let types = [
-        T::Void,
-        T::Bool,
-        T::Int8,
-        T::Int16,
-        T::Int,
-        T::Int64,
-        T::UInt8,
-        T::UInt16,
-        T::UInt,
-        T::UInt64,
-        T::Half,
-        T::Float,
-        T::Double,
-        T::Char,
-        T::IntPtr,
-        T::UIntPtr,
-    ];
-    assert_eq!(types.len(), T::CountOfPrimitives as usize);
-    for ty in types {
+    for ty in T::PRIMITIVES {
         let mut t = ShaderExtensionTracker::default();
         t.require_base_type_extension(ty);
         t.require_base_type_extension(ty);
