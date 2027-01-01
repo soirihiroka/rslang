@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-defer-buffer-load.h"
 #include "slang/ir-passes/slang-ir-redundancy-removal.h"
 #include "slang/ir-passes/slang-ir-single-return.h"
 #include "slang/ir-passes/slang-ir-simplify-cfg.h"
@@ -9553,6 +9554,168 @@ static int exerciseRedundancy()
     return 0;
 }
 
+
+static int exerciseDeferredLoads()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    DiagnosticSink sink(&sources, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest request(linkage, CodeGenTarget::SPIRV);
+    TargetProgram target(program, &request);
+    CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+    CodeGenContext context(&shared);
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto check = [&](IRType* type)
+        { std::cout << int(isTypePreferrableToDeferLoad(&context, type)); };
+        check(i);
+        check(b.getBorrowInParamType(i, AddressSpace::Generic));
+        for (int n : {4, 5, 32, 33})
+        {
+            auto count = b.getIntValue(n);
+            auto array = b.getArrayType(i, count);
+            check(array);
+            auto flat = b.createStructType();
+            for (int j = 0; j < n; j++)
+                b.createStructField(flat, b.createStructKey(), i);
+            check(flat);
+            auto inner = b.createStructType();
+            b.createStructField(inner, b.createStructKey(), array);
+            auto nested = b.createStructType();
+            b.createStructField(nested, b.createStructKey(), inner);
+            check(nested);
+        }
+        auto opaque = b.getType(kIROp_DynamicType);
+        check(opaque);
+        auto mixed = b.createStructType();
+        auto small = b.getArrayType(i, b.getIntValue(1));
+        auto inner = b.createStructType();
+        b.createStructField(inner, b.createStructKey(), small);
+        b.createStructField(mixed, b.createStructKey(), inner);
+        b.createStructField(mixed, b.createStructKey(), opaque);
+        check(mixed);
+        std::cout << "\n";
+    }
+    for (int mode = 0; mode < 17; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto four = b.getIntValue(4);
+        auto n = b.getIntValue(mode == 11 ? 4 : 6);
+        auto array = b.getArrayType(i, n);
+        auto record = b.createStructType();
+        auto key = b.createStructKey();
+        b.createStructField(record, key, array);
+        bool compound = mode == 6 || mode == 7 || mode == 14;
+        IRType* type = array;
+        if (compound)
+            type = record;
+        auto kind = mode == 16 ? kIROp_HLSLRWStructuredBufferType : kIROp_HLSLStructuredBufferType;
+        auto buffer = b.createGlobalParam(b.getType(kind, type));
+        auto helper = b.createFunc();
+        helper->setFullType(b.getFuncType(0, nullptr, i));
+        IRType* args[] = {type};
+        auto sig = b.getFuncType(1, args, i);
+        if (mode == 10)
+        {
+            auto generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            b.emitBlock();
+        }
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        if (mode == 10)
+            b.emitReturn(f);
+        b.setInsertInto(f);
+        auto start = b.emitBlock();
+        auto value = b.emitParam(type);
+        auto ptr = b.emitVar(type);
+        auto other = b.emitVar(type);
+        IRInst* load = nullptr;
+        if (mode == 7 || mode == 14)
+        {
+            IRInst* ops[] = {buffer, one};
+            load = b.emitIntrinsicInst(type, kIROp_StructuredBufferLoad, 2, ops);
+        }
+        else if (mode >= 15)
+        {
+            auto status = b.emitVar(b.getUIntType());
+            IRInst* ops[] = {buffer, one, status};
+            auto op = mode == 15 ? kIROp_StructuredBufferLoadStatus : kIROp_RWStructuredBufferLoadStatus;
+            load = b.emitIntrinsicInst(type, op, 3, ops);
+        }
+        else if (mode == 3)
+            load = b.emitLoad(type, ptr, four);
+        else if (mode == 4)
+        {
+            IRInst* scope = one;
+            IRInst* ops[] = {ptr, b.getAttr(kIROp_MemoryScopeAttr, 1, &scope)};
+            load = b.emitIntrinsicInst(type, kIROp_Load, 2, ops);
+        }
+        else
+            load = b.emitLoad(ptr);
+        b.addNameHintDecoration(load, toSlice("source"));
+        if (mode == 1 || mode == 2)
+            b.emitStore(mode == 1 ? ptr : other, value);
+        if (mode == 5)
+            b.emitStore(other, load);
+        if (mode == 13 || mode == 14)
+            b.emitCallInst(i, helper, 0, nullptr);
+        IRBlock* body = nullptr;
+        IRBlock* end = nullptr;
+        if (mode == 8 || mode == 9)
+        {
+            body = b.emitBlock();
+            end = b.emitBlock();
+            b.setInsertInto(start);
+            if (mode == 9)
+                b.emitLoop(body, end, body);
+            else
+                b.emitBranch(body);
+            b.setInsertInto(body);
+            if (mode == 8)
+                b.emitStore(ptr, value);
+        }
+        IRInst* user = compound ? b.emitFieldExtract(load, key) : b.emitElementExtract(load, zero);
+        b.addNameHintDecoration(user, toSlice("selected"));
+        IRInst* result = compound ? b.emitElementExtract(user, zero) : user;
+        if (mode == 12)
+        {
+            auto second = b.emitElementExtract(load, one);
+            result = b.emitAdd(i, result, second);
+        }
+        if (body)
+        {
+            if (mode == 9)
+            {
+                b.emitStore(ptr, value);
+                b.emitIfElse(b.emitLess(result, one), body, end, end);
+            }
+            else
+                b.emitBranch(end);
+            b.setInsertInto(end);
+        }
+        b.emitReturn(result);
+        std::cout << mode << " "
+                  << int(isMemoryLocationUnmodifiedBetweenLoadAndUser(&request, load, user))
+                  << "\n";
+        deferBufferLoad(m, &context);
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -9641,6 +9804,8 @@ int main(int argc, char** argv)
         return exerciseSingleReturn();
     if (argc == 2 && std::strcmp(argv[1], "ir-redundancy") == 0)
         return exerciseRedundancy();
+    if (argc == 2 && std::strcmp(argv[1], "ir-deferred-loads") == 0)
+        return exerciseDeferredLoads();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

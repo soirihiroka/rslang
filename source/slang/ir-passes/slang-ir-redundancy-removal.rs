@@ -59,7 +59,7 @@ fn hoist(
     Ok(changed)
 }
 
-fn remove_in_func(
+pub(crate) fn remove_in_func(
     b: &mut IrBuilder<'_>,
     func: InstId,
     hoist_invariants: bool,

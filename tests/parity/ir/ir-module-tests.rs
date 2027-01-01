@@ -15093,3 +15093,223 @@ fn cfg_null_condition_preserves_direct_phi_and_negates_the_null_slot() -> Result
     assert!(negated.operands().eq([None]));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_deferred_loads() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        ir::IrBuilder,
+        ir_defer_buffer_load::{
+            defer_buffer_load, is_memory_location_unmodified_between_load_and_user,
+            is_type_preferrable_to_defer_load,
+        },
+        ir_layout::LayoutTarget,
+        type_system_shared::AddressSpace,
+        type_text_util::compile_target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let target = LayoutTarget::new(compile_target::SPIRV, &CompilerOptionSet::default());
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let mut check = |b: &mut IrBuilder<'_>, ty| -> Result<(), crate::ir::IrError> {
+            write!(
+                output,
+                "{}",
+                u8::from(is_type_preferrable_to_defer_load(
+                    b.module_mut(),
+                    target,
+                    ty
+                )?)
+            )
+            .unwrap();
+            Ok(())
+        };
+        check(&mut b, i)?;
+        let borrowed = b.get_borrow_in_param_type(i, AddressSpace::Generic, false)?;
+        check(&mut b, borrowed)?;
+        for n in [4, 5, 32, 33] {
+            let count = b.get_default_int_value(n)?;
+            let array = b.get_array_type(i, Some(count), None)?;
+            check(&mut b, array)?;
+            let flat = b.create_struct_type()?;
+            for _ in 0..n {
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(flat), key, i)?;
+            }
+            check(&mut b, flat)?;
+            let inner = b.create_struct_type()?;
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(inner), key, array)?;
+            let nested = b.create_struct_type()?;
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(nested), key, inner)?;
+            check(&mut b, nested)?;
+        }
+        let opaque = b.get_type(IrOp::DynamicType, &[])?;
+        check(&mut b, opaque)?;
+        let mixed = b.create_struct_type()?;
+        let count = b.get_default_int_value(1)?;
+        let small = b.get_array_type(i, Some(count), None)?;
+        let inner = b.create_struct_type()?;
+        for (parent, ty) in [(inner, small), (mixed, inner), (mixed, opaque)] {
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(parent), key, ty)?;
+        }
+        check(&mut b, mixed)?;
+        writeln!(output).unwrap();
+    }
+    for mode in 0..17 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let four = b.get_default_int_value(4)?;
+        let n = b.get_default_int_value(if mode == 11 { 4 } else { 6 })?;
+        let array = b.get_array_type(i, Some(n), None)?;
+        let record = b.create_struct_type()?;
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(record), key, array)?;
+        let compound = matches!(mode, 6 | 7 | 14);
+        let ty = if compound { record } else { array };
+        let kind = if mode == 16 {
+            IrOp::HLSLRWStructuredBufferType
+        } else {
+            IrOp::HLSLStructuredBufferType
+        };
+        let buffer_ty = b.get_type(kind, &[Some(ty)])?;
+        let buffer = b.create_global_param(Some(buffer_ty))?;
+        let helper = b.create_func()?;
+        let helper_sig = b.get_func_type(i, &[], None)?;
+        b.set_full_type(helper, helper_sig)?;
+        let sig = b.get_func_type(i, &[ty], None)?;
+        if mode == 10 {
+            let generic = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            b.emit_block()?;
+        }
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        if mode == 10 {
+            b.emit_return_value(Some(f))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let start = b.emit_block()?;
+        let value = b.emit_param(Some(ty))?;
+        let ptr = b.emit_var(ty, None)?;
+        let other = b.emit_var(ty, None)?;
+        let load = match mode {
+            7 | 14 => b.emit_inst(
+                IrOp::StructuredBufferLoad,
+                Some(ty),
+                &[Some(buffer), Some(one)],
+            )?,
+            15 | 16 => {
+                let uint = b.get_type(IrOp::UIntType, &[])?;
+                let status = b.emit_var(uint, None)?;
+                let op = if mode == 15 {
+                    IrOp::StructuredBufferLoadStatus
+                } else {
+                    IrOp::RWStructuredBufferLoadStatus
+                };
+                b.emit_inst(op, Some(ty), &[buffer, one, status].map(Some))?
+            }
+            3 => b.emit_load_with_alignment(Some(ty), ptr, Some(four))?,
+            4 => {
+                let scope = b.get_attr(IrOp::MemoryScopeAttr, &[Some(one)])?;
+                b.emit_load_with_attributes(Some(ty), ptr, &[Some(scope)])?
+            }
+            _ => b.emit_load(ptr)?,
+        };
+        b.add_name_hint_decoration(load, b"source")?;
+        if mode == 1 || mode == 2 {
+            b.emit_store(if mode == 1 { ptr } else { other }, value)?;
+        }
+        if mode == 5 {
+            b.emit_store(other, load)?;
+        }
+        if mode == 13 || mode == 14 {
+            b.emit_call(Some(i), helper, &[])?;
+        }
+        let blocks = if mode == 8 || mode == 9 {
+            let body = b.emit_block()?;
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            if mode == 9 {
+                b.emit_loop(body, end, body, &[])?;
+            } else {
+                b.emit_branch(body, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            if mode == 8 {
+                b.emit_store(ptr, value)?;
+            }
+            Some((body, end))
+        } else {
+            None
+        };
+        let user = if compound {
+            b.emit_field_extract(load, key)?
+        } else {
+            b.emit_element_extract(load, zero)?
+        };
+        b.add_name_hint_decoration(user, b"selected")?;
+        let mut result = if compound {
+            b.emit_element_extract(user, zero)?
+        } else {
+            user
+        };
+        if mode == 12 {
+            let second = b.emit_element_extract(load, one)?;
+            result = b.emit_add(i, result, second)?;
+        }
+        if let Some((body, end)) = blocks {
+            if mode == 9 {
+                b.emit_store(ptr, value)?;
+                let cond = b.emit_less(result, one)?;
+                b.emit_if_else(cond, body, end, end)?;
+            } else {
+                b.emit_branch(end, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(end));
+        }
+        b.emit_return_value(Some(result))?;
+        writeln!(
+            output,
+            "{mode} {}",
+            u8::from(is_memory_location_unmodified_between_load_and_user(
+                &mut m,
+                Some(target.target),
+                load,
+                user
+            )?)
+        )
+        .unwrap();
+        defer_buffer_load(&mut m, target)?;
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-deferred-loads")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
