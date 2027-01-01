@@ -8,7 +8,9 @@ use std::{borrow::Cow, ops::Range, sync::Arc};
 
 use crate::{
     json_lexer::JsonTokenType,
+    json_native::NativeOptional,
     json_parser::JsonListener,
+    rtti_info::{GetRttiInfo, RttiInfo, Shape, TypeFuncs},
     source_loc::{SourceLoc, SourceManager},
     string_escape_util::{EscapeStyle, append_unquoted},
     string_slice_pool::{Handle, StringSlicePool, Style},
@@ -109,6 +111,28 @@ enum Data {
 pub struct JsonValue {
     data: Data,
     pub location: SourceLoc,
+}
+
+impl GetRttiInfo for JsonValue {
+    fn make_rtti() -> RttiInfo {
+        unsafe fn is_default(_: &RttiInfo, src: *const u8) -> bool {
+            unsafe { (*src.cast::<JsonValue>()).is_default() }
+        }
+        RttiInfo::of::<Self>(Shape::Other {
+            name: "JSONValue",
+            is_default: Some(is_default),
+            funcs: TypeFuncs::for_type::<Self>(),
+        })
+    }
+}
+
+impl<T: GetRttiInfo> GetRttiInfo for NativeOptional<T> {
+    fn make_rtti() -> RttiInfo {
+        RttiInfo::of::<Self>(Shape::Optional {
+            element: T::rtti(),
+            value_offset: std::mem::offset_of!(Self, value) as u32,
+        })
+    }
 }
 
 impl JsonValue {

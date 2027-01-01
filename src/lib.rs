@@ -350,6 +350,12 @@ pub mod riff;
 #[path = "../source/core/slang-riff-file-system.rs"]
 pub mod riff_file_system;
 
+#[path = "../source/core/slang-rtti-info.rs"]
+pub mod rtti_info;
+
+#[path = "../source/core/slang-rtti-util.rs"]
+pub mod rtti_util;
+
 #[path = "../source/core/slang-math-int-ops.rs"]
 pub mod math_int_ops;
 

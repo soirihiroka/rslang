@@ -31,23 +31,7 @@ impl From<AbortCompilation> for ConversionError {
 
 pub type Conversion<T = ()> = Result<T, ConversionError>;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum FieldDefault {
-    #[default]
-    Normal,
-    One,
-    MinusOne,
-}
-
-impl FieldDefault {
-    fn numeric(self) -> i64 {
-        match self {
-            Self::Normal => 0,
-            Self::One => 1,
-            Self::MinusOne => -1,
-        }
-    }
-}
+pub use crate::rtti_info::FieldDefault;
 
 /// The native representation of one value. Struct fields use typed projections
 /// in place of applying byte offsets to a Rust value.
@@ -439,6 +423,7 @@ native_strings!(NativeString => get_transient_string, NativeStringSlice => get_s
 
 /// Native optionals retain storage for their element even while absent.
 #[derive(Clone, Debug, Default)]
+#[repr(C)]
 pub struct NativeOptional<T> {
     pub has_value: bool,
     pub value: T,

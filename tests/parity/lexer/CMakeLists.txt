@@ -25,6 +25,7 @@ add_executable(
     source-embed.cpp
     stream.cpp
     riff.cpp
+    rtti.cpp
     string-escape.cpp
     string-util.cpp
     strings.cpp
@@ -54,6 +55,8 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-persistent-cache.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-process.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-riff.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-rtti.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-rtti-util.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-map.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-semantic-version.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-slice-allocator.cpp
