@@ -8727,3 +8727,162 @@ fn native_and_rust_match_parameter_copy_and_generic_rewrites() -> Result<(), cra
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_enum_and_logical_copy_lowering() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder, ir_lower_copy_logical::lower_copy_logical,
+        ir_lower_enum_type::lower_enum_type,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let boolean = b.get_type(IrOp::BoolType, &[])?;
+        let e = b.create_enum_type(boolean)?;
+        let zero = b.get_int_value(e, 0)?;
+        let one = b.get_int_value(e, 1)?;
+        let negative = b.get_int_value(e, -3)?;
+        let off = b.get_bool_value(false)?;
+        let on = b.get_bool_value(true)?;
+        let f = b.create_func()?;
+        let ty = b.get_func_type(i, &[e], None)?;
+        b.set_full_type(f, ty)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let value = b.emit_param(Some(e))?;
+        let lhs = b.create_block()?;
+        let rhs = b.create_block()?;
+        let end = b.create_block()?;
+        let sw = b.emit_switch(value, end, end, &[zero, lhs, one, rhs].map(Some))?;
+        for block in [lhs, rhs, end] {
+            b.module_mut().insert(block, InsertLocation::AtEnd(f))?;
+        }
+        for (block, n) in [(lhs, 10), (rhs, 20)] {
+            b.set_insert_location(InsertLocation::AtEnd(block));
+            let lit = b.get_default_int_value(n)?;
+            b.emit_return_value(Some(lit))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(end));
+        let select = b.emit_inst(IrOp::Select, Some(e), &[on, negative, zero].map(Some))?;
+        let converted = b.emit_inst(IrOp::CastEnumToInt, Some(i), &[Some(select)])?;
+        b.emit_return_value(Some(converted))?;
+        lower_enum_type(&mut m, None)?;
+        for check in [
+            m.require(sw)?.operand(3) == Some(off),
+            m.require(sw)?.operand(5) == Some(on),
+            m.require(value)?.full_type() == Some(boolean),
+            m.require(select)?.operand(1) == Some(on),
+        ] {
+            write!(output, "{}", u8::from(check)).unwrap();
+        }
+        let mut remaining = 0;
+        for id in m.children(root)? {
+            let inst = m.require(id)?;
+            if inst.op() == IrOp::IntLit && inst.full_type() == Some(boolean) {
+                remaining += 1;
+            }
+        }
+        writeln!(output, "{remaining}").unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let src = b.create_enum_type(i)?;
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let dst = b.create_enum_type(u)?;
+        let attr = b.get_attr(IrOp::NoDiffAttr, &[])?;
+        let wrapped = b.get_type(IrOp::AttributedType, &[Some(dst), Some(attr), None])?;
+        let rate = b.get_type(IrOp::ConstExprRate, &[])?;
+        let qualified = b.get_rate_qualified_type(rate, src)?;
+        let f = b.create_func()?;
+        let ty = b.get_func_type(wrapped, &[i, qualified], None)?;
+        b.set_full_type(f, ty)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let a = b.emit_param(Some(i))?;
+        let p = b.emit_param(Some(qualified))?;
+        let first = b.emit_inst(IrOp::CastIntToEnum, Some(src), &[Some(a)])?;
+        let second = b.emit_inst(IrOp::CastEnumToInt, Some(i), &[Some(p)])?;
+        let sum = b.emit_add(i, first, second)?;
+        let last = b.emit_inst(IrOp::EnumCast, Some(wrapped), &[Some(sum)])?;
+        b.emit_return_value(Some(last))?;
+        lower_enum_type(&mut m, None)?;
+        writeln!(
+            output,
+            "{}{}",
+            u8::from(m.rate(p)? == Some(rate)),
+            u8::from(m.data_type(p)? == Some(i))
+        )
+        .unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    for length in [0, 2, 16, 17, 18, 64, -1] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let count = if length < 0 {
+            b.create_global_param(Some(i))?
+        } else {
+            b.get_default_int_value(length)?
+        };
+        let record =
+            |b: &mut IrBuilder<'_>, element: InstId| -> Result<InstId, crate::ir::IrError> {
+                let result = b.create_struct_type()?;
+                let mut array = b.get_array_type_base(IrOp::ArrayType, element, Some(count), None)?;
+                if length == 18 {
+                    array = b.get_array_type_base(IrOp::ArrayType, array, Some(count), None)?;
+                }
+                for field in [array, i] {
+                    let key = b.create_struct_key()?;
+                    b.create_struct_field(Some(result), key, field)?;
+                }
+                Ok(result)
+            };
+        let from_ty = record(&mut b, i)?;
+        let float = b.get_type(IrOp::FloatType, &[])?;
+        let to_ty = record(&mut b, float)?;
+        let f = b.create_func()?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let ty = b.get_func_type(v, &[], None)?;
+        b.set_full_type(f, ty)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let from = b.emit_var(from_ty, None)?;
+        let to = b.emit_var(to_ty, None)?;
+        b.emit_copy_logical(to, from, None)?;
+        if length == 17 {
+            b.emit_copy_logical(from, to, None)?;
+        }
+        b.emit_return()?;
+        lower_copy_logical(&mut m)?;
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-enum-copy")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

@@ -162,6 +162,12 @@ pub mod ir_remove_unused_generic_param;
 #[path = "../source/slang/ir-passes/slang-ir-undo-param-copy.rs"]
 pub mod ir_undo_param_copy;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-copy-logical.rs"]
+pub mod ir_lower_copy_logical;
+
+#[path = "../source/slang/ir-passes/slang-ir-lower-enum-type.rs"]
+pub mod ir_lower_enum_type;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

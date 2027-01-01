@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-copy-logical.h"
+#include "slang/ir-passes/slang-ir-lower-enum-type.h"
 #include "slang/ir-passes/slang-ir-remove-unused-generic-param.h"
 #include "slang/ir-passes/slang-ir-undo-param-copy.h"
 #include "slang/ir-passes/slang-ir-call-graph.h"
@@ -4940,6 +4942,126 @@ static int exerciseParameterRewrites()
     return 0;
 }
 
+static int exerciseEnumAndLogicalCopies()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    // tests/language-feature/interfaces/enum-bool-switch.slang builds case
+    // constants before the underlying boolean tag is exposed.
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        auto root = module->getModuleInst();
+        b.setInsertInto(root);
+        auto i = b.getIntType();
+        auto e = b.createEnumType(b.getBoolType());
+        auto zero = b.getIntValue(e, 0);
+        auto one = b.getIntValue(e, 1);
+        auto negative = b.getIntValue(e, -3);
+        auto off = b.getBoolValue(false);
+        auto on = b.getBoolValue(true);
+        auto f = b.createFunc();
+        IRType* params[] = {e};
+        f->setFullType(b.getFuncType(1, params, i));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto value = b.emitParam(e);
+        auto lhs = b.createBlock();
+        auto rhs = b.createBlock();
+        auto end = b.createBlock();
+        IRInst* cases[] = {zero, lhs, one, rhs};
+        auto sw = b.emitSwitch(value, end, end, 4, cases);
+        for (auto block : {lhs, rhs, end})
+            block->insertAtEnd(f);
+        b.setInsertInto(lhs);
+        b.emitReturn(b.getIntValue(10));
+        b.setInsertInto(rhs);
+        b.emitReturn(b.getIntValue(20));
+        b.setInsertInto(end);
+        IRInst* alternatives[] = {on, negative, zero};
+        auto select = b.emitIntrinsicInst(e, kIROp_Select, 3, alternatives);
+        IRInst* inputs[] = {select};
+        auto converted = b.emitIntrinsicInst(i, kIROp_CastEnumToInt, 1, inputs);
+        b.emitReturn(converted);
+        lowerEnumType(module, nullptr);
+        std::cout << (sw->getOperand(3) == off) << (sw->getOperand(5) == on)
+                  << (value->getFullType() == b.getBoolType()) << (select->getOperand(1) == on);
+        int remaining = 0;
+        for (auto child : root->getChildren())
+            if (child->getOp() == kIROp_IntLit && child->getFullType() == b.getBoolType())
+                ++remaining;
+        std::cout << remaining << '\n';
+        showFunction(f, sources);
+    }
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto integer = b.getIntType();
+        auto src = b.createEnumType(integer);
+        auto dst = b.createEnumType(b.getUIntType());
+        IRAttr* attrs[] = {b.getAttr(kIROp_NoDiffAttr), nullptr};
+        auto wrapped = b.getAttributedType(dst, 2, attrs);
+        auto qualified = b.getRateQualifiedType(b.getConstExprRate(), src);
+        auto f = b.createFunc();
+        IRType* params[] = {integer, qualified};
+        f->setFullType(b.getFuncType(2, params, wrapped));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* a = b.emitParam(integer);
+        IRInst* p = b.emitParam(qualified);
+        auto first = b.emitIntrinsicInst(src, kIROp_CastIntToEnum, 1, &a);
+        auto second = b.emitIntrinsicInst(integer, kIROp_CastEnumToInt, 1, &p);
+        auto sum = b.emitAdd(integer, first, second);
+        auto last = b.emitIntrinsicInst(wrapped, kIROp_EnumCast, 1, &sum);
+        b.emitReturn(last);
+        lowerEnumType(module, nullptr);
+        std::cout << (p->getRate() == b.getConstExprRate()) << (p->getDataType() == integer)
+                  << '\n';
+        showFunction(f, sources);
+    }
+    // The last member follows the large array as in tests/spirv/copy-logical-loop.slang.
+    for (int length : {0, 2, 16, 17, 18, 64, -1})
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto i = b.getIntType();
+        IRInst* count;
+        if (length < 0)
+            count = b.createGlobalParam(i);
+        else
+            count = b.getIntValue(length);
+        auto record = [&](IRType* type)
+        {
+            auto result = b.createStructType();
+            auto array = b.getArrayTypeBase(kIROp_ArrayType, type, count);
+            if (length == 18)
+                array = b.getArrayTypeBase(kIROp_ArrayType, array, count);
+            b.createStructField(result, b.createStructKey(), array);
+            b.createStructField(result, b.createStructKey(), i);
+            return result;
+        };
+        auto srcType = record(i);
+        auto dstType = record(b.getFloatType());
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, b.getVoidType()));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto from = b.emitVar(srcType);
+        auto to = b.emitVar(dstType);
+        b.emitCopyLogical(to, from, nullptr);
+        if (length == 17)
+            b.emitCopyLogical(from, to, nullptr);
+        b.emitReturn();
+        lowerCopyLogical(module);
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -4948,6 +5070,8 @@ int main(int argc, char** argv)
         return exerciseEmitterBase();
     if (argc == 2 && std::strcmp(argv[1], "ir-parameter-rewrites") == 0)
         return exerciseParameterRewrites();
+    if (argc == 2 && std::strcmp(argv[1], "ir-enum-copy") == 0)
+        return exerciseEnumAndLogicalCopies();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
