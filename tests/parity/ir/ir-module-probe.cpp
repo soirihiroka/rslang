@@ -18516,10 +18516,13 @@ static int exerciseVaryings()
                     input ? kIROp_GlobalInputDecoration : kIROp_GlobalOutputDecoration);
                 b.addNameHintDecoration(var, input ? toSlice("inVar") : toSlice("outVar"));
                 if ((mode == 4 || mode == 5 || mode == 6 || mode == 13) && index == 0)
-                    b.addSemanticDecoration(
-                        var,
-                        input ? toSlice("SV_Position") : toSlice("SV_Depth"),
-                        mode == 5 ? 3 : -1);
+                {
+                    // Sequence the two interning calls identically on both sides of the probe.
+                    auto semantic =
+                        b.getStringValue(input ? toSlice("SV_Position") : toSlice("SV_Depth"));
+                    auto slot = b.getIntValue(mode == 5 ? 3 : -1);
+                    b.addDecoration(var, kIROp_SemanticDecoration, semantic, slot);
+                }
                 if ((mode >= 6 && mode <= 10) || mode == 13 || mode == 16)
                     b.addLayoutDecoration(
                         var,
