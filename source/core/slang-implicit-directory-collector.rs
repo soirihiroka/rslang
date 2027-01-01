@@ -6,11 +6,10 @@
 
 use std::ffi::CStr;
 
-use indexmap::IndexMap;
-
 use crate::{
     include_system::{NOT_FOUND, OK, PathType, SlangResult},
     io::is_path_delimiter,
+    string_slice_index_map::StringSliceIndexMap,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -21,7 +20,7 @@ pub enum State {
 }
 
 pub struct ImplicitDirectoryCollector {
-    children: IndexMap<Vec<u8>, PathType>,
+    children: StringSliceIndexMap<PathType>,
     prefix: Vec<u8>,
     directory_exists: bool,
 }
@@ -34,7 +33,7 @@ impl ImplicitDirectoryCollector {
             prefix.push(b'/');
         }
         Self {
-            children: IndexMap::new(),
+            children: StringSliceIndexMap::new(),
             prefix,
             directory_exists,
         }
@@ -92,11 +91,8 @@ impl ImplicitDirectoryCollector {
             Some(slash) => (&remainder[..slash], PathType::Directory),
             None => (remainder, path_type),
         };
-        let mut terminated = Vec::with_capacity(name.len() + 1);
-        terminated.extend_from_slice(name);
-        terminated.push(0);
-        let stored = self.children.entry(terminated).or_insert(kind);
-        debug_assert_eq!(*stored, kind);
+        let index = self.children.find_or_add(name, kind);
+        debug_assert_eq!(*self.children.value_at(index), kind);
     }
 
     pub fn add_path(&mut self, path_type: PathType, canonical_path: &[u8]) {
@@ -106,9 +102,12 @@ impl ImplicitDirectoryCollector {
     }
 
     pub fn enumerate(&self, mut callback: impl FnMut(PathType, &CStr)) -> SlangResult {
-        for (path, &kind) in &self.children {
-            // The string pool appends a terminator and the native callback sees a C string.
-            callback(kind, CStr::from_bytes_until_nul(path).unwrap());
+        for index in 0..self.children.len() {
+            let path = self.children.terminated_key_at(index);
+            callback(
+                *self.children.value_at(index),
+                CStr::from_bytes_until_nul(path).unwrap(),
+            );
         }
         if self.directory_exists() {
             OK

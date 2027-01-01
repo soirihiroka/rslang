@@ -335,3 +335,112 @@ fn set_retains_storage_shape_during_intersection_and_equality() {
     assert_eq!(allocated, UIntSet::default());
     assert_eq!(UIntSet::new(usize::MAX), UIntSet::default());
 }
+
+fn text_utility_output() -> Vec<u8> {
+    use rslang::{pretty_writer::PrettyWriter, string_slice_index_map::StringSliceIndexMap};
+
+    let mut out = Vec::new();
+    let mut map = StringSliceIndexMap::new();
+    let mut key = *b"k\0z";
+    for value in [
+        map.get_value(&key),
+        map.add(&key, 42) as isize,
+        map.find_or_add(b"", -7) as isize,
+        map.find_or_add(&key, 13) as isize,
+        map.get_value(&key),
+        map.add(&key, 17) as isize,
+        map.add(b"k", -1) as isize,
+    ] {
+        writeln!(out, "{value}").unwrap();
+    }
+    key[0] = b'x';
+    *map.value_at_mut(1) += 8;
+    let copy = map.clone();
+    map.clear();
+    writeln!(out, "{}", map.len()).unwrap();
+    writeln!(out, "{}", map.add(b"new", 2)).unwrap();
+    for i in 0..copy.len() {
+        let (name, value) = copy.get_at(i);
+        let terminated = copy.terminated_key_at(i);
+        assert_eq!(copy.key_at(i), &terminated[..terminated.len() - 1]);
+        out.extend_from_slice(terminated);
+        writeln!(out, "{value} {}", copy.get_value(name)).unwrap();
+    }
+
+    let mut writer = PrettyWriter::default();
+    writer.indent();
+    writer.write(b"");
+    writer.write(b"\n\nabc\r");
+    writer.write(b"\n\rX\n\n");
+    writer.write_raw(&key);
+    writer.write_raw_char(b':');
+    writer.write_raw_char(0x141);
+    writer.write_raw_char(-1);
+    for i in 0..16 {
+        writer.write_hex_char(i);
+    }
+    writer.write_escaped_string(&key);
+    writer.write_escaped_string(b"\"\n\\\t");
+    writer.write_raw(b"\n");
+    writer.write(b"after raw\n");
+    writer.write_integer(-42i32);
+    writer.write(b",");
+    writer.write_integer(4_000_000_000u32);
+    writer.write(b"\n");
+    writer.write_integer(i64::MIN);
+    writer.write(b",");
+    writer.write_integer(u64::MAX);
+    writer.write(b"\n");
+    writer.write_float(-0.0);
+    writer.write(b",");
+    writer.write_float(1.0 / 3.0);
+    writer.write(b"\n");
+    writer.adjust();
+    writer.adjust();
+    writer.maybe_comma();
+    {
+        let mut outer = writer.track_commas();
+        outer.maybe_comma();
+        outer.write(b"[\n");
+        outer.indent();
+        {
+            let mut inner = outer.track_commas();
+            inner.maybe_comma();
+            inner.write(b"one");
+            inner.maybe_comma();
+            inner.write(b"two\n");
+        }
+        outer.dedent();
+        outer.write(b"]");
+        outer.maybe_comma();
+        outer.write(b"end");
+    }
+    writer.maybe_comma();
+    writer.dedent();
+    writer.write(&key);
+    out.extend_from_slice(&writer.builder);
+    writeln!(out, "{} {}", u8::from(writer.start_of_line), writer.indent).unwrap();
+    out
+}
+
+#[test]
+fn nested_lists_restore_their_parent_and_keep_raw_bytes() {
+    let output = text_utility_output();
+    assert!(output.starts_with(b"-1\n0\n1\n0\n42\n0\n2\n0\n0\nk\0z\x0017 17\n\x001 1\nk\0-1 -1\n"));
+    assert!(output.ends_with(b"    [\n        one,\n        two\n    ],\n    end,\nx\0z0 0\n"));
+}
+
+#[test]
+#[ignore = "requires the pinned native probe built by GitHub Actions"]
+fn text_utilities_match_slang() {
+    let result = Command::new(env::var_os("SLANG_LEXER_PROBE").expect("native probe"))
+        .arg("text-utilities")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(text_utility_output(), result.stdout);
+}

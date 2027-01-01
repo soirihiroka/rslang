@@ -264,6 +264,9 @@ pub mod platform;
 #[path = "../source/slang/preprocessor/slang-preprocessor.rs"]
 pub mod preprocessor;
 
+#[path = "../source/compiler-core/slang-pretty-writer.rs"]
+pub mod pretty_writer;
+
 #[path = "../source/slang/slang-profile.rs"]
 pub mod profile;
 
@@ -338,6 +341,9 @@ pub mod stream;
 
 #[path = "../source/core/slang-string-escape-util.rs"]
 pub mod string_escape_util;
+
+#[path = "../source/core/slang-string-slice-index-map.rs"]
+pub mod string_slice_index_map;
 
 #[path = "../source/core/slang-string-slice-pool.rs"]
 pub mod string_slice_pool;

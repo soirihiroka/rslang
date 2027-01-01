@@ -1,3 +1,5 @@
+#include "compiler-core/slang-pretty-writer.h"
+#include "core/slang-string-slice-index-map.h"
 #include "core/slang-semantic-version.h"
 #include "core/slang-uint-set.h"
 
@@ -149,4 +151,76 @@ void writeCoreValueCases()
         else if (mode == 's')
             writeSetCase();
     }
+}
+
+// Direct comparison with Slang 3024065830519bee5e45a13599ee5a6051edd90b.
+void writeTextUtilityCases()
+{
+    using namespace Slang;
+    StringSliceIndexMap map;
+    char key[] = {'k', 0, 'z'};
+    const auto binary = UnownedStringSlice(key, sizeof(key));
+    std::cout << map.getValue(binary) << '\n'
+              << map.add(binary, 42) << '\n'
+              << map.findOrAdd(toSlice(""), -7) << '\n'
+              << map.findOrAdd(binary, 13) << '\n'
+              << map.getValue(binary) << '\n'
+              << map.add(binary, 17) << '\n'
+              << map.add(toSlice("k"), -1) << '\n';
+    key[0] = 'x';
+    map.getValueAt(1) += 8;
+    auto copy = map;
+    map.clear();
+    std::cout << map.getCount() << '\n' << map.add(toSlice("new"), 2) << '\n';
+    for (Index i = 0; i < copy.getCount(); ++i)
+    {
+        const auto pair = copy.getAt(i);
+        const auto name = copy.getKeyAt(i);
+        std::cout.write(name.begin(), name.getLength() + 1);
+        std::cout << pair.value << ' ' << copy.getValue(pair.key) << '\n';
+    }
+
+    PrettyWriter writer;
+    writer.indent();
+    writer.write("");
+    writer.write("\n\nabc\r");
+    writer.write("\n\rX\n\n");
+    writer.writeRaw(key, key + sizeof(key));
+    writer.writeRawChar(':');
+    writer.writeRawChar(0x141);
+    writer.writeRawChar(-1);
+    for (int i = 0; i < 16; ++i)
+        writer.writeHexChar(i);
+    writer.writeEscapedString(binary);
+    writer.writeEscapedString(toSlice("\"\n\\\t"));
+    writer.writeRaw("\n");
+    writer << "after raw\n" << int32_t(-42) << "," << uint32_t(4000000000u) << "\n"
+           << std::numeric_limits<int64_t>::min() << "," << std::numeric_limits<uint64_t>::max()
+           << "\n" << -0.0f << "," << 1.0f / 3.0f << "\n";
+    writer.adjust();
+    writer.adjust();
+    writer.maybeComma();
+    {
+        CommaTrackerRAII outer(writer);
+        writer.maybeComma();
+        writer << "[\n";
+        writer.indent();
+        {
+            CommaTrackerRAII inner(writer);
+            writer.maybeComma();
+            writer << "one";
+            writer.maybeComma();
+            writer << "two\n";
+        }
+        writer.dedent();
+        writer << "]";
+        writer.maybeComma();
+        writer << "end";
+    }
+    writer.maybeComma();
+    writer.dedent();
+    writer.write(key, sizeof(key));
+    const auto& builder = writer.getBuilder();
+    std::cout.write(builder.getBuffer(), builder.getLength());
+    std::cout << writer.m_startOfLine << ' ' << writer.m_indent << '\n';
 }

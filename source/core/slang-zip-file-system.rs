@@ -6,7 +6,6 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
     mem::{MaybeUninit, offset_of},
     ptr,
@@ -39,6 +38,7 @@ use crate::{
     lz4_compression_system::{CompressionStyle, CompressionStyleType},
     memory_file_system::MemoryState,
     platform::NOT_AVAILABLE,
+    string_slice_index_map::StringSliceIndexMap,
     uint_set::UIntSet,
 };
 
@@ -336,7 +336,7 @@ fn copy_archive_bytes(data: *const c_void, size: usize) -> Result<ScopedAllocati
 struct ZipState {
     mode: Mode,
     archive: MinizArchive,
-    paths: HashMap<Vec<u8>, c_uint>,
+    paths: StringSliceIndexMap<c_uint>,
     removed: UIntSet,
     level: c_uint,
 }
@@ -346,7 +346,7 @@ impl ZipState {
         Self {
             mode: Mode::None,
             archive: MinizArchive::new(),
-            paths: HashMap::new(),
+            paths: StringSliceIndexMap::new(),
             removed: UIntSet::default(),
             level: BEST_COMPRESSION,
         }
@@ -358,7 +358,7 @@ impl ZipState {
         for index in 0..self.archive.size() {
             if let Some(stat) = self.archive.stat(index) {
                 let path = trim_archive_path(stat.filename().to_bytes());
-                self.paths.insert(path.to_vec(), index);
+                self.paths.add(path, index);
             }
         }
     }
@@ -555,7 +555,7 @@ impl ZipState {
         {
             return Err(FAIL);
         }
-        self.paths.insert(canonical, index);
+        self.paths.add(&canonical, index);
         Ok(())
     }
 
