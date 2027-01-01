@@ -3762,3 +3762,75 @@ fn uniform_load_legalization_rolls_back_prior_field_loads_on_malformed_layout() 
     assert!(m.children(block).unwrap().eq([first, second, ret]));
     assert_eq!(m.require(ret).unwrap().operand(0), Some(first));
 }
+
+#[test]
+fn ir_layout_preserves_cached_target_results_and_failed_field_offsets() {
+    use crate::ir_layout::*;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let string = b.get_type(IrOp::StringType, &[]).unwrap();
+    let ptr = b.get_type(IrOp::IntPtrType, &[]).unwrap();
+    let ty = b.create_struct_type().unwrap();
+    let key = b.create_struct_key().unwrap();
+    let first = b.create_struct_field(Some(ty), key, ptr).unwrap();
+    let key = b.create_struct_key().unwrap();
+    let second = b.create_struct_field(Some(ty), key, string).unwrap();
+    let mut target = LayoutTarget {
+        target: compile_target::CPP_SOURCE,
+        pointer_size: 4,
+        string_layout: None,
+        bindless_texture_nv: false,
+    };
+    assert_eq!(
+        get_natural_size_and_alignment(&mut m, None, ptr),
+        Err(LayoutError::Unavailable)
+    );
+    assert_eq!(
+        get_natural_offset(&mut m, Some(target), second),
+        Err(LayoutError::Unavailable)
+    );
+    assert_eq!(get_natural_offset(&mut m, None, first), Ok(0));
+    assert!(
+        find_size_and_alignment_decoration_for_layout(&m, ty, TypeLayoutRuleName::Natural)
+            .unwrap()
+            .is_none()
+    );
+    target.pointer_size = 8;
+    target.string_layout = Some(SizeAndAlignment::new(12, 4));
+    assert_eq!(
+        get_natural_size_and_alignment(&mut m, Some(target), ptr),
+        Ok(SizeAndAlignment::new(4, 4))
+    );
+    assert_eq!(
+        get_std430_size_and_alignment(&mut m, Some(target), ptr),
+        Ok(SizeAndAlignment::new(8, 8))
+    );
+    assert_eq!(get_natural_offset(&mut m, Some(target), second), Ok(4));
+    assert_eq!(get_std430_offset(&mut m, Some(target), second), Ok(8));
+    assert_eq!(
+        get_natural_size_and_alignment(&mut m, None, ty),
+        Ok(SizeAndAlignment::new(16, 4))
+    );
+}
+
+#[test]
+fn atomic_layout_retains_offsets_before_a_missing_field_slot() {
+    use crate::ir_layout::*;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let ty = create(&mut m, root, IrOp::StructType, None, &[]);
+    let key = create(&mut m, root, IrOp::StructKey, None, &[]);
+    let int = create(&mut m, root, IrOp::IntType, None, &[]);
+    let first = create(&mut m, ty, IrOp::StructField, None, &[key, int]);
+    create(&mut m, ty, IrOp::StructField, None, &[key]);
+    // Atomic layout calculates its element directly, so the recursion
+    // precheck on the wrapper does not visit the malformed field.
+    let atomic = create(&mut m, root, IrOp::AtomicType, None, &[ty]);
+    assert_eq!(
+        get_natural_size_and_alignment(&mut m, None, atomic),
+        Err(LayoutError::Ir(IrError::InvalidOperand))
+    );
+    assert_eq!(get_natural_offset(&mut m, None, first), Ok(0));
+}

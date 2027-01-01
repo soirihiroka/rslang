@@ -11,6 +11,7 @@
 #include "slang/ir-passes/slang-ir-dominators.h"
 #include "slang/ir-passes/slang-ir-legalize-uniform-buffer-load.h"
 #include "slang/ir-passes/slang-ir-missing-return.h"
+#include "slang/ir-passes/slang-ir-operator-shift-overflow.h"
 #include "slang/ir-passes/slang-ir-reachability.h"
 #include "slang/ir-passes/slang-ir-specialize-matrix-layout.h"
 #include "slang/ir-passes/slang-ir-strip-debug-info.h"
@@ -21,6 +22,7 @@
 #include "slang/ir-passes/slang-legalize-types.h"
 #include "slang/ir/slang-ir-clone.h"
 #include "slang/ir/slang-ir-insts.h"
+#include "slang/ir/slang-ir-layout.h"
 #include "slang/ir/slang-ir-util.h"
 #include "slang/ir/slang-ir-validate.h"
 #include "slang/serialization/slang-serialize-ir.h"
@@ -3447,8 +3449,187 @@ static int exerciseLayout()
     return 0;
 }
 
+static int exerciseSize()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto* linkage = session->getBuiltinLinkage();
+    using Rule = IRTypeLayoutRuleName;
+    for (int i = 0; i < int(Rule::_Count); ++i)
+    {
+        auto rule = Rule(i);
+        auto op = getOpFromTypeLayoutRuleName(rule);
+        std::cout << int(op) << '\t' << int(getTypeLayoutRuleNameFromOp(op, Rule::LLVM).value())
+                  << '\n';
+    }
+    for (int scenario = 0; scenario < 3; ++scenario)
+    {
+        TargetRequest target(
+            linkage,
+            scenario == 2 ? CodeGenTarget::CPPSource : CodeGenTarget::SPIRV);
+        if (scenario == 1)
+            target.getOptionSet().addCapabilityAtom(Slang::CapabilityName::spvBindlessTextureNV);
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        IRType* i = b.getIntType();
+        IRType* f = b.getFloatType();
+        auto* one = b.getIntValue(i, 1);
+        auto* two = b.getIntValue(i, 2);
+        auto* three = b.getIntValue(i, 3);
+        auto* boolean = b.getType(kIROp_BoolType);
+        auto* byte = b.getType(kIROp_UInt8Type);
+        auto* half = b.getType(kIROp_HalfType);
+        auto* vec = b.getVectorType(f, IRIntegerValue(3));
+        IRInst* packedArgs[] = {f, three};
+        auto* packed = b.getType(kIROp_MetalPackedVectorType, 2, packedArgs);
+        IRInst* matrixArgs[] = {f, two, three, one};
+        auto* row = b.getType(kIROp_MatrixType, 4, matrixArgs);
+        matrixArgs[3] = two;
+        auto* col = b.getType(kIROp_MatrixType, 4, matrixArgs);
+        auto* array = b.getArrayTypeBase(kIROp_ArrayType, vec, two);
+        auto* empty = b.getArrayTypeBase(kIROp_ArrayType, vec, b.getIntValue(i, 0));
+        auto* nullEmpty = b.getArrayTypeBase(kIROp_ArrayType, nullptr, b.getIntValue(i, 0));
+        auto* tail = b.getArrayTypeBase(kIROp_UnsizedArrayType, half, nullptr);
+        auto* record = b.createStructType();
+        std::vector<IRStructField*> fields;
+        IRType* members[] = {byte, boolean, vec, half, array, byte, tail};
+        for (auto* member : members)
+        {
+            auto* key = b.createStructKey();
+            if (fields.size() == 5)
+                b.addDecoration(key, kIROp_VkStructOffsetDecoration, b.getIntValue(i, 97));
+            fields.push_back(b.createStructField(record, key, member));
+        }
+        IRInst* tupleArgs[] = {byte, vec, boolean, half};
+        auto* tuple = b.getType(kIROp_TupleType, 4, tupleArgs);
+        auto* sampler = b.getType(kIROp_SamplerStateType);
+        auto* structured = b.getType(kIROp_HLSLStructuredBufferType, i);
+        auto* descriptor = b.getType(kIROp_DescriptorHandleType, sampler);
+        auto* recursive = b.createStructType();
+        b.createStructField(recursive, b.createStructKey(), recursive);
+        auto* nested = b.createStructType();
+        b.createStructField(nested, b.createStructKey(), recursive);
+        auto* dynamic = b.createGlobalParam(i);
+        IRInst* vectorArgs[] = {f, dynamic};
+        auto* unknown = b.getType(kIROp_VectorType, 2, vectorArgs);
+        IRType* types[] = {
+            byte,
+            boolean,
+            half,
+            vec,
+            packed,
+            row,
+            col,
+            array,
+            empty,
+            nullEmpty,
+            tail,
+            record,
+            tuple,
+            b.getType(kIROp_AtomicType, i),
+            b.createEnumType(half),
+            b.getType(kIROp_AnyValueType, three),
+            b.createInterfaceType(0, nullptr),
+            b.getType(kIROp_RTTIHandleType),
+            b.getPtrType(i),
+            b.getType(kIROp_HLSLUnsizedStructuredBufferType, i),
+            structured,
+            sampler,
+            descriptor,
+            unknown,
+            recursive,
+            b.getArrayTypeBase(kIROp_UnsizedArrayType, recursive, nullptr),
+            b.getArrayTypeBase(kIROp_UnsizedArrayType, nested, nullptr)};
+        for (int r = 0; r < int(Rule::_Count); ++r)
+        {
+            auto* rules = IRTypeLayoutRules::get(Rule(r));
+            std::cout << "offsets\t" << int(rules->ruleName);
+            for (auto* field : fields)
+            {
+                IRIntegerValue offset = -1;
+                const auto result = getOffset(&target, rules, field, &offset);
+                if (SLANG_FAILED(result))
+                    return 1;
+                std::cout << '\t' << offset;
+            }
+            std::cout << '\n';
+            for (auto* type : types)
+            {
+                IRSizeAndAlignment size;
+                auto result = getSizeAndAlignment(&target, rules, type, &size);
+                if (result == SLANG_E_INTERNAL_FAIL)
+                    std::cout << "recursive\n";
+                else if (SLANG_FAILED(result))
+                    std::cout << "unknown\n";
+                else if (size.size == IRSizeAndAlignment::kIndeterminateSize)
+                    std::cout << "unsized\t" << size.alignment << '\n';
+                else
+                    std::cout << size.size << '\t' << size.alignment << '\t' << size.getStride()
+                              << '\n';
+            }
+        }
+        auto count = [](IRInst* inst, IROp op)
+        {
+            int n = 0;
+            for (auto d : inst->getDecorations())
+                n += d->getOp() == op;
+            return n;
+        };
+        std::cout << "cache\t" << count(record, kIROp_SizeAndAlignmentDecoration) << '\t'
+                  << count(fields[1], kIROp_OffsetDecoration) << '\t'
+                  << count(unknown, kIROp_SizeAndAlignmentDecoration) << '\n';
+        if (scenario != 0)
+            continue;
+        SourceManager sources;
+        sources.initialize(nullptr, nullptr);
+        auto* file = sources.createSourceFileWithString(
+            PathInfo::makeFromString("shift.slang"),
+            String("a\nb\nc\nd\ne\nf\n"));
+        auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+        auto* byteVec = b.getVectorType(byte, IRIntegerValue(3));
+        auto* intVec = b.getVectorType(i, IRIntegerValue(3));
+        matrixArgs[0] = byte;
+        auto* byteMat = b.getType(kIROp_MatrixType, 4, matrixArgs);
+        auto* fn = b.createFunc();
+        b.setInsertInto(fn);
+        b.emitBlock();
+        auto* small = b.emitParam(byte);
+        auto* wide = b.emitParam(i);
+        auto* smallVec = b.emitParam(byteVec);
+        auto* wideVec = b.emitParam(intVec);
+        auto* mat = b.emitParam(byteMat);
+        auto* unavailable = b.emitParam(b.getType(kIROp_StringType));
+        auto shift = [&](IRInst* lhs, IRInst* rhs, int line)
+        {
+            IRInst* args[] = {lhs, rhs};
+            b.emitIntrinsicInst(lhs->getDataType(), kIROp_Lsh, 2, args)->sourceLoc =
+                SourceLoc::fromRaw(view->getRange().begin.getRaw() + 2 * line);
+        };
+        shift(small, b.getIntValue(i, 7), 0);
+        shift(small, b.getIntValue(i, 8), 1);
+        shift(smallVec, wideVec, 2);
+        shift(mat, b.getIntValue(i, 9), 3);
+        shift(wide, small, 4);
+        shift(wide, b.getIntValue(i, 32), 5);
+        for (auto* lhs : {wide, unavailable})
+        {
+            IRInst* args[] = {lhs, nullptr};
+            b.emitIntrinsicInst(nullptr, kIROp_Lsh, 2, args);
+        }
+        b.emitReturn();
+        DiagnosticSink sink(&sources, nullptr);
+        checkForOperatorShiftOverflow(module, &sink);
+        auto text = sink.outputBuffer.getUnownedSlice();
+        std::cout.write(text.begin(), std::streamsize(text.getLength()));
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-size") == 0)
+        return exerciseSize();
     if (argc == 2 && std::strcmp(argv[1], "ir-layout") == 0)
         return exerciseLayout();
     if (argc == 2 && std::strcmp(argv[1], "ir-flow") == 0)

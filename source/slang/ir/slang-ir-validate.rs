@@ -10,12 +10,12 @@ use std::{
 };
 
 use crate::{
-    artifact_desc_util::ArtifactDesc,
     compiler_options::{CompilerOptionName, CompilerOptionSet},
     diagnostic_sink::DiagnosticSink,
     ir::{InstId, IrBuilder, IrDiagnosticError, IrError, IrModule},
     ir_dominators::{DominatorTree, compute_dominator_tree},
     ir_insts_info::IrOp,
+    ir_layout::resources_are_bindless,
     ir_util::{
         can_relax_inst_order_rule, get_block, get_global_var_value_type, get_root_addr,
         is_first_block, is_resource_global_candidate_for_per_invocation_replacement,
@@ -812,19 +812,6 @@ impl StructuredBufferValidationContext<'_> {
         }
         Ok(())
     }
-}
-
-fn resources_are_bindless(target: i32) -> bool {
-    ArtifactDesc::for_compile_target(target).is_cpu_like_target()
-        || matches!(
-            target,
-            target::CUDA_SOURCE
-                | target::CUDA_HEADER
-                | target::PTX
-                | target::METAL
-                | target::METAL_LIB
-                | target::METAL_LIB_ASM
-        )
 }
 
 pub fn validate_structured_buffer_resource_types(

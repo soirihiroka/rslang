@@ -156,6 +156,12 @@ pub mod ir_strip_default_construct;
 #[path = "../source/slang/ir-passes/slang-ir-user-type-hint.rs"]
 pub mod ir_user_type_hint;
 
+#[path = "../source/slang/ir/slang-ir-layout.rs"]
+pub mod ir_layout;
+
+#[path = "../source/slang/ir-passes/slang-ir-operator-shift-overflow.rs"]
+pub mod ir_operator_shift_overflow;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 

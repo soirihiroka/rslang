@@ -6774,3 +6774,251 @@ fn native_and_rust_match_matrix_layout_type_hints_and_struct_rewrites() {
     output.push('\n');
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ir_layout_caches_offsets_and_shift_diagnostics() {
+    use crate::{
+        capability::CapabilityName,
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, TypeLayoutRuleName as Rule},
+        ir_layout::*,
+        ir_operator_shift_overflow::check_for_operator_shift_overflow,
+        type_text_util::compile_target as target,
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-size")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    let rules = [
+        Rule::Natural,
+        Rule::Std430,
+        Rule::Std140,
+        Rule::D3DConstantBuffer,
+        Rule::MetalParameterBlock,
+        Rule::C,
+        Rule::CUDA,
+        Rule::LLVM,
+    ];
+    for rule in rules {
+        let op = get_op_from_type_layout_rule_name(rule);
+        let back = get_type_layout_rule_name_from_op(op, Rule::LLVM).unwrap();
+        assert_eq!(rule, back);
+        writeln!(output, "{}\t{}", op.raw(), back as i32).unwrap();
+    }
+    for scenario in 0..3 {
+        let mut options = CompilerOptionSet::default();
+        if scenario == 1 {
+            options.add_capability_atom(CapabilityName::lookup(b"spvBindlessTextureNV"));
+        }
+        let target = Some(LayoutTarget::new(
+            if scenario == 2 {
+                target::CPP_SOURCE
+            } else {
+                target::SPIRV
+            },
+            &options,
+        ));
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let [i, f, boolean, byte, half] = [
+            IrOp::IntType,
+            IrOp::FloatType,
+            IrOp::BoolType,
+            IrOp::UInt8Type,
+            IrOp::HalfType,
+        ]
+        .map(|op| b.get_type(op, &[]).unwrap());
+        let [zero, one, two, three] = [0, 1, 2, 3].map(|n| b.get_int_value(i, n).unwrap());
+        let vector = b.get_vector_type(f, 3).unwrap();
+        let packed = b
+            .get_type(IrOp::MetalPackedVectorType, &[f, three].map(Some))
+            .unwrap();
+        let [row, col] = [one, two].map(|mode| {
+            b.get_type(IrOp::MatrixType, &[f, two, three, mode].map(Some))
+                .unwrap()
+        });
+        let null_empty = b
+            .get_array_type_base(IrOp::ArrayType, None, Some(zero), None)
+            .unwrap();
+        let [array, empty] = [two, zero].map(|len| {
+            b.get_array_type_base(IrOp::ArrayType, vector, Some(len), None)
+                .unwrap()
+        });
+        let tail = b
+            .get_array_type_base(IrOp::UnsizedArrayType, half, None, None)
+            .unwrap();
+        let record = b.create_struct_type().unwrap();
+        let mut fields = Vec::new();
+        for member in [byte, boolean, vector, half, array, byte, tail] {
+            let key = b.create_struct_key().unwrap();
+            if fields.len() == 5 {
+                let offset = b.get_int_value(i, 97).unwrap();
+                b.add_decoration(key, IrOp::VkStructOffsetDecoration, &[Some(offset)])
+                    .unwrap();
+            }
+            fields.push(b.create_struct_field(Some(record), key, member).unwrap());
+        }
+        let tuple = b
+            .get_type(IrOp::TupleType, &[byte, vector, boolean, half].map(Some))
+            .unwrap();
+        let sampler = b.get_type(IrOp::SamplerStateType, &[]).unwrap();
+        let structured = b
+            .get_type(IrOp::HLSLStructuredBufferType, &[Some(i)])
+            .unwrap();
+        let descriptor = b
+            .get_type(IrOp::DescriptorHandleType, &[Some(sampler)])
+            .unwrap();
+        let recursive = b.create_struct_type().unwrap();
+        let key = b.create_struct_key().unwrap();
+        b.create_struct_field(Some(recursive), key, recursive)
+            .unwrap();
+        let nested = b.create_struct_type().unwrap();
+        let key = b.create_struct_key().unwrap();
+        b.create_struct_field(Some(nested), key, recursive).unwrap();
+        let dynamic = b.create_global_param(Some(i)).unwrap();
+        let unknown = b
+            .get_type(IrOp::VectorType, &[f, dynamic].map(Some))
+            .unwrap();
+        let types = [
+            byte,
+            boolean,
+            half,
+            vector,
+            packed,
+            row,
+            col,
+            array,
+            empty,
+            null_empty,
+            tail,
+            record,
+            tuple,
+            b.get_type(IrOp::AtomicType, &[Some(i)]).unwrap(),
+            b.create_enum_type(half).unwrap(),
+            b.get_type(IrOp::AnyValueType, &[Some(three)]).unwrap(),
+            b.create_interface_type(&[]).unwrap(),
+            b.get_type(IrOp::RTTIHandleType, &[]).unwrap(),
+            b.get_type(IrOp::PtrType, &[Some(i)]).unwrap(),
+            b.get_type(IrOp::HLSLUnsizedStructuredBufferType, &[Some(i)])
+                .unwrap(),
+            structured,
+            sampler,
+            descriptor,
+            unknown,
+            recursive,
+            b.get_array_type_base(IrOp::UnsizedArrayType, recursive, None, None)
+                .unwrap(),
+            b.get_array_type_base(IrOp::UnsizedArrayType, nested, None, None)
+                .unwrap(),
+        ];
+        for rule in rules {
+            let rules = TypeLayoutRules::get(rule).unwrap();
+            write!(output, "offsets\t{}", rules.rule_name as i32).unwrap();
+            for &field in &fields {
+                let offset = get_offset(&mut m, target, rules, field).unwrap();
+                write!(output, "\t{offset}").unwrap();
+            }
+            output.push('\n');
+            for ty in types {
+                match get_size_and_alignment(&mut m, target, rules, ty) {
+                    Ok(layout) if layout.size == SizeAndAlignment::INDETERMINATE_SIZE => {
+                        writeln!(output, "unsized\t{}", layout.alignment).unwrap()
+                    }
+                    Ok(layout) => writeln!(
+                        output,
+                        "{}\t{}\t{}",
+                        layout.size,
+                        layout.alignment,
+                        layout.stride()
+                    )
+                    .unwrap(),
+                    Err(LayoutError::RecursiveType) => output.push_str("recursive\n"),
+                    Err(LayoutError::Indeterminate | LayoutError::Unavailable) => {
+                        output.push_str("unknown\n")
+                    }
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
+        }
+        let count = |id, op| {
+            m.decorations(id)
+                .unwrap()
+                .filter(|&d| m.require(d).unwrap().op() == op)
+                .count()
+        };
+        writeln!(
+            output,
+            "cache\t{}\t{}\t{}",
+            count(record, IrOp::SizeAndAlignmentDecoration),
+            count(fields[1], IrOp::OffsetDecoration),
+            count(unknown, IrOp::SizeAndAlignmentDecoration)
+        )
+        .unwrap();
+        assert!(output.ends_with("cache\t7\t7\t0\n"));
+        if scenario != 0 {
+            continue;
+        }
+        let sources = SourceManager::default();
+        let file = sources.create_source_file_with_string(
+            PathInfo::from_string(b"shift.slang".to_vec()),
+            b"a\nb\nc\nd\ne\nf\n",
+        );
+        let view = sources.create_source_view(file, None, SourceLoc::default());
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let small_vec = b.get_vector_type(byte, 3).unwrap();
+        let wide_vec = b.get_vector_type(i, 3).unwrap();
+        let mat = b
+            .get_type(IrOp::MatrixType, &[byte, two, three, two].map(Some))
+            .unwrap();
+        let func = b.create_func().unwrap();
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block().unwrap();
+        let [small, wide, small_vec, wide_vec, mat] =
+            [byte, i, small_vec, wide_vec, mat].map(|ty| b.emit_param(Some(ty)).unwrap());
+        let string = b.get_type(IrOp::StringType, &[]).unwrap();
+        let unavailable = b.emit_param(Some(string)).unwrap();
+        let [seven, eight, nine, limit] = [7, 8, 9, 32].map(|n| b.get_int_value(i, n).unwrap());
+        for (line, (lhs, rhs)) in [
+            (small, seven),
+            (small, eight),
+            (small_vec, wide_vec),
+            (mat, nine),
+            (wide, small),
+            (wide, limit),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ty = b.module().data_type(lhs).unwrap();
+            let shift = b.emit_inst(IrOp::Lsh, ty, &[lhs, rhs].map(Some)).unwrap();
+            let loc = view
+                .read()
+                .unwrap()
+                .range()
+                .loc_at(2 * line as u32)
+                .unwrap();
+            b.module_mut().set_source_loc(shift, loc).unwrap();
+        }
+        for lhs in [wide, unavailable] {
+            b.emit_inst(IrOp::Lsh, None, &[Some(lhs), None]).unwrap();
+        }
+        b.emit_return().unwrap();
+        let mut sink = DiagnosticSink::new(Some(sources), None);
+        check_for_operator_shift_overflow(&mut m, &mut sink).unwrap();
+        output.push_str(std::str::from_utf8(sink.output()).unwrap());
+    }
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
