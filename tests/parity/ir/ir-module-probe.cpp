@@ -1,0 +1,2863 @@
+// Exercises pinned Slang module serialization at 3024065830519bee5e45a13599ee5a6051edd90b.
+#include "compiler-core/slang-diagnostic-sink.h"
+#include "core/slang-blob.h"
+#include "core/slang-riff.h"
+#include "core/slang-writer.h"
+#include "slang/ir-passes/slang-ir-dce.h"
+#include "slang/ir-passes/slang-ir-dominators.h"
+#include "slang/ir-passes/slang-legalize-types.h"
+#include "slang/ir/slang-ir-clone.h"
+#include "slang/ir/slang-ir-insts.h"
+#include "slang/ir/slang-ir-util.h"
+#include "slang/serialization/slang-serialize-ir.h"
+#include "slang/serialization/slang-serialize-source-loc.h"
+#include "slang/slang-global-session.h"
+#include "slang/slang-module.h"
+#include "slang/slang-session.h"
+#include "slang/slang-target-program.h"
+#include "slang/slang-target.h"
+
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <iostream>
+#include <iterator>
+#include <unordered_map>
+#include <vector>
+
+using namespace Slang;
+
+static constexpr char kSymbol[] = "ir_fixture_symbol";
+static constexpr uint64_t kFloatBits = UINT64_C(0x7ff8000000000042);
+static constexpr uintptr_t kPointerBits = static_cast<uintptr_t>(UINT64_C(0x00001234fedcba98));
+
+static RefPtr<IRModule> makeModule(Session& session, SourceLoc sourceLoc)
+{
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    module->setName(session.getNamePool()->getName(toSlice("ir_fixture")));
+
+    auto* type = module->_allocateInst(kIROp_IntType, 0);
+    auto* literal = module->_allocateInst<IRConstant>(kIROp_IntLit, 0);
+    literal->value.intVal = -903;
+    auto* flag = module->_allocateInst<IRConstant>(kIROp_BoolLit, 0);
+    flag->value.intVal = 1;
+    auto* floating = module->_allocateInst<IRConstant>(kIROp_FloatLit, 0);
+    floating->value.floatVal = std::bit_cast<double>(kFloatBits);
+    auto* pointer = module->_allocateInst<IRConstant>(kIROp_PtrLit, 0);
+    pointer->value.ptrVal = reinterpret_cast<void*>(kPointerBits);
+    auto* voidLiteral = module->_allocateInst<IRConstant>(kIROp_VoidLit, 0);
+
+    constexpr size_t header =
+        offsetof(IRConstant, value) + offsetof(IRConstant::StringValue, chars);
+    auto* string = static_cast<IRConstant*>(
+        module->_allocateInst(kIROp_StringLit, 0, header + sizeof(kSymbol) - 1));
+    string->value.stringVal.numChars = sizeof(kSymbol) - 1;
+    memcpy(string->value.stringVal.chars, kSymbol, sizeof(kSymbol) - 1);
+    const char payload[]{'a', '\0', char(0xff)};
+    auto* blob =
+        static_cast<IRConstant*>(module->_allocateInst(kIROp_BlobLit, 0, header + sizeof(payload)));
+    blob->value.stringVal.numChars = sizeof(payload);
+    memcpy(blob->value.stringVal.chars, payload, sizeof(payload));
+
+    auto* first = module->_allocateInst(kIROp_GlobalConstant, 1);
+    auto* second = module->_allocateInst(kIROp_GlobalConstant, 1);
+    auto* exportA = module->_allocateInst(kIROp_ExportDecoration, 1);
+    auto* exportB = module->_allocateInst(kIROp_ExportDecoration, 1);
+    for (auto* instruction :
+         {static_cast<IRInst*>(literal),
+          static_cast<IRInst*>(string),
+          type,
+          first,
+          static_cast<IRInst*>(blob),
+          static_cast<IRInst*>(flag),
+          static_cast<IRInst*>(floating),
+          static_cast<IRInst*>(pointer),
+          static_cast<IRInst*>(voidLiteral),
+          second})
+        instruction->insertAtEnd(root);
+    exportA->insertAtStart(first);
+    exportB->insertAtStart(second);
+
+    literal->typeUse.init(literal, type);
+    first->typeUse.init(first, type);
+    second->typeUse.init(second, type);
+    first->getOperands()[0].init(first, literal);
+    second->getOperands()[0].init(second, literal);
+    exportA->getOperands()[0].init(exportA, string);
+    exportB->getOperands()[0].init(exportB, string);
+    first->sourceLoc = sourceLoc;
+    second->sourceLoc = sourceLoc;
+    return module;
+}
+
+static int writeModule()
+{
+    Session session;
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file =
+        sources.createSourceFileWithString(PathInfo::makeFromString("ir.slang"), "ab\ncd\n");
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto module = makeModule(session, SourceLoc::fromRaw(view->getRange().begin.getRaw() + 4));
+
+    RIFF::Builder builder;
+    RIFF::BuildCursor cursor(builder);
+    cursor.beginListChunk(SerialBinary::kContainerFourCc);
+    SerialSourceLocWriter locWriter(&sources);
+    writeSerializedModuleIR(cursor, module, &locWriter);
+    SerialSourceLocData sourceData;
+    locWriter.write(&sourceData);
+    if (SLANG_FAILED(sourceData.writeTo(cursor)))
+        return 1;
+    cursor.endChunk();
+    ComPtr<ISlangBlob> output;
+    if (SLANG_FAILED(builder.writeToBlob(output.writeRef())))
+        return 1;
+    std::cout.write(
+        static_cast<const char*>(output->getBufferPointer()),
+        std::streamsize(output->getBufferSize()));
+    return 0;
+}
+
+static int readModule()
+{
+    const std::vector<char> bytes(
+        (std::istreambuf_iterator<char>(std::cin)),
+        std::istreambuf_iterator<char>());
+    const auto* root = RIFF::RootChunk::getFromBlob(bytes.data(), bytes.size());
+    if (!root)
+        return 2;
+    const auto* ir = root->findDataChunk(PropertyKeys<IRModule>::IRModule);
+    const auto* debug = root->findListChunk(SerialSourceLocData::kDebugFourCc);
+    if (!ir || !debug)
+        return 2;
+
+    UInt64 version = 0;
+    UInt64 format = 0;
+    String compiler;
+    String name;
+    if (SLANG_FAILED(readSerializedModuleInfo(ir, &compiler, version, &name, &format)))
+        return 3;
+    std::cout << version << '\t' << format << '\t' << compiler.getBuffer() << '\t'
+              << name.getBuffer() << '\n';
+
+    SourceManager destination;
+    destination.initialize(nullptr, nullptr);
+    SerialSourceLocData sourceData;
+    SerialSourceLocReader locReader;
+    if (SLANG_FAILED(sourceData.readFrom(debug)) ||
+        SLANG_FAILED(locReader.read(&sourceData, &destination)))
+        return 4;
+    Session session;
+    RefPtr<IRModule> module;
+    if (SLANG_FAILED(readSerializedModuleIR(ir, &session, &locReader, module)))
+        return 5;
+    auto symbols = module->findSymbolByMangledName(ImmutableHashedString(toSlice(kSymbol)));
+    std::cout << "symbols\t" << symbols.getCount() << '\n';
+
+    std::vector<IRInst*> instructions;
+    std::unordered_map<IRInst*, int> indices;
+    traverseInstsInSerializationOrder(
+        module->getModuleInst(),
+        [&](IRInst* inst)
+        {
+            indices[inst] = int(instructions.size());
+            instructions.push_back(inst);
+        });
+    const auto indexOf = [&](IRInst* inst) { return inst ? indices.at(inst) : -1; };
+    for (auto* inst : instructions)
+    {
+        std::cout << int(inst->getOp()) << '\t' << indexOf(inst->getParent()) << '\t'
+                  << indexOf(inst->typeUse.get());
+        for (UInt i = 0; i < inst->getOperandCount(); ++i)
+            std::cout << '\t' << indexOf(inst->getOperand(i));
+        if (inst->sourceLoc.isValid())
+        {
+            auto location = destination.getHumaneLoc(inst->sourceLoc);
+            std::cout << '\t' << location.pathInfo.foundPath.getBuffer() << ':' << location.line
+                      << ':' << location.column;
+        }
+        if (inst->getOp() == kIROp_IntLit || inst->getOp() == kIROp_BoolLit)
+            std::cout << '\t' << static_cast<IRConstant*>(inst)->value.intVal;
+        if (inst->getOp() == kIROp_FloatLit)
+            std::cout << '\t'
+                      << std::bit_cast<uint64_t>(static_cast<IRConstant*>(inst)->value.floatVal);
+        if (inst->getOp() == kIROp_PtrLit)
+            std::cout << '\t'
+                      << reinterpret_cast<uintptr_t>(static_cast<IRConstant*>(inst)->value.ptrVal);
+        if (inst->getOp() == kIROp_StringLit || inst->getOp() == kIROp_BlobLit)
+        {
+            auto text = static_cast<IRConstant*>(inst)->getStringSlice();
+            std::cout << '\t' << text.getLength();
+            for (char byte : text)
+                std::cout << ':' << unsigned(uint8_t(byte));
+        }
+        std::cout << "\tuses";
+        for (auto* use = inst->firstUse; use; use = use->nextUse)
+        {
+            auto* user = use->getUser();
+            std::cout << ':' << indexOf(user) << ':';
+            if (use == &user->typeUse)
+                std::cout << 't';
+            else
+                std::cout << use - user->getOperands();
+        }
+        std::cout << '\n';
+    }
+    return 0;
+}
+
+static int exerciseBuilder()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    struct FloatCase
+    {
+        IROp op;
+        double input;
+    };
+    const FloatCase cases[]{
+        {kIROp_FloatType, std::bit_cast<double>(UINT64_C(0xfff0000840000000))},
+        {kIROp_FloatType, -0.0},
+        {kIROp_HalfType, 1023.5 / (1u << 24)},
+        {kIROp_FloatE4M3Type, 15.0 / 1024.0},
+        {kIROp_FloatE5M2Type, 7.0 / (1u << 17)},
+        {kIROp_BFloat16Type, 1.0 + 1.0 / 256.0},
+    };
+    for (const auto& item : cases)
+    {
+        auto* type = builder.getType(item.op);
+        auto* first = static_cast<IRConstant*>(builder.getFloatValue(type, item.input));
+        auto* second = builder.getFloatValue(type, item.input);
+        std::cout << int(item.op) << '\t' << std::bit_cast<uint64_t>(first->value.floatVal) << '\t'
+                  << (first == second) << '\n';
+    }
+
+    auto* intType = builder.getIntType();
+    auto* floatType = builder.getFloatType();
+    auto* unsignedLength = builder.getIntValue(builder.getUIntType(), 8);
+    auto* signedLength = builder.getIntValue(intType, 8);
+    auto* array = builder.getArrayTypeBase(kIROp_ArrayType, floatType, unsignedLength);
+    auto* equivalent = builder.getArrayTypeBase(kIROp_ArrayType, floatType, signedLength);
+    std::cout << "array\t" << (array == equivalent) << '\t'
+              << (array->getOperand(1) == signedLength) << '\n';
+
+    auto* root = module->getModuleInst();
+    auto* specRate = builder.getSpecConstRate();
+    auto* constExpr = builder.getConstExprRate();
+    auto* specInt = builder.getRateQualifiedType(specRate, intType);
+    auto* constInt = builder.getRateQualifiedType(constExpr, intType);
+    auto* specFloat = builder.getRateQualifiedType(specRate, floatType);
+    const auto globalParam = [&](IRType* type)
+    {
+        auto* inst = module->_allocateInst(kIROp_GlobalParam, 0);
+        inst->typeUse.init(inst, type);
+        inst->insertAtEnd(root);
+        return inst;
+    };
+    auto* specialization = globalParam(specInt);
+    auto* runtime = globalParam(intType);
+    auto* floatSpecialization = globalParam(specFloat);
+    IRInst* constantArgs[]{specialization, signedLength};
+    IRInst* mixedArgs[]{specialization, runtime};
+    IRInst* floatingArgs[]{floatSpecialization, builder.getFloatValue(floatType, 0.5)};
+    auto* sum = builder.createIntrinsicInst(constInt, kIROp_Add, 2, constantArgs);
+    auto* sameSum = builder.createIntrinsicInst(intType, kIROp_Add, 2, constantArgs);
+    auto* mixed = builder.createIntrinsicInst(intType, kIROp_Add, 2, mixedArgs);
+    auto* floating = builder.createIntrinsicInst(floatType, kIROp_Add, 2, floatingArgs);
+    std::cout << "spec\t" << (sum == sameSum) << '\t' << (sum->getFullType() == specInt) << '\t'
+              << (sum->getParent() == root) << '\t' << (mixed->getParent() == nullptr) << '\t'
+              << (floating->getParent() == nullptr) << '\n';
+    return 0;
+}
+
+static int exerciseStructuredBuilder()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    builder.setInsertInto(module->getModuleInst());
+    auto* integer = builder.getIntType();
+    auto* source = builder.emitDebugSource(toSlice("debug.slang"), toSlice("int f() {}"), true);
+    auto* compilation = builder.emitDebugCompilationUnit(source);
+    auto* name = builder.getStringValue(toSlice("f"));
+    auto* line = builder.getIntValue(7);
+    auto* column = builder.getIntValue(1);
+    auto* function = builder.emitDebugFunction(name, line, column, source, integer, nullptr);
+    auto* withParent = builder.emitDebugFunction(name, line, column, source, integer, compilation);
+    auto* scope = builder.emitDebugLexicalBlock(source, line, column, function);
+    auto* var = builder.emitDebugVar(integer, source, line, column, scope, nullptr);
+    auto* parameter = builder.emitDebugVar(integer, source, line, column, scope, column);
+    auto* inlineSite = builder.emitDebugInlinedAt(line, column, source, function, nullptr);
+    auto* nested = builder.emitDebugInlinedAt(line, column, source, function, inlineSite);
+    std::cout << "debug\t" << function->getOperandCount() << '\t' << withParent->getOperandCount()
+              << '\t' << var->getOperandCount() << '\t' << parameter->getOperandCount() << '\t'
+              << inlineSite->getOperandCount() << '\t' << nested->getOperandCount() << '\t'
+              << (nested->getOperand(4) == inlineSite) << '\n';
+
+    auto* shortType = builder.getArrayTypeBase(kIROp_ArrayType, integer, builder.getIntValue(2));
+    auto* boundaryType =
+        builder.getArrayTypeBase(kIROp_ArrayType, integer, builder.getIntValue(4096));
+    auto* longType = builder.getArrayTypeBase(kIROp_ArrayType, integer, builder.getIntValue(4097));
+    auto* array = builder.emitDefaultConstruct(shortType, false);
+    auto* boundary = builder.emitDefaultConstruct(boundaryType, false);
+    auto* deferred = builder.emitDefaultConstruct(longType, true);
+    std::cout << "default\t" << int(array->getOp()) << '\t' << array->getOperandCount() << '\t'
+              << (array->getOperand(0) == array->getOperand(1)) << '\t'
+              << (builder.emitDefaultConstruct(longType, false) == nullptr) << '\t'
+              << int(deferred->getOp()) << '\t' << boundary->getOperandCount() << '\n';
+
+    auto* interfaceType = module->_allocateInst(kIROp_InterfaceType, 0);
+    interfaceType->insertAtEnd(module->getModuleInst());
+    IRInst* matrixArgs[]{interfaceType, column, line, line, column};
+    auto* matrixType = builder.getType(kIROp_CoopMatrixType, 5, matrixArgs);
+    auto* matrix = builder.emitDefaultConstruct(matrixType, false);
+    std::cout << "coop\t" << int(matrix->getOp()) << '\t' << matrix->getOperandCount() << '\t'
+              << (matrix->getOperand(0) == nullptr) << '\n';
+
+    auto* heap = builder.emitSPIRVResourceDescriptorHeap();
+    auto* value = builder.getIntValue(50);
+    auto* alignment = builder.getIntValue(16);
+    auto* defaultStore = builder.emitByteAddressBufferStore(heap, column, value);
+    auto* alignedStore = builder.emitByteAddressBufferStore(heap, column, alignment, value);
+    auto* nullAlignment = builder.emitByteAddressBufferStore(heap, column, nullptr, value);
+    auto* defaultAlignment = cast<IRIntLit>(defaultStore->getOperand(2));
+    std::cout << "resource\t" << defaultStore->getOperandCount() << '\t'
+              << int(defaultAlignment->getDataType()->getOp()) << '\t'
+              << defaultAlignment->getValue() << '\t' << (alignedStore->getOperand(2) == alignment)
+              << '\t' << nullAlignment->getOperandCount() << '\t'
+              << (nullAlignment->getOperand(2) == nullptr) << '\n';
+    return 0;
+}
+
+static int exerciseCasts()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    auto* f32 = builder.getFloatType();
+    auto* i32 = builder.getIntType();
+    auto* boolean = builder.getBoolType();
+    auto* floating = builder.getFloatValue(f32, -2.75);
+    auto* compared = builder.emitCast(boolean, floating);
+    auto* constexprCompare = builder.emitConstexprCast(boolean, floating);
+    auto* discarded = builder.emitCast(builder.getVoidType(), floating);
+    auto* constType = builder.getRateQualifiedType(builder.getConstExprRate(), i32);
+    auto* qualified = builder.emitCast(constType, floating, false);
+    auto* string = builder.getStringValue(toSlice("x"));
+    bool rejectsOther = builder.emitCast(i32, string, false) == nullptr;
+    auto* builtin = builder.emitCast(i32, string, true);
+    std::cout << "cast\t" << int(compared->getOp()) << '\t' << compared->getOperandCount() << '\t'
+              << int(constexprCompare->getOp()) << '\t' << constexprCompare->getOperandCount()
+              << '\t' << int(discarded->getOp()) << '\t' << int(qualified->getOp()) << '\t'
+              << (qualified->getFullType() == constType) << '\t' << rejectsOther << '\t'
+              << int(builtin->getOp()) << '\n';
+
+    auto* enumType = module->_allocateInst(kIROp_EnumType, 1);
+    enumType->getOperands()[0].init(enumType, i32);
+    enumType->insertAtEnd(root);
+    auto* rows = builder.getIntValue(2);
+    auto* columns = builder.getIntValue(3);
+    auto* layout = builder.getIntValue(1);
+    IRInst* fromShape[]{enumType, rows, columns, layout};
+    IRInst* toShape[]{f32, rows, columns, layout};
+    auto* from = builder.getType(kIROp_MatrixType, 4, fromShape);
+    auto* to = builder.getType(kIROp_MatrixType, 4, toShape);
+    const auto global = [&](IRType* type)
+    {
+        auto* param = module->_allocateInst(kIROp_GlobalParam, 0);
+        param->typeUse.init(param, type);
+        param->insertAtEnd(root);
+        return param;
+    };
+    auto* converted = builder.emitCast(to, global(from));
+    auto* middle = converted->getOperand(0);
+    auto* middleType = middle->getFullType();
+    std::cout << "chain\t" << int(middle->getOp()) << '\t' << int(converted->getOp()) << '\t'
+              << int(middleType->getOperand(0)->getOp()) << '\t'
+              << (middleType->getOperand(1) == rows && middleType->getOperand(2) == columns &&
+                  middleType->getOperand(3) == layout)
+              << '\n';
+
+    auto* vec3 = global(builder.getVectorType(i32, IRIntegerValue(3)));
+    auto* shrink = builder.emitVectorReshape(builder.getVectorType(i32, IRIntegerValue(2)), vec3);
+    auto* grow = builder.emitVectorReshape(builder.getVectorType(i32, IRIntegerValue(4)), vec3);
+    auto* zero = cast<IRIntLit>(grow->getOperand(3));
+    std::cout << "reshape\t" << int(shrink->getOp()) << '\t' << shrink->getOperandCount() << '\t'
+              << int(grow->getOp()) << '\t' << grow->getOperandCount() << '\t' << zero->getValue()
+              << '\n';
+
+    IRInst* elements[]{rows, columns};
+    auto* tuple = builder.emitMakeTuple(2, elements);
+    std::cout << "tuple\t" << (builder.emitGetTupleElement(i32, tuple, UInt(1)) == columns);
+    if constexpr (sizeof(UInt) == 8)
+    {
+        auto* wide = builder.emitGetTupleElement(i32, tuple, UInt(UINT64_C(0x100000000)));
+        std::cout << '\t' << int(wide->getOp()) << '\t'
+                  << cast<IRIntLit>(wide->getOperand(1))->getValue();
+    }
+    std::cout << '\n';
+    return 0;
+}
+
+static int exerciseDeclarations()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* detached = builder.createGeneric();
+    auto* generic = builder.emitGeneric();
+    builder.setInsertInto(generic);
+    auto* first = builder.emitBlock();
+    auto* marker = builder.addDecoration(first, kIROp_KeepAliveDecoration);
+    auto* sameMarker = builder.addDecoration(first, kIROp_KeepAliveDecoration);
+    auto* ordinary = builder.emitVar(integer);
+    auto* tail = builder.emitParam(integer);
+    auto* head = builder.emitParamAtHead(integer);
+    auto* second = builder.emitBlock();
+    std::cout << "declarations\t" << (detached->getParent() == nullptr) << '\t'
+              << (generic->getParent() == root) << '\t' << (marker == sameMarker) << '\t'
+              << (first->getFirstParam() == head && head->getNextParam() == tail &&
+                  first->getFirstOrdinaryInst() == ordinary)
+              << '\t' << (first->getNextInst() == second && second->getParent() == generic) << '\t'
+              << (builder.getBlock() == second) << '\n';
+
+    builder.setInsertInto(root);
+    auto* a = builder.createGlobalParam(integer);
+    auto* b = builder.createFunc();
+    builder.addDecoration(a, kIROp_HLSLExportDecoration);
+    builder.addDecoration(a, kIROp_DownstreamModuleExportDecoration);
+    builder.addDecoration(b, kIROp_DownstreamModuleExportDecoration);
+    builder.addKnownBuiltinDecoration(a, KnownBuiltinDeclName::NullDifferential);
+    builder.addAnnotation(a, AnnotationKind::ForwardDerivative, b);
+    auto* linking = module->_getOrCreateLinkingInfo();
+    auto exports = linking->getHLSLExports();
+    std::cout << "link\t" << linking->getGlobalParams().getCount() << '\t' << exports.getCount()
+              << '\t' << (exports[0] == a && exports[1] == b) << '\t'
+              << linking->getKnownBuiltins().getCount() << '\t'
+              << linking->getAnnotationsForTarget(a).getCount() << '\n';
+
+    auto* inner = builder.getRateQualifiedType(builder.getConstExprRate(), integer);
+    auto* ptr = builder.getPtrType(inner);
+    auto* outer = builder.getRateQualifiedType(builder.getGroupSharedRate(), ptr);
+    auto* address = builder.createGlobalParam(outer);
+    auto* loaded = builder.emitLoad(address);
+    auto* align = builder.getIntValue(16);
+    auto* scope = builder.getIntValue(2);
+    auto* aligned = builder.emitLoad(integer, address, align);
+    auto* stored = builder.emitStore(address, loaded, align, scope);
+    auto* copy = builder.emitCopyLogical(address, address, aligned);
+    std::cout << "memory\t" << (loaded->getFullType() == integer) << '\t'
+              << (stored->getFullType() == nullptr) << '\t' << stored->getOperandCount() << '\t'
+              << (stored->getOperand(2) == aligned->getOperand(1)) << '\t'
+              << int(stored->getOperand(3)->getOp()) << '\t' << copy->getOperandCount() << '\t'
+              << (copy->getOperand(2) == aligned->getOperand(1)) << '\n';
+    return 0;
+}
+
+static int exerciseControlFlow()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    auto* function = builder.createFunc();
+    builder.setInsertInto(function);
+    auto* entry = builder.emitBlock();
+    IRBlock* trueBlock = nullptr;
+    IRBlock* falseBlock = nullptr;
+    IRBlock* afterBlock = nullptr;
+    auto* conditional =
+        builder.emitIfElseWithBlocks(builder.getBoolValue(true), trueBlock, falseBlock, afterBlock);
+    auto successors = entry->getSuccessors();
+    auto first = successors.begin();
+    auto second = first;
+    ++second;
+    std::cout << "if\t" << (entry->getTerminator() == conditional) << '\t'
+              << (entry->getNextInst() == trueBlock && trueBlock->getNextInst() == afterBlock &&
+                  afterBlock->getNextInst() == falseBlock)
+              << '\t' << successors.getCount() << '\t'
+              << (*first == trueBlock && *second == falseBlock) << '\t'
+              << afterBlock->getPredecessors().getCount() << '\t'
+              << (builder.getBlock() == trueBlock) << '\n';
+
+    builder.emitBranch(afterBlock);
+    auto* switchBreak = builder.createBlock();
+    function->addBlock(switchBreak);
+    builder.setInsertInto(falseBlock);
+    auto* one = builder.getIntValue(1);
+    auto* two = builder.getIntValue(2);
+    IRInst* cases[]{one, afterBlock, two, afterBlock};
+    builder.emitSwitch(one, switchBreak, afterBlock, 4, cases);
+    std::cout << "switch\t" << falseBlock->getSuccessors().getCount() << '\t'
+              << switchBreak->getPredecessors().getCount();
+    auto incoming = afterBlock->getPredecessors();
+    for (auto it = incoming.begin(); it != incoming.end(); ++it)
+    {
+        auto* use = it.getEdge().getUse();
+        std::cout << '\t' << (*it == falseBlock ? 'f' : 't') << ':'
+                  << use - use->getUser()->getOperands();
+    }
+    std::cout << '\n';
+
+    std::cout << "reverse-switch";
+    auto reversed = falseBlock->getSuccessors().reverse();
+    for (auto it = reversed.begin(); it != reversed.end(); ++it)
+        std::cout << '\t' << it.use - it.use->getUser()->getOperands();
+    std::cout << '\n';
+
+    builder.setInsertInto(root);
+    auto* i32 = builder.getIntType();
+    auto* array = builder.getArrayTypeBase(kIROp_ArrayType, i32, builder.getIntValue(8));
+    auto* pointer = builder.getPtrType(array);
+    auto* rate = builder.getRateQualifiedType(builder.getGroupSharedRate(), pointer);
+    auto* storage = builder.createGlobalParam(rate);
+    auto* element = builder.emitElementAddress(storage, one);
+    auto* elementType = cast<IRPtrTypeBase>(element->getFullType());
+    std::cout << "element\t" << int(element->getOp()) << '\t'
+              << (elementType->getValueType() == i32) << '\t'
+              << UInt64(elementType->getAddressSpace()) << '\t'
+              << (elementType->getDataLayout() == nullptr) << '\n';
+
+    const uint32_t rows[]{2, 1};
+    const uint32_t columns[]{0, 3};
+    auto* four = builder.getIntValue(4);
+    IRInst* matrixShape[]{i32, four, four, builder.getIntValue(0)};
+    auto* matrix = builder.getType(kIROp_MatrixType, 4, matrixShape);
+    auto* dest = builder.emitVar(matrix);
+    auto* vector = builder.getVectorType(i32, IRIntegerValue(2));
+    IRInst* values[]{one, two};
+    auto* source = builder.emitMakeVector(vector, 2, values);
+    auto* store = builder.emitMatrixSwizzleStore(dest, source, 2, rows, columns);
+    std::cout << "matrix-store\t" << (store->getFullType() == nullptr);
+    for (UInt i = 2; i < store->getOperandCount(); ++i)
+        std::cout << '\t' << cast<IRIntLit>(store->getOperand(i))->getValue();
+    std::cout << '\n';
+    return 0;
+}
+
+static int exerciseDominators()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    builder.setInsertInto(module->getModuleInst());
+    auto* function = builder.createFunc();
+    std::vector<IRBlock*> blocks;
+    for (int i = 0; i < 9; ++i)
+    {
+        auto* block = builder.createBlock();
+        function->addBlock(block);
+        blocks.push_back(block);
+    }
+    auto* condition = builder.getBoolValue(true);
+    builder.setInsertInto(blocks[0]);
+    auto* first = builder.emitVar(builder.getIntType());
+    auto* second = builder.emitVar(builder.getIntType());
+    builder.emitBranch(condition, blocks[1], blocks[2]);
+    builder.setInsertInto(blocks[1]);
+    builder.emitBranch(blocks[3]);
+    builder.setInsertInto(blocks[2]);
+    builder.emitBranch(condition, blocks[3], blocks[8]);
+    builder.setInsertInto(blocks[3]);
+    builder.emitBranch(condition, blocks[4], blocks[5]);
+    builder.setInsertInto(blocks[4]);
+    builder.emitReturn();
+    builder.setInsertInto(blocks[5]);
+    builder.emitMissingReturn();
+    builder.setInsertInto(blocks[6]);
+    builder.emitBranch(blocks[3]);
+    builder.setInsertInto(blocks[7]);
+    builder.emitBranch(blocks[7]);
+    builder.setInsertInto(blocks[8]);
+    builder.emitBranch(blocks[2]);
+
+    auto blockNumber = [&](IRBlock* block)
+    {
+        for (size_t i = 0; i < blocks.size(); ++i)
+            if (blocks[i] == block)
+                return int(i);
+        return -1;
+    };
+    auto printOrder = [&](const char* label, auto&& order)
+    {
+        std::cout << label;
+        for (auto* block : order)
+            std::cout << '\t' << blockNumber(block);
+        std::cout << '\n';
+    };
+    List<IRBlock*> order;
+    HashSet<IRBlock*> reachable;
+    order.add(blocks[7]);
+    computePostorder(function, order, reachable);
+    printOrder("forward", order);
+    printOrder("mirrored", getReverseMirroredPostorder(function));
+    printOrder("reverse-cfg", getPostorderOnReverseCFG(function));
+    std::cout << "reachable";
+    for (auto* block : blocks)
+        std::cout << '\t' << reachable.contains(block);
+    std::cout << '\n';
+    printOrder("discovery", reachable);
+    auto* tree = module->findOrCreateDominatorTree(function);
+    std::cout << "cache\t" << (tree != nullptr && module->findDominatorTree(function) == tree)
+              << '\n';
+    std::cout << "idom";
+    for (auto* block : blocks)
+        std::cout << '\t' << blockNumber(tree->getImmediateDominator(block));
+    std::cout << '\n';
+    printOrder("entry-children", tree->getImmediatelyDominatedBlocks(blocks[0]));
+    printOrder("entry-descendants", tree->getProperlyDominatedBlocks(blocks[0]));
+    printOrder("join-children", tree->getImmediatelyDominatedBlocks(blocks[3]));
+    printOrder("dead-descendants", tree->getProperlyDominatedBlocks(blocks[6]));
+    std::cout << "dominates\t" << tree->properlyDominates(blocks[6], blocks[6]) << '\t'
+              << tree->dominates(blocks[6], blocks[4]) << '\t'
+              << tree->immediatelyDominates(blocks[2], blocks[8]) << '\t'
+              << tree->dominates(first, second) << '\t' << tree->dominates(second, first) << '\n';
+    return 0;
+}
+
+static int exerciseStorageAndAsm()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* unsignedInt = builder.getUIntType();
+    auto* one = builder.getIntValue(1);
+    auto* two = builder.getIntValue(2);
+    auto* iface = builder.createInterfaceType(0, nullptr);
+    IRInst* interfaceOperand[]{iface};
+    auto* comType = builder.getType(kIROp_ComPtrType, 1, interfaceOperand);
+    auto* com = builder.createGlobalParam(comType);
+    auto* ifaceValue = builder.createGlobalParam(iface);
+    IRInst* bufferOperands[]{integer};
+    auto* bufferType = builder.getType(kIROp_HLSLRWStructuredBufferType, 1, bufferOperands);
+    auto* buffer = builder.createGlobalParam(bufferType);
+    auto* wrappedBuffer =
+        builder.createGlobalParam(builder.getAttributedType(bufferType, 0, nullptr));
+    auto* function = builder.createFunc();
+    builder.setInsertInto(function);
+    auto* entry = builder.emitBlock();
+
+    auto* config = builder.emitMakeStorageTypeLoweringConfig(
+        AddressSpace::UserPointer,
+        IRTypeLayoutRuleName::Std140,
+        true);
+    std::cout << "config\t" << int(config->getFullType()->getOp());
+    for (UInt i = 0; i < config->getOperandCount(); ++i)
+    {
+        auto* operand = cast<IRIntLit>(config->getOperand(i));
+        std::cout << '\t' << int(operand->getFullType()->getOp()) << ':' << operand->getValue();
+    }
+    std::cout << '\n';
+
+    auto* external = builder.emitGlobalConstant(integer);
+    auto* explicitNull = builder.emitGlobalConstant(integer, nullptr);
+    auto* definition = builder.emitGlobalConstant(integer, one);
+    std::cout << "global\t" << external->getOperandCount() << '\t'
+              << (explicitNull->getOperandCount() == 1 && explicitNull->getOperand(0) == nullptr)
+              << '\t' << (definition->getOperand(0) == one && definition->getParent() == root)
+              << '\n';
+
+    auto* local = builder.emitVar(integer);
+    auto* load = builder.emitCastStorageToLogicalDeref(integer, local, config);
+    auto* deref = builder.emitCastStorageToLogicalDeref(unsignedInt, local, config);
+    auto* castValue = builder.emitCastStorageToLogical(unsignedInt, one, config);
+    auto* size = builder.emitSizeOf(integer, builder.getDefaultBufferLayoutType());
+    auto* shift = builder.emitShr(integer, two, one);
+    auto* constShift = builder.emitConstexprShr(unsignedInt, two, one);
+    auto* comparison = builder.emitLess(one, two);
+    auto* mask = builder.emitWaveMaskMatch(unsignedInt, two, one);
+    std::cout << "storage\t" << (builder.emitCastStorageToLogical(integer, one, config) == one)
+              << '\t' << (load->getOperand(0) == local) << '\t'
+              << (deref->getOperand(1) == config && castValue->getOperand(1) == config) << '\n';
+    std::cout << "typed";
+    for (auto* value : {load, deref, castValue, size, shift, constShift, comparison, mask})
+        std::cout << '\t' << int(value->getOp()) << ':' << int(value->getFullType()->getOp());
+    std::cout << '\n';
+
+    auto* native = builder.emitGetNativePtr(ifaceValue);
+    auto* fromCom = builder.emitGetNativePtr(com);
+    auto* extractType = builder.emitExtractExistentialType(ifaceValue);
+    auto* extractValue = builder.emitExtractExistentialValue(extractType, ifaceValue);
+    auto* fromExtract = builder.emitGetNativePtr(extractValue);
+    auto* managed = builder.emitVar(comType);
+    auto* writeRef = builder.emitGetManagedPtrWriteRef(managed);
+    std::cout << "native\t" << int(native->getFullType()->getOp()) << '\t'
+              << (native->getFullType()->getOperand(0) == iface) << '\t'
+              << (fromCom->getFullType() == native->getFullType()) << '\t'
+              << (fromExtract->getOperand(0) == ifaceValue) << '\t'
+              << (writeRef->getFullType()->getOperand(0) == native->getFullType()) << '\n';
+
+    auto* elementPtr = builder.emitRWStructuredBufferGetElementPtr(buffer, one);
+    auto* explicitPtrType = builder.getPtrType(unsignedInt);
+    auto* explicitElementPtr =
+        builder.emitRWStructuredBufferGetElementPtr(explicitPtrType, buffer, two);
+    auto* marker = builder.emitNonUniformResourceIndexInst(one);
+    auto* wrappedElement = builder.emitRWStructuredBufferGetElementPtr(wrappedBuffer, one);
+    std::cout << "buffer\t" << (elementPtr->getFullType() == builder.getPtrType(integer)) << '\t'
+              << (explicitElementPtr->getFullType() == explicitPtrType) << '\t'
+              << (explicitElementPtr->getOperand(0) == buffer &&
+                  explicitElementPtr->getOperand(1) == two)
+              << '\t' << (marker->getFullType() == one->getFullType()) << '\t'
+              << (wrappedElement->getFullType()->getOperand(0) == bufferType) << '\n';
+
+    auto* asmBlock = builder.emitSPIRVAsm(integer);
+    builder.setInsertInto(asmBlock);
+    auto* opcode = builder.emitSPIRVAsmOperandLiteral(two);
+    auto* detached = builder.createSPIRVAsmOperandInst(local);
+    auto* attached = builder.emitSPIRVAsmOperandInst(local);
+    auto* enumBare = builder.emitSPIRVAsmOperandEnum(one);
+    auto* enumTyped = builder.emitSPIRVAsmOperandEnum(one, unsignedInt);
+    auto* sample = builder.emitSPIRVAsmOperandSampledType(integer);
+    auto* image = builder.emitSPIRVAsmOperandImageType(integer);
+    auto* sampledImage = builder.emitSPIRVAsmOperandSampledImageType(integer);
+    auto* result = builder.emitSPIRVAsmOperandResult();
+    List<IRInst*> operands;
+    operands.add(enumTyped);
+    operands.add(result);
+    auto* inst = builder.emitSPIRVAsmInst(opcode, operands);
+    std::cout << "asm\t" << (asmBlock->getParent() == entry) << '\t'
+              << (detached->getParent() == nullptr) << '\t' << (attached->getParent() == asmBlock)
+              << '\t' << (attached->getFullType() == local->getFullType()) << '\t'
+              << enumBare->getOperandCount() << '\t' << enumTyped->getOperandCount() << '\t'
+              << (enumTyped->getOperand(1) == unsignedInt) << '\t'
+              << int(sample->getFullType()->getOp()) << '\t' << int(image->getFullType()->getOp())
+              << '\t' << int(sampledImage->getFullType()->getOp()) << '\t'
+              << result->getOperandCount() << '\t'
+              << (inst->getParent() == asmBlock && inst->getOperand(0) == opcode &&
+                  inst->getOperand(1) == enumTyped && inst->getOperand(2) == result)
+              << '\n';
+    return 0;
+}
+
+static int exerciseLayouts()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    builder.setInsertInto(module->getModuleInst());
+    using Kind = LayoutResourceKind;
+
+    IRTypeLayout::Builder scalarBuilder(&builder);
+    scalarBuilder.addResourceUsage(Kind::Uniform, LayoutSize(1));
+    scalarBuilder.addResourceUsage(Kind::ShaderResource, LayoutSize(2));
+    scalarBuilder.addResourceUsage(Kind::Uniform, LayoutSize(3));
+    scalarBuilder.addResourceUsage(Kind::DescriptorTableSlot, LayoutSize(0));
+    scalarBuilder.addResourceUsage(Kind::MetalPayload, LayoutSize::invalid());
+    scalarBuilder.addResourceUsage(Kind::MetalPayload, LayoutSize(4));
+    scalarBuilder.addAlignment(Kind::Uniform, 4);
+    scalarBuilder.addAlignment(Kind::ShaderResource, 8);
+    scalarBuilder.addAlignment(Kind::DescriptorTableSlot, 16);
+    scalarBuilder.addAlignment(Kind::MetalPayload, 2);
+    scalarBuilder.addAlignment(Kind::PushConstantBuffer, 32);
+    auto* scalar = scalarBuilder.build();
+    std::cout << "sizes";
+    for (auto* size : scalar->getSizeAttrs())
+        std::cout << '\t' << uint32_t(size->getResourceKind()) << ':'
+                  << size->getSize().unsafeGetRaw();
+    std::cout << '\n';
+    std::cout << "alignments";
+    for (auto* alignment : scalar->getAlignmentAttrs())
+        std::cout << '\t' << uint32_t(alignment->getResourceKind()) << ':'
+                  << alignment->getAlignment() << ':' << alignment->getOperandCount();
+    std::cout << '\n';
+
+    IRTypeLayout::Builder scalarClone(&builder);
+    scalarClone.addResourceUsageFrom(scalar);
+    IRArrayTypeLayout::Builder arrayBuilder(&builder, scalar);
+    arrayBuilder.addResourceUsage(Kind::Uniform, LayoutSize(20));
+    arrayBuilder.addAlignment(Kind::Uniform, 16);
+    auto* array = arrayBuilder.build();
+    IRTypeLayout::Builder unboundedBuilder(&builder);
+    unboundedBuilder.addResourceUsage(Kind::Uniform, LayoutSize::infinite());
+    unboundedBuilder.addAlignment(Kind::Uniform, 32);
+    auto* unbounded = unboundedBuilder.build();
+    IRInst* alignmentArgs[]{builder.getIntValue(4), nullptr};
+    auto* explicitNullAlignment =
+        cast<IRTypeAlignmentAttr>(builder.getAttr(kIROp_TypeAlignmentAttr, 2, alignmentArgs));
+    std::cout << "strides\t" << (scalarClone.build() == scalar) << '\t'
+              << scalar->getStrideInBytes().unsafeGetRaw() << '\t'
+              << array->getStrideInBytes().unsafeGetRaw() << '\t'
+              << array->getElementStrideInBytes().unsafeGetRaw() << '\t'
+              << (array->unwrapArray() == scalar) << '\t'
+              << unbounded->getStrideInBytes().isInfinite() << '\t'
+              << scalar->getAlignment(Kind::DescriptorTableSlot) << '\t'
+              << uint32_t(explicitNullAlignment->getResourceKind()) << '\n';
+
+    auto* wideSize =
+        builder.getTypeSizeAttr(Kind::Uniform, LayoutSize::fromRaw(size_t(0x180000001ull)));
+    auto* wideOffset = builder.getVarOffsetAttr(Kind::Uniform, UInt(0x180000001ull), 0);
+    std::cout << "wide\t" << wideSize->getSize().unsafeGetRaw() << '\t' << wideOffset->getOffset()
+              << '\n';
+
+    IRVarLayout::Builder varBuilder(&builder, scalar);
+    varBuilder.findOrAddResourceInfo(Kind::Uniform)->offset = LayoutOffset(0);
+    auto* srv = varBuilder.findOrAddResourceInfo(Kind::ShaderResource);
+    srv->offset = LayoutOffset(3);
+    srv->space = 2;
+    varBuilder.findOrAddResourceInfo(Kind::MetalAttribute)->offset = LayoutOffset::invalid();
+    varBuilder.setSystemValueSemantic(String("SV_Position"), 0);
+    varBuilder.setUserSemantic(String("TEXCOORD"), 3);
+    varBuilder.setStage(Stage::Vertex);
+    auto* var = varBuilder.build();
+    std::cout << "offsets";
+    for (auto* offset : var->getOffsetAttrs())
+        std::cout << '\t' << uint32_t(offset->getResourceKind()) << ':' << offset->getOffset()
+                  << ':' << offset->getSpace() << ':' << offset->getOperandCount();
+    std::cout << '\n';
+    IRVarLayout::Builder varClone(&builder, scalar);
+    varClone.cloneEverythingButOffsetsFrom(var);
+    auto* copy = varClone.build();
+    auto* semantic = copy->findSystemValueSemanticAttr();
+    std::cout << "var\t" << var->usesResourceKind(Kind::Uniform) << '\t'
+              << var->usesResourceFromKinds(LayoutResourceKindFlag::make(Kind::ShaderResource))
+              << '\t' << var->usesResourceKind(Kind::MetalAttribute) << '\t'
+              << copy->getOffsetAttrs().getCount() << '\t' << uint32_t(copy->getStage()) << '\t'
+              << semantic->getName().getLength() << '\t' << semantic->getIndex() << '\t'
+              << int(var->getOperand(3)->getOp()) << '\t' << int(var->getOperand(4)->getOp())
+              << '\t' << int(var->getOperand(5)->getOp()) << '\n';
+
+    auto* key = builder.createStructKey();
+    IRStructTypeLayout::Builder structBuilder(&builder);
+    structBuilder.addField(key, var);
+    auto* structure = structBuilder.build();
+    auto* structVar = IRVarLayout::Builder(&builder, structure).build();
+    IRParameterGroupTypeLayout::Builder groupBuilder(&builder);
+    groupBuilder.setContainerVarLayout(copy);
+    groupBuilder.setElementVarLayout(var);
+    groupBuilder.setOffsetElementTypeLayout(structure);
+    auto* group = groupBuilder.build();
+    auto* groupVar = IRVarLayout::Builder(&builder, group).build();
+    auto* directScope = builder.getEntryPointLayout(structVar, copy);
+    auto* groupScope = builder.getEntryPointLayout(groupVar, copy);
+    auto* function = builder.createFunc();
+    auto* decoration = builder.addLayoutDecoration(function, directScope);
+    builder.addHighLevelDeclDecoration(function, nullptr);
+    std::cout << "scope\t" << (getScopeStructLayout(directScope) == structure) << '\t'
+              << (getScopeStructLayout(groupScope) == structure) << '\t'
+              << (structure->getFieldLayout(0) == var) << '\t'
+              << (decoration->getLayout() == directScope) << '\t'
+              << int(function->getFirstDecoration()->getOp()) << '\n';
+    return 0;
+}
+
+static int exerciseIrDump()
+{
+    Session session;
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file =
+        sources.createSourceFileWithString(PathInfo::makeFromString("ir.slang"), "ab\ncd\n");
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto mainLocation = SourceLoc::fromRaw(view->getRange().begin.getRaw() + 4);
+    auto* includedFile = sources.createSourceFileWithString(
+        PathInfo::makeFromString("included.slang"),
+        "example\nlast");
+    auto* includedView = sources.createSourceView(includedFile, nullptr, SourceLoc());
+    auto includedLocation = SourceLoc::fromRaw(includedView->getRange().begin.getRaw() + 3);
+    auto module = makeModule(session, mainLocation);
+    auto* root = module->getModuleInst();
+
+    auto emit = [&](IRInst* parent, IROp op, IRInst* ty, std::initializer_list<IRInst*> operands)
+    {
+        auto* inst = module->_allocateInst(op, Int(operands.size()));
+        inst->insertAtEnd(parent);
+        inst->typeUse.init(inst, ty);
+        Int index = 0;
+        for (auto* operand : operands)
+            inst->getOperands()[index++].init(inst, operand);
+        return inst;
+    };
+    auto* intLiteral = root->getFirstChild();
+    auto* intType = intLiteral->getFullType();
+    IRInst* blob = nullptr;
+    for (auto* inst : module->getGlobalInsts())
+        if (inst->getOp() == kIROp_BlobLit)
+            blob = inst;
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    const char hintName[]{'9', '.', 'f', 'o', 'o', '_', char(0xff), '5'};
+    auto* hint = builder.getStringValue(UnownedStringSlice(hintName, sizeof(hintName)));
+    auto* rate = emit(root, kIROp_ConstExprRate, nullptr, {});
+    auto* qualified = emit(root, kIROp_RateQualifiedType, nullptr, {rate, intType});
+    auto* declaration = emit(root, kIROp_Func, intType, {});
+    emit(declaration, kIROp_NameHintDecoration, nullptr, {hint});
+    auto* generic = emit(root, kIROp_Generic, nullptr, {});
+    auto* genericBlock = emit(generic, kIROp_Block, nullptr, {});
+    auto* nested = emit(genericBlock, kIROp_Func, intType, {});
+    emit(nested, kIROp_NameHintDecoration, nullptr, {hint});
+    auto* first = emit(nested, kIROp_Block, nullptr, {});
+    auto* second = emit(nested, kIROp_Block, nullptr, {});
+    auto* parameter = emit(first, kIROp_Param, intType, {});
+    emit(parameter, kIROp_NameHintDecoration, nullptr, {hint});
+    emit(first, kIROp_Param, intType, {});
+    auto* call = emit(first, kIROp_Call, intType, {declaration, parameter, nullptr});
+    call->sourceLoc = includedLocation;
+    emit(first, kIROp_Add, qualified, {parameter, intLiteral});
+    auto* branch = emit(first, kIROp_UnconditionalBranch, nullptr, {second});
+    branch->sourceLoc = includedLocation;
+
+    auto* spirvAsm = emit(second, kIROp_SPIRVAsm, intType, {});
+    auto* opcode = emit(spirvAsm, kIROp_SPIRVAsmOperandLiteral, intType, {intLiteral});
+    auto* asmResult = emit(spirvAsm, kIROp_SPIRVAsmOperandResult, nullptr, {});
+    emit(spirvAsm, kIROp_SPIRVAsmInst, nullptr, {opcode, asmResult});
+    emit(second, kIROp_EmbeddedDownstreamIR, nullptr, {intLiteral, blob});
+    emit(second, kIROp_Return, nullptr, {call})->sourceLoc = mainLocation;
+    emit(genericBlock, kIROp_Return, nullptr, {nested});
+
+    IRDumpOptions options;
+    options.flags = IRDumpOptions::Flag::SourceLocations;
+    StringBuilder output;
+    output << "simplified\n";
+    printSlangIRAssembly(output, module, options, &sources);
+    output << "detailed\n";
+    options.mode = IRDumpOptions::Mode::Detailed;
+    printSlangIRAssembly(output, module, options, &sources);
+    StringWriter writer(&output, WriterFlag::AutoFlush);
+    dumpIR(nested, options, &sources, &writer);
+    dumpIR(module, options, "labeled", nullptr, &writer);
+    String literalText;
+    intLiteral->dump(literalText);
+    output << "literal=" << literalText << "\n";
+    std::cout.write(output.getBuffer(), std::streamsize(output.getLength()));
+    intLiteral->dump();
+    return 0;
+}
+
+static int exerciseSideEffects()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* floatType = builder.getFloatType();
+    auto* voidType = builder.getVoidType();
+    auto* zero = builder.getIntValue(0);
+    auto* one = builder.getIntValue(1);
+    auto* floatZero = builder.getFloatValue(floatType, 0.0);
+    auto* outType = builder.getType(kIROp_OutParamType, integer);
+    auto* inoutType = builder.getType(kIROp_RefParamType, integer);
+    auto makeCallee = [&](IRType* param, IROp decoration)
+    {
+        builder.setInsertInto(root);
+        auto* callee = builder.createFunc();
+        auto* signature = builder.getFuncType(param ? 1 : 0, param ? &param : nullptr, voidType);
+        callee->setFullType(signature);
+        if (decoration != kIROp_Nop)
+            builder.addDecoration(callee, decoration);
+        return callee;
+    };
+    auto* out = makeCallee(outType, kIROp_ReadNoneDecoration);
+    auto* inout = makeCallee(inoutType, kIROp_ReadNoneDecoration);
+    auto* pure = makeCallee(nullptr, kIROp_ReadNoneDecoration);
+    auto* associated = makeCallee(nullptr, kIROp_ReadNoneDecoration);
+    auto* unknown = makeCallee(nullptr, kIROp_Nop);
+    auto* sideEffectFree = makeCallee(nullptr, kIROp_NoSideEffectDecoration);
+    builder.addAnnotation(associated, AnnotationKind::ForwardDerivative, unknown);
+    auto makeIgnoredParam = [&](IRType* paramType)
+    {
+        auto* callee = makeCallee(paramType, kIROp_ReadNoneDecoration);
+        builder.setInsertInto(callee);
+        builder.emitBlock();
+        auto* param = builder.emitParam(paramType);
+        builder.addDecoration(param, kIROp_IgnoreSideEffectsDecoration);
+        builder.emitReturn();
+        return callee;
+    };
+    auto* ignoreRef = makeIgnoredParam(inoutType);
+    auto* ignoreOut = makeIgnoredParam(outType);
+
+    builder.setInsertInto(root);
+    auto* caller = builder.createFunc();
+    builder.setInsertInto(caller);
+    auto* entry = builder.emitBlock();
+    auto callOne = [&](IRInst* callee, IRInst* value)
+    {
+        IRInst* args[]{value};
+        return builder.emitCallInst(voidType, callee, 1, args);
+    };
+    auto* output = builder.emitVar(integer);
+    builder.emitStore(output, one);
+    auto* writeOut = callOne(out, output);
+    auto* inoutVariable = builder.emitVar(integer);
+    auto* writeInout = callOne(inout, inoutVariable);
+    auto* observedVariable = builder.emitVar(integer);
+    auto* writeObserved = callOne(out, observedVariable);
+    auto* ordinaryLoad = builder.emitLoad(observedVariable);
+    auto* callPure = builder.emitCallInst(voidType, pure, 0, nullptr);
+    auto* callAssociated = builder.emitCallInst(voidType, associated, 0, nullptr);
+    auto* callSideEffectFree = builder.emitCallInst(voidType, sideEffectFree, 0, nullptr);
+    auto* callIgnored = builder.emitCallInst(voidType, unknown, 0, nullptr);
+    builder.addDecoration(callIgnored, kIROp_IgnoreSideEffectsDecoration);
+
+    auto* divZero = builder.emitDiv(integer, one, zero);
+    auto* divNonzero = builder.emitDiv(integer, one, one);
+    auto* divRuntime = builder.emitDiv(integer, one, ordinaryLoad);
+    auto* divFloat = builder.emitDiv(floatType, floatZero, floatZero);
+    auto* bufferType = builder.getType(kIROp_ConstantBufferType, integer);
+    auto* buffer = builder.createGlobalParam(bufferType);
+    auto* bufferLoad = builder.emitLoad(integer, buffer);
+    auto* pointerType = builder.getPtrType(integer, AddressSpace::UniformConstant);
+    auto* memory = builder.createGlobalParam(pointerType);
+    auto* directLoad = builder.emitLoad(integer, memory);
+    auto* sharedVariable = builder.createGlobalVar(integer);
+    auto* callIgnoreRef = callOne(ignoreRef, sharedVariable);
+    auto* callIgnoreOut = callOne(ignoreOut, sharedVariable);
+    IRInst* arrayOperands[]{integer, builder.getIntValue(4)};
+    auto* arrayType = builder.getType(kIROp_ArrayType, 2, arrayOperands);
+    auto* arrayMemory =
+        builder.createGlobalParam(builder.getPtrType(arrayType, AddressSpace::UniformConstant));
+    IRInst* elementOperands[]{arrayMemory, zero};
+    auto* element = builder.emitIntrinsicInst(pointerType, kIROp_GetElementPtr, 2, elementOperands);
+    auto* elementLoad = builder.emitLoad(integer, element);
+    auto* nullCall = builder.emitCallInst(voidType, nullptr, 0, nullptr);
+    builder.emitReturn();
+
+    builder.setInsertInto(root);
+    auto* loopCaller = builder.createFunc();
+    builder.setInsertInto(loopCaller);
+    auto* loopEntry = builder.emitBlock();
+    auto* body = builder.createBlock();
+    auto* exit = builder.createBlock();
+    loopCaller->addBlock(body);
+    loopCaller->addBlock(exit);
+    builder.setInsertInto(loopEntry);
+    auto* carriedVariable = builder.emitVar(integer);
+    builder.emitLoop(body, exit, body);
+    builder.setInsertInto(body);
+    auto* carried = callOne(inout, carriedVariable);
+    builder.emitBranch(body);
+    builder.setInsertInto(exit);
+    builder.emitReturn();
+
+    auto printEffects = [&](const char* label, std::initializer_list<IRInst*> instructions)
+    {
+        std::cout << label;
+        Dictionary<IRInst*, bool> cache;
+        for (auto* inst : instructions)
+            std::cout << '\t' << inst->mightHaveSideEffects(SideEffectAnalysisOptions::None, &cache)
+                      << ':'
+                      << inst->mightHaveSideEffects(
+                             SideEffectAnalysisOptions::UseDominanceTree,
+                             &cache)
+                      << ':' << isMovableInst(inst);
+        std::cout << '\n';
+    };
+    printEffects(
+        "calls",
+        {writeOut,
+         writeInout,
+         writeObserved,
+         callPure,
+         callAssociated,
+         callSideEffectFree,
+         callIgnored,
+         carried,
+         callIgnoreRef,
+         callIgnoreOut});
+    printEffects(
+        "operations",
+        {divZero,
+         divNonzero,
+         divRuntime,
+         divFloat,
+         ordinaryLoad,
+         bufferLoad,
+         directLoad,
+         elementLoad,
+         entry});
+    Dictionary<IRInst*, bool> nullCache;
+    std::cout << "null\t"
+              << nullCall->mightHaveSideEffects(SideEffectAnalysisOptions::None, &nullCache) << '\t'
+              << nullCache.getCount() << '\n';
+    return 0;
+}
+
+static int exerciseTargetIntrinsics()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    const CapabilitySet empty;
+    const CapabilitySet hlsl(CapabilityName::hlsl);
+    const CapabilitySet glsl(CapabilityName::glsl);
+    const CapabilitySet metal(CapabilityName::metal);
+    auto hlslFragment = hlsl;
+    hlslFragment.join(CapabilitySet(CapabilityName::fragment));
+    auto mixed = hlsl;
+    mixed.unionWith(glsl);
+    auto* mixedValue = cast<IRCapabilitySet>(builder.getCapabilityValue(mixed));
+    auto decoded = mixedValue->getCaps();
+    auto* wideAtom =
+        builder.getIntValue(builder.getUInt64Type(), 0x100000000ll + int(CapabilityName::hlsl));
+    auto* wideConjunction = cast<IRCapabilitySet>(builder.createIntrinsicInst(
+        builder.getCapabilitySetType(),
+        kIROp_CapabilityConjunction,
+        1,
+        &wideAtom));
+    auto narrowed = wideConjunction->getCaps();
+    std::cout << "caps\t" << (mixedValue->getOp() == kIROp_CapabilityDisjunction) << '\t'
+              << decoded.isIncompatibleWith(hlsl) << '\t' << decoded.isIncompatibleWith(glsl)
+              << '\t' << decoded.isIncompatibleWith(metal) << '\t'
+              << narrowed.isIncompatibleWith(hlsl) << '\t' << narrowed.isIncompatibleWith(glsl)
+              << '\n';
+
+    auto printDefinition = [&](const char* label, IRInst* callee, const CapabilitySet& caps)
+    {
+        UnownedStringSlice text;
+        IRInst* source = nullptr;
+        std::cout << label;
+        if (findTargetIntrinsicDefinition(callee, caps, text, source))
+        {
+            std::cout << '\t' << int(source->getOp()) << '\t';
+            std::cout.write(text.begin(), std::streamsize(text.getLength()));
+        }
+        std::cout << '\n';
+    };
+
+    auto* ranked = builder.createFunc();
+    builder.addTargetIntrinsicDecoration(ranked, hlsl, toSlice("hlsl"));
+    builder.addTargetIntrinsicDecoration(ranked, hlslFragment, toSlice("fragment-old"));
+    builder.addTargetIntrinsicDecoration(ranked, hlslFragment, toSlice("fragment-new"));
+    builder.addTargetIntrinsicDecoration(ranked, glsl, toSlice("glsl"));
+    auto* prelude = builder.getStringValue(toSlice("include-hlsl"));
+    builder.addDecoration(
+        ranked,
+        kIROp_RequirePreludeDecoration,
+        builder.getCapabilityValue(hlsl),
+        prelude);
+    auto* any = findAnyTargetIntrinsicDecoration(ranked);
+    auto* bestPrelude = as<IRRequirePreludeDecoration>(
+        findBestTargetDecoration<IRRequirePreludeDecoration>(ranked, CapabilityName::hlsl));
+    std::cout << "decoration\t" << (any && any->getDefinition() == toSlice("glsl")) << '\t'
+              << (bestPrelude && bestPrelude->getPrelude() == toSlice("include-hlsl")) << '\n';
+    printDefinition("rank-hlsl", ranked, hlsl);
+    printDefinition("rank-fragment", ranked, hlslFragment);
+    printDefinition("rank-glsl", ranked, glsl);
+    printDefinition("rank-metal", ranked, metal);
+
+    auto* filter = builder.createFunc();
+    builder.addTargetIntrinsicDecoration(filter, empty, toSlice("default"));
+    auto* boolean = builder.getBoolType();
+    auto* wrappedBoolean = builder.getAttributedType(boolean, 0, nullptr);
+    auto* wrappedInteger = builder.getAttributedType(builder.getIntType(), 0, nullptr);
+    builder.addTargetIntrinsicDecoration(
+        filter,
+        hlsl,
+        toSlice("wrapped-bool"),
+        toSlice("boolean"),
+        wrappedBoolean);
+    builder.addTargetIntrinsicDecoration(
+        filter,
+        hlsl,
+        toSlice("integral"),
+        toSlice("integral"),
+        wrappedInteger);
+    builder.addTargetIntrinsicDecoration(
+        filter,
+        hlsl,
+        toSlice("packed"),
+        toSlice("floating"),
+        builder.getType(kIROp_BFloat16Type));
+    printDefinition("predicates", filter, hlsl);
+    printDefinition("default", filter, glsl);
+
+    auto* booleanFilter = builder.createFunc();
+    builder.addTargetIntrinsicDecoration(
+        booleanFilter,
+        hlsl,
+        toSlice("plain-bool"),
+        toSlice("boolean"),
+        boolean);
+    printDefinition("boolean", booleanFilter, hlsl);
+    auto* floatFilter = builder.createFunc();
+    auto* wrappedFloat = builder.getAttributedType(builder.getFloatType(), 0, nullptr);
+    builder.addTargetIntrinsicDecoration(
+        floatFilter,
+        hlsl,
+        toSlice("floating"),
+        toSlice("floating"),
+        wrappedFloat);
+    printDefinition("floating", floatFilter, hlsl);
+
+    auto* body = builder.createFunc();
+    builder.addTargetIntrinsicDecoration(body, empty, toSlice("generic-definition"));
+    builder.addTargetDecoration(body, hlsl);
+    builder.setInsertInto(body);
+    builder.emitBlock();
+    builder.emitReturn();
+    builder.emitBlock();
+    builder.emitGenericAsm(toSlice("first body"));
+    builder.emitBlock();
+    builder.emitGenericAsm(toSlice("second body"));
+    printDefinition("marker", body, hlsl);
+    printDefinition("unmarked", body, glsl);
+
+    builder.setInsertInto(root);
+    auto makeSpecialization = [&](IRInst* returned)
+    {
+        builder.setInsertInto(root);
+        auto* generic = builder.emitGeneric();
+        builder.setInsertInto(generic);
+        builder.emitBlock();
+        builder.emitReturn(returned);
+        builder.setInsertInto(root);
+        return builder.emitSpecializeInst(builder.getVoidType(), generic, 0, nullptr);
+    };
+    printDefinition("specialized-definition", makeSpecialization(ranked), hlslFragment);
+    printDefinition("specialized-marker", makeSpecialization(body), hlsl);
+    return 0;
+}
+
+static int exerciseIrDiagnostics()
+{
+    Session session;
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("callers.slang"),
+        "a\nb\nc\nd\ne\nf\ng\nh\n");
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto location = [&](unsigned index)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + index * 2); };
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    auto* intType = builder.getIntType();
+    auto* floatType = builder.getFloatType();
+    auto* zero = builder.getIntValue(intType, 0);
+    auto* one = builder.getIntValue(intType, 1);
+    auto* two = builder.getIntValue(intType, 2);
+    auto* eight = builder.getIntValue(intType, 8);
+    auto* padding = builder.getIntValue(intType, 255);
+    auto makeType = [&](IROp op, std::initializer_list<IRInst*> operands)
+    { return builder.getType(op, UInt(operands.size()), operands.begin()); };
+    auto print = [](const char* label, IRInst* value)
+    {
+        StringBuilder text;
+        printDiagnosticArg(text, value);
+        auto slice = text.getUnownedSlice();
+        std::cout << label << '\t';
+        std::cout.write(slice.begin(), std::streamsize(slice.getLength()));
+        std::cout << '\n';
+    };
+
+    auto* vector = makeType(kIROp_VectorType, {floatType, two});
+    auto* operandType = makeType(kIROp_OptionalType, {vector});
+    auto* coop = makeType(kIROp_CoopMatrixType, {floatType, two, eight, eight, one});
+    auto* tensor = makeType(kIROp_TensorAddressingTensorViewType, {two, one, one, zero, padding});
+    auto* multisample = makeType(kIROp_SubpassInputType, {floatType, one});
+    auto* shape = builder.getType(kIROp_TextureShape2DType);
+    auto* texture =
+        makeType(kIROp_TextureType, {floatType, shape, one, one, eight, two, zero, one, zero});
+    auto* interfaceType = builder.createInterfaceType(0, nullptr);
+    auto* witness = builder.createWitnessTable(interfaceType, intType);
+    builder.addNameHintDecoration(witness, toSlice("Witness"));
+    auto* base = builder.emitGeneric();
+    builder.addNameHintDecoration(base, toSlice("Base"));
+    builder.setInsertInto(base);
+    builder.emitBlock();
+    builder.emitParam(builder.getTypeKind());
+    auto* intParam = builder.emitParam(intType);
+    builder.emitParam(witness->getDataType());
+    builder.addNameHintDecoration(intParam, toSlice("MS"));
+    auto* genericSubpass = makeType(kIROp_SubpassInputType, {floatType, intParam});
+    auto* genericTexture = makeType(
+        kIROp_TextureType,
+        {floatType, shape, intParam, one, eight, one, zero, zero, zero});
+    builder.emitReturn(genericSubpass);
+    builder.setInsertInto(root);
+    IRInst* specializationArgs[] = {intType, one, witness};
+    auto* specialize =
+        builder.emitSpecializeInst(builder.getTypeKind(), base, 3, specializationArgs);
+    auto* linked = builder.createFunc();
+    builder.addExportDecoration(linked, toSlice("_SLlinked"));
+    print("linked", linked);
+    builder.addNameHintDecoration(linked, toSlice("linked"));
+    print("named", linked);
+    print("wrapped", builder.getAttributedType(operandType, 0, nullptr));
+    print("coop", coop);
+    print("tensor", tensor);
+    print("subpass", multisample);
+    print("generic-subpass", genericSubpass);
+    print("texture", texture);
+    print("generic-texture", genericTexture);
+    print("specialization", specialize);
+    print("unnamed", builder.createParam(intType));
+    print("none", nullptr);
+
+    IRFunc* functions[7];
+    IRBlock* blocks[7];
+    for (unsigned index = 0; index < 7; ++index)
+    {
+        builder.setInsertInto(root);
+        functions[index] = builder.createFunc();
+        StringBuilder name;
+        name << "func" << index;
+        builder.addNameHintDecoration(functions[index], name.getUnownedSlice());
+        builder.setInsertInto(functions[index]);
+        blocks[index] = builder.emitBlock();
+    }
+    blocks[0]->sourceLoc = location(0);
+    builder.setInsertInto(blocks[0]);
+    auto* start = builder.emitReturn();
+    builder.setInsertInto(blocks[6]);
+    builder.emitCallInst(builder.getVoidType(), functions[0], 0, nullptr)->sourceLoc = location(7);
+    for (unsigned index = 1; index < 7; ++index)
+    {
+        builder.setInsertInto(blocks[index]);
+        builder.emitCallInst(builder.getVoidType(), functions[index - 1], 0, nullptr)->sourceLoc =
+            location(index);
+        builder.emitReturn();
+    }
+    std::cout << "position\t" << (getDiagnosticPos(start) == location(0)) << '\t'
+              << getDiagnosticPos(nullptr).isValid() << '\n';
+    DiagnosticSink sink(&sources, nullptr);
+    diagnoseCallStack(start, &sink);
+    auto notes = sink.outputBuffer.getUnownedSlice();
+    std::cout.write(notes.begin(), std::streamsize(notes.getLength()));
+    return 0;
+}
+
+static int exerciseAddressAliasing()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    builder.setInsertInto(module->getModuleInst());
+    auto* function = builder.createFunc();
+    auto* key = builder.createStructKey();
+    auto* integer = builder.getIntType();
+    auto* zero = builder.getIntValue(integer, 0);
+    auto* one = builder.getIntValue(integer, 1);
+    auto* two = builder.getIntValue(integer, 2);
+    IRInst* innerOperands[] = {integer, two};
+    auto* inner = builder.getType(kIROp_ArrayType, 2, innerOperands);
+    IRInst* outerOperands[] = {inner, two};
+    auto* outer = builder.getType(kIROp_ArrayType, 2, outerOperands);
+    auto* structure = builder.createStructType();
+    builder.createStructField(structure, key, outer);
+    builder.setInsertInto(function);
+    builder.emitBlock();
+    auto* variable = builder.emitVar(structure);
+    auto* field = builder.emitFieldAddress(variable, key);
+    auto* element = builder.emitElementAddress(field, zero);
+    auto* otherElement = builder.emitElementAddress(field, one);
+    auto* last = builder.emitElementAddress(element, one);
+    auto* samePrefix = builder.emitElementAddress(element, zero);
+    auto* otherPrefix = builder.emitElementAddress(otherElement, one);
+    auto* qualified = builder.getRateQualifiedType(builder.getConstExprRate(), last->getFullType());
+    last->setFullType(qualified);
+    std::cout << "alias\t" << canAddressesPotentiallyAlias(function, last, otherPrefix) << '\t'
+              << canAddressesPotentiallyAlias(function, last, samePrefix) << '\t'
+              << canAddressesPotentiallyAlias(function, last, field) << '\n';
+
+    List<IRInst*> keys;
+    keys.add(variable);
+    keys.add(nullptr);
+    List<IRInst*> types;
+    types.add(nullptr);
+    types.add(integer);
+    auto* root = getRootAddr(last, keys, &types);
+    std::cout << "chain\t" << (getRootAddr(last) == variable && root == variable) << '\t'
+              << (keys.getCount() == 5 && keys[0] == key && keys[1] == zero && keys[2] == one &&
+                  !keys[3] && keys[4] == variable)
+              << '\t'
+              << (types.getCount() == 5 && types[0] == field->getFullType() &&
+                  types[1] == element->getFullType() && types[2] == qualified &&
+                  types[3] == integer && !types[4])
+              << '\n';
+    return 0;
+}
+
+static int exerciseAddressEffects()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* voidType = builder.getVoidType();
+    auto* ptr = builder.getPtrType(integer);
+    auto* borrow = builder.getBorrowInParamType(integer, AddressSpace::Generic);
+    auto* global = builder.createGlobalVar(integer);
+    auto* opaque = builder.createFunc();
+    auto* observer = builder.createFunc();
+    auto* readNone = builder.createFunc();
+    auto* consumer = builder.createFunc();
+    auto* caller = builder.createFunc();
+    builder.addDecoration(observer, kIROp_NoSideEffectDecoration);
+    builder.addDecoration(readNone, kIROp_ReadNoneDecoration);
+    builder.addDecoration(consumer, kIROp_ReadNoneDecoration);
+    auto* textureShape = builder.getType(kIROp_TextureShape2DType);
+    auto* zero = builder.getIntValue(integer, 0);
+    auto* one = builder.getIntValue(integer, 1);
+    IRInst* textureArgs[] = {integer, textureShape, zero, zero, zero, one, zero, zero, zero};
+    auto* textureType = builder.getType(kIROp_TextureType, 9, textureArgs);
+    auto* texture = builder.createGlobalParam(textureType);
+    IRInst* coords[] = {zero, zero};
+    auto* coordType = builder.getVectorType(integer, 2);
+
+    builder.setInsertInto(caller);
+    auto* entry = builder.emitBlock();
+    auto* merge = builder.emitBlock();
+    builder.setInsertInto(entry);
+    auto* ordinaryParam = builder.emitParam(ptr);
+    auto* borrowParam = builder.emitParam(borrow);
+    auto* local = builder.emitVar(integer);
+    auto* other = builder.emitVar(integer);
+    auto* handles = builder.emitVar(textureType);
+    auto* unknownCall = builder.emitCallInst(voidType, opaque, 0, nullptr);
+    auto* observeCall = builder.emitCallInst(voidType, observer, 0, nullptr);
+    auto* noReadCall = builder.emitCallInst(voidType, readNone, 0, nullptr);
+    IRInst* args[] = {local};
+    auto* passAddress = builder.emitCallInst(voidType, consumer, 1, args);
+    auto* store = builder.emitStore(local, one);
+    auto* coord = builder.emitIntrinsicInst(coordType, kIROp_MakeVector, 2, coords);
+    auto intrinsic = [&](IRType* type, IROp op, std::initializer_list<IRInst*> operands)
+    { return builder.emitIntrinsicInst(type, op, UInt(operands.size()), operands.begin()); };
+    auto* imageSubscript = intrinsic(ptr, kIROp_ImageSubscript, {texture, coord, nullptr});
+    auto* imageStore = intrinsic(voidType, kIROp_ImageStore, {texture, coord, one});
+    auto* imageAtomic = intrinsic(integer, kIROp_AtomicAdd, {imageSubscript, one});
+    auto* fence = intrinsic(voidType, kIROp_MetalTextureFence, {texture});
+    auto* extension = intrinsic(
+        voidType,
+        kIROp_RequireTargetExtension,
+        {builder.getStringValue(toSlice("test"))});
+    IRInst* branchArgs[] = {borrowParam};
+    auto* branch = builder.emitBranch(merge, 1, branchArgs);
+    builder.setInsertInto(merge);
+    auto* phi = builder.emitParam(borrow);
+    auto* phiCall = builder.emitCallInst(voidType, opaque, 0, nullptr);
+    builder.emitReturn();
+
+    auto print = [&](const char* label, IRInst* inst, IRInst* address)
+    {
+        std::cout << label << '\t' << canInstHaveSideEffectAtAddress(caller, inst, address) << '\n';
+    };
+    auto printCall = [&](const char* label, IRCall* call, IRInst* address)
+    {
+        std::cout << label << '\t' << canInstHaveSideEffectAtAddress(caller, call, address) << '\t'
+                  << canCallAccessAddress(caller, call, address) << '\n';
+    };
+    printCall("local", unknownCall, local);
+    printCall("plain-param", unknownCall, ordinaryParam);
+    printCall("borrow-param", unknownCall, borrowParam);
+    printCall("phi", phiCall, phi);
+    printCall("global-read", observeCall, global);
+    printCall("global-read-none", noReadCall, global);
+    printCall("passed-local", passAddress, local);
+    printCall("distinct-local", passAddress, other);
+    print("store-same", store, local);
+    print("store-distinct", store, other);
+    print("branch", branch, borrowParam);
+    print("store-resource", imageStore, handles);
+    print("store-texel", imageStore, imageSubscript);
+    print("atomic-resource", imageAtomic, handles);
+    print("atomic-texel", imageAtomic, imageSubscript);
+    print("fence-resource", fence, handles);
+    print("fence-texel", fence, imageSubscript);
+    print("require-target", extension, local);
+    return 0;
+}
+
+static int exerciseIrUtilities()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    auto* root = module->getModuleInst();
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* zero = builder.getIntValue(integer, 0);
+    auto* one = builder.getIntValue(integer, 1);
+    auto* two = builder.getIntValue(integer, 2);
+    auto* firstKey = builder.createStructKey();
+    auto* secondKey = builder.createStructKey();
+    auto* absentKey = builder.createStructKey();
+    IRInst* requirements[] = {
+        builder.createInterfaceRequirementEntry(secondKey, two),
+        builder.createInterfaceRequirementEntry(firstKey, one)};
+    auto* interfaceType = builder.createInterfaceType(2, requirements);
+    auto* witness = builder.createWitnessTable(interfaceType, integer);
+    builder.createWitnessTableEntry(witness, firstKey, two);
+    builder.createWitnessTableEntry(witness, secondKey, zero);
+    auto* unitWitness = builder.createWitnessTable(builder.getVoidType(), integer);
+    std::cout << "witness\t" << (findInterfaceRequirement(interfaceType, firstKey) == one) << '\t'
+              << (findInterfaceRequirement(interfaceType, secondKey) == two) << '\t'
+              << (findInterfaceRequirement(interfaceType, absentKey) == nullptr) << '\t'
+              << (findWitnessTableEntry(witness, secondKey) == zero) << '\t'
+              << (findWitnessTableEntry(witness, absentKey) == nullptr) << '\t'
+              << (findWitnessTableEntry(unitWitness, absentKey) == builder.getVoidValue()) << '\n';
+
+    auto* function = builder.createFunc();
+    builder.addExportDecoration(function, toSlice("exported"));
+    builder.addNameHintDecoration(function, toSlice("hint"));
+    builder.addDecoration(function, kIROp_PublicDecoration);
+    builder.addDecoration(function, kIROp_KeepAliveDecoration);
+    removeLinkageDecorations(function);
+    std::cout << "linkage\t"
+              << (function->getFirstDecoration()->getOp() == kIROp_NameHintDecoration) << '\t'
+              << (function->getFirstDecoration()->getNextInst() == nullptr) << '\n';
+
+    builder.setInsertInto(function);
+    auto* entry = builder.emitBlock();
+    auto* coordType = builder.getVectorType(integer, 2);
+    IRInst* vectorArgs[] = {zero, zero};
+    auto* allZero = builder.emitIntrinsicInst(coordType, kIROp_MakeVector, 2, vectorArgs);
+    vectorArgs[0] = one;
+    auto* mixed = builder.emitIntrinsicInst(coordType, kIROp_MakeVector, 2, vectorArgs);
+    auto* negativeZero = builder.getFloatValue(builder.getFloatType(), -0.0);
+    std::cout << "numeric\t" << isZero(allZero) << '\t' << isZero(mixed) << '\t' << isOne(one)
+              << '\t' << isZero(negativeZero) << '\t'
+              << (getSwapSideComparisonOp(kIROp_Leq) == kIROp_Geq) << '\t'
+              << (getSwapSideComparisonOp(kIROp_Add) == kIROp_Nop) << '\n';
+
+    IRBlock* body = nullptr;
+    IRBlock* onBreak = nullptr;
+    auto* parameter = emitLoopBlocks(&builder, zero, two, body, onBreak);
+    const bool preservedInsertion = builder.getBlock() == entry;
+    auto* loop = as<IRLoop>(entry->getTerminator());
+    auto* head = loop->getTargetBlock();
+    auto* step = as<IRUnconditionalBranch>(loop->getContinueBlock()->getTerminator());
+    auto incoming = getPhiArgs(parameter);
+    std::cout << "loop\t" << preservedInsertion << '\t'
+              << (head->getFirstParam() == parameter &&
+                  body == as<IRIfElse>(head->getTerminator())->getTrueBlock())
+              << '\t' << (onBreak == loop->getBreakBlock()) << '\t'
+              << (incoming.getCount() == 2 && incoming[0] == step->getArg(0) && incoming[1] == zero)
+              << '\n';
+    removePhiArgs(parameter);
+    std::cout << "phi\t" << (loop->getArgCount() == 0 && step->getArgCount() == 0) << '\n';
+
+    builder.setInsertInto(root);
+    auto* nestedFunction = builder.createFunc();
+    builder.setInsertInto(nestedFunction);
+    auto* nestedEntry = builder.emitBlock();
+    auto* outerHead = builder.emitBlock();
+    auto* innerHead = builder.emitBlock();
+    auto* innerBreak = builder.emitBlock();
+    auto* outerBreak = builder.emitBlock();
+    builder.setInsertInto(nestedEntry);
+    auto* outerLoop = as<IRLoop>(builder.emitLoop(outerHead, outerBreak, outerHead));
+    builder.setInsertInto(outerHead);
+    auto* innerLoop = as<IRLoop>(builder.emitLoop(innerHead, innerBreak, innerHead));
+    builder.setInsertInto(innerHead);
+    builder.emitBranch(outerBreak);
+    builder.setInsertInto(innerBreak);
+    builder.emitUnreachable();
+    builder.setInsertInto(outerBreak);
+    builder.emitReturn();
+    bool hasOuterBreak = false;
+    auto innerRegion = collectBlocksInRegion(nestedFunction, innerLoop, &hasOuterBreak);
+    bool outerHasBreak = false;
+    auto outerRegion = collectBlocksInRegion(nestedFunction, outerLoop, &outerHasBreak);
+    std::cout << "regions\t" << hasOuterBreak << '\t'
+              << (innerRegion.getCount() == 1 && innerRegion[0] == innerHead) << '\t'
+              << outerHasBreak << '\t'
+              << (outerRegion.getCount() == 2 && outerRegion[0] == outerHead &&
+                  outerRegion[1] == innerHead)
+              << '\n';
+
+    builder.setInsertInto(root);
+    auto* asmFunction = builder.createFunc();
+    builder.setInsertInto(asmFunction);
+    auto* asmBlock = builder.emitBlock();
+    auto* var = builder.emitVar(integer);
+    auto* asmValue = builder.emitSPIRVAsm(builder.getVoidType());
+    builder.setInsertInto(asmValue);
+    auto* firstLoad = builder.emitLoad(var);
+    auto* operand = builder.emitSPIRVAsmOperandInst(firstLoad);
+    auto* secondLoad = builder.emitLoad(var);
+    List<IRInst*> asmOperands;
+    asmOperands.add(operand);
+    auto* instruction = builder.emitSPIRVAsmInst(zero, asmOperands);
+    hoistInstOutOfASMBlocks(asmBlock);
+    std::cout << "asm\t"
+              << (var->getNextInst() == firstLoad && firstLoad->getNextInst() == secondLoad) << '\t'
+              << (secondLoad->getNextInst() == asmValue) << '\t'
+              << (asmValue->getFirstChild() == operand && operand->getNextInst() == instruction &&
+                  instruction->getNextInst() == nullptr)
+              << '\n';
+
+    auto* half = builder.getType(kIROp_HalfType);
+    auto* byte = builder.getType(kIROp_UInt8Type);
+    auto* original = builder.getVectorType(half, 2);
+    auto* replaced = as<IRVectorType>(replaceVectorElementType(original, integer));
+    std::cout << "sampled\t" << (getSPIRVSampledElementType(original) == builder.getFloatType())
+              << '\t' << (getSPIRVSampledElementType(byte) == builder.getUIntType()) << '\t'
+              << (replaced && replaced->getElementType() == integer &&
+                  replaced->getElementCount() == two)
+              << '\n';
+    return 0;
+}
+
+static int exerciseResourceTypes()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    auto* root = module->getModuleInst();
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* voidType = builder.getVoidType();
+    auto* zero = builder.getIntValue(integer, 0);
+    auto* one = builder.getIntValue(integer, 1);
+    auto* two = builder.getIntValue(integer, 2);
+    auto type = [&](IROp op, std::initializer_list<IRInst*> operands)
+    { return builder.getType(op, UInt(operands.size()), operands.begin()); };
+    auto* empty = builder.createStructType();
+    auto* opaque = builder.createStructType();
+    builder.addTargetIntrinsicDecoration(opaque, CapabilitySet(), toSlice("NativeOpaque"));
+    auto* arrayOfEmpty = type(kIROp_ArrayType, {empty, two});
+    auto* packed = builder.createStructType();
+    builder.createStructField(packed, builder.createStructKey(), arrayOfEmpty);
+    std::cout << "empty\t" << isStructEmpty(empty) << '\t' << isEmptyType(empty) << '\t'
+              << isStructEmpty(opaque) << '\t' << isEmptyType(opaque) << '\t'
+              << isStructEmpty(packed) << '\t' << isEmptyType(packed) << '\t'
+              << isEmptyType(builder.getPtrType(empty)) << '\n';
+
+    auto* shape = builder.getType(kIROp_TextureShape2DType);
+    auto* texture =
+        type(kIROp_TextureType, {integer, shape, zero, zero, zero, one, zero, zero, zero});
+    auto* combined =
+        type(kIROp_TextureType, {integer, shape, zero, zero, zero, one, zero, one, zero});
+    auto* wrappedTexture = builder.getAttributedType(texture, 0, nullptr);
+    auto* wrappedArray = builder.getRateQualifiedType(
+        builder.getConstExprRate(),
+        type(kIROp_ArrayType, {wrappedTexture, two}));
+    auto* unbounded = type(kIROp_UnsizedArrayType, {texture});
+    auto* append = type(kIROp_HLSLAppendStructuredBufferType, {integer});
+    auto* unsizedBuffer = builder.getType(kIROp_HLSLUnsizedRWByteAddressBufferType);
+    auto supported = [](IRInst* type)
+    { return isResourceValueOrArrayTypeSupportedForPerInvocationReplacement(type); };
+    std::cout << "resources\t" << isSingleResourceValueType(wrappedTexture) << '\t'
+              << isSingleResourceValueType(wrappedArray) << '\t' << supported(wrappedArray) << '\t'
+              << supported(combined) << '\t' << supported(unbounded) << '\t' << supported(append)
+              << '\t' << isUnsizedBufferType(unsizedBuffer) << '\t' << supported(unsizedBuffer)
+              << '\n';
+
+    auto* global = builder.createGlobalVar(wrappedTexture);
+    global->setFullType(builder.getAttributedType(global->getFullType(), 0, nullptr));
+    const bool unmarked = isResourceGlobalCandidateForPerInvocationReplacement(global);
+    builder.addDecoration(global, kIROp_FileOrNamespaceScopeMutableVarDecoration);
+    const bool marked = isResourceGlobalCandidateForPerInvocationReplacement(global);
+    const bool keepsPointee = getGlobalVarValueType(global) == wrappedTexture;
+    global->setFullType(
+        builder.getRateQualifiedType(builder.getConstExprRate(), global->getFullType()));
+    std::cout << "global\t" << unmarked << '\t' << marked << '\t' << keepsPointee << '\t'
+              << isResourceGlobalCandidateForPerInvocationReplacement(global) << '\n';
+
+    auto* function = builder.createFunc();
+    const bool unmarkedFunction = isShaderOrCudaKernelEntryPoint(function);
+    builder.addDecoration(function, kIROp_CudaKernelDecoration);
+    builder.setInsertInto(function);
+    builder.emitBlock();
+    auto* ptr = builder.getPtrType(integer);
+    auto* outType = type(kIROp_OutParamType, {integer});
+    auto* refType =
+        builder.getRefParamType(integer, AccessQualifier::Read, AddressSpace::GroupShared);
+    auto* wrappedRefType = builder.getAttributedType(refType, 0, nullptr);
+    IRType* parameterTypes[] = {outType, wrappedRefType};
+    auto* signature = builder.getFuncType(2, parameterTypes, voidType);
+    auto* indirect = builder.emitParam(signature);
+    auto* variable = builder.emitVar(integer);
+    IRInst* args[] = {variable, variable};
+    auto* call = builder.emitCallInst(voidType, indirect, 2, args);
+    auto [info, valueType] = splitParameterDirectionAndType(wrappedRefType);
+    std::cout << "call\t"
+              << (findCallArgumentParameterType(call, call->getOperandUse(0)) == nullptr) << '\t'
+              << (findCallArgumentParameterType(call, call->getOperandUse(1)) == outType) << '\t'
+              << (findCallArgumentParameterType(call, call->getOperandUse(2)) == refType) << '\t'
+              << (info.kind == ParameterDirectionInfo::Kind::Ref && valueType == integer) << '\t'
+              << (fromDirectionAndType(&builder, info, valueType) == refType) << '\n';
+
+    auto emit = [&](IRType* type, IROp op, std::initializer_list<IRInst*> operands)
+    { return builder.emitIntrinsicInst(type, op, UInt(operands.size()), operands.begin()); };
+    auto* projection = emit(ptr, kIROp_GetOffsetPtr, {variable, zero});
+    auto* pointerCast = emit(ptr, kIROp_PtrCast, {projection});
+    auto* valueCast = emit(integer, kIROp_BitCast, {projection});
+    auto* query = emit(builder.getBoolType(), kIROp_IsInt, {variable});
+    auto* store = builder.emitStore(variable, one);
+    auto* constantBuffer =
+        type(kIROp_ConstantBufferType, {integer, builder.getDefaultBufferLayoutType()});
+    auto* ordinaryBuffer = builder.createGlobalParam(constantBuffer);
+    auto* sbt = emit(constantBuffer, kIROp_GetOptiXSbtDataPtr, {});
+    auto* forwardedSbt = emit(constantBuffer, kIROp_BitCast, {sbt});
+    auto* layout = builder.getDefaultBufferLayoutType();
+    auto* read = builder.getPoison(
+        builder.getPtrType(integer, AccessQualifier::Read, AddressSpace::Generic, layout));
+    auto* immutable = builder.getPoison(
+        builder.getPtrType(integer, AccessQualifier::Immutable, AddressSpace::Generic, layout));
+    auto* uniform = builder.getPoison(builder.getPtrType(integer, AddressSpace::Uniform));
+    auto* textureHandle = type(kIROp_DescriptorHandleType, {wrappedTexture});
+    auto* bufferHandle = type(kIROp_DescriptorHandleType, {unsizedBuffer});
+    auto* node = type(kIROp_NodeOutputType, {packed});
+    auto* emptyNode = builder.getType(kIROp_EmptyNodeOutputType);
+    auto* assembly = builder.emitGenericAsm(toSlice("target text"));
+    std::cout << "storage\t" << isAddressInst(projection) << '\t'
+              << doesUserResultTransferStorageAccessFromUse(projection->getOperandUse(0)) << '\t'
+              << doesUserResultTransferStorageAccessFromUse(projection->getOperandUse(1)) << '\t'
+              << doesUserResultTransferStorageAccessFromUse(pointerCast->getOperandUse(0)) << '\t'
+              << doesUserResultTransferStorageAccessFromUse(valueCast->getOperandUse(0)) << '\t'
+              << doesUserResultTransferStorageAccessFromUse(store->getOperandUse(0)) << '\n';
+    std::cout << "classifiers\t" << doesInstOnlyDependOnOperandTypes(query) << '\t'
+              << doesInstOnlyDependOnOperandTypes(store) << '\t' << unmarkedFunction << '\t'
+              << isShaderOrCudaKernelEntryPoint(function) << '\t'
+              << (assembly && hasGenericAssemblyImplementation(function)) << '\t'
+              << (getTypeStyle(kIROp_CharType) == kIROp_Invalid) << '\t'
+              << (getTypeStyle(BaseType::Char) == kIROp_IntType) << '\n';
+    std::cout << "immutability\t" << isPointerToImmutableLocation(ordinaryBuffer) << '\t'
+              << isPointerToImmutableLocation(forwardedSbt) << '\t'
+              << (peelAddressForwardingOps(forwardedSbt) == sbt) << '\t'
+              << isPointerToImmutableLocation(read) << '\t'
+              << isPointerToImmutableLocation(immutable) << '\t'
+              << isPointerToImmutableLocation(uniform) << '\n';
+    std::cout << "target-classes\t" << isDescriptorHandleRepresentedAsUInt64(textureHandle, false)
+              << '\t' << isDescriptorHandleRepresentedAsUInt64(textureHandle, true) << '\t'
+              << isDescriptorHandleRepresentedAsUInt64(bufferHandle, true) << '\t'
+              << isWorkGraphRecordType(node) << '\t'
+              << (getWorkGraphRecordElementType(node) == packed) << '\t'
+              << isWorkGraphRecordType(emptyNode) << '\t'
+              << (getWorkGraphRecordElementType(emptyNode) == nullptr) << '\t'
+              << isImageSamplerOrAccelerationStructureType(texture) << '\t'
+              << doesOpReadResourceContents(kIROp_ImageGatherOffset) << '\t'
+              << doesOpProduceResourceContentAddress(kIROp_ImageSubscript) << '\n';
+    return 0;
+}
+
+static int exerciseIrCloning()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    auto* root = module->getModuleInst();
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* floating = builder.getFloatType();
+    auto* one = builder.getIntValue(integer, 1);
+    auto* zero = builder.getIntValue(integer, 0);
+    auto* name = builder.getStringValue(toSlice("cloneFixture"));
+    auto* source = builder.emitDebugSource(toSlice("clone.slang"), toSlice("// fixture"), false);
+    auto* debugType = builder.getFuncType(0, nullptr, builder.getVoidType());
+    auto* debugFunction = builder.emitDebugFunction(name, one, zero, source, debugType);
+    auto* lexicalScope = builder.emitDebugLexicalBlock(source, one, zero, debugFunction);
+    auto* nestedScope = builder.emitDebugLexicalBlock(source, one, one, lexicalScope);
+    auto* function = builder.createFunc();
+    function->setFullType(debugType);
+    builder.addDecoration(function, kIROp_DebugFuncDecoration, debugFunction);
+    builder.addNameHintDecoration(function, name);
+    builder.setInsertInto(function);
+    auto* entry = builder.emitBlock();
+    auto* exit = builder.emitBlock();
+    builder.setInsertInto(entry);
+    auto* extent = builder.emitParam(integer);
+    auto* parameter = builder.emitParam(nullptr);
+    IRInst* arrayOperands[] = {integer, extent};
+    auto* array = builder.getType(kIROp_ArrayType, 2, arrayOperands);
+    parameter->setFullType(array);
+    parameter->sourceLoc = SourceLoc::fromRaw(71);
+    builder.emitDebugScope(nestedScope, nullptr);
+    IRInst* branchOperands[] = {parameter};
+    builder.emitBranch(exit, 1, branchOperands)->sourceLoc = SourceLoc::fromRaw(72);
+    builder.setInsertInto(exit);
+    builder.emitParam(array);
+    builder.emitReturn();
+
+    builder.setInsertInto(root);
+    IRCloneEnv local;
+    auto* firstClone = as<IRFunc>(cloneInst(&local, &builder, function));
+    auto* newEntry = firstClone->getFirstBlock();
+    auto* newExit = firstClone->getLastBlock();
+    auto* newExtent = newEntry->getFirstParam();
+    auto* newParam = newExtent->getNextParam();
+    auto* newArray = as<IRArrayType>(newParam->getFullType());
+    auto* newBranch = as<IRUnconditionalBranch>(newEntry->getTerminator());
+    std::cout << "flow\t" << (firstClone != function && lookUp(&local, function) == firstClone)
+              << '\t' << (lookUp(&local, entry) == nullptr && lookUp(&local, extent) == nullptr)
+              << '\t' << (newArray != array && newArray->getElementCount() == newExtent) << '\t'
+              << (newBranch->getTargetBlock() == newExit && newBranch->getArg(0) == newParam)
+              << '\t' << (newParam->sourceLoc.getRaw() == 71 && newBranch->sourceLoc.getRaw() == 72)
+              << '\t' << (cloneInst(&local, &builder, function) == firstClone) << '\n';
+    auto* newDebug = firstClone->findDecoration<IRDebugFuncDecoration>()->getDebugFunc();
+    IRInst* scopeMarker = nullptr;
+    for (auto* child : newEntry->getChildren())
+    {
+        if (child->getOp() == kIROp_DebugScope)
+        {
+            scopeMarker = child;
+            break;
+        }
+    }
+    if (!scopeMarker)
+        return 1;
+    auto* newNested = scopeMarker->getOperand(0);
+    auto* newLexical = newNested->getOperand(3);
+    std::cout << "debug\t" << (newDebug != debugFunction && newDebug->getParent() == root) << '\t'
+              << (newNested != nestedScope && newLexical != lexicalScope) << '\t'
+              << (newLexical->getOperand(3) == newDebug) << '\t'
+              << (lookUp(&local, nestedScope) == nullptr) << '\n';
+
+    IRCloneEnv shared;
+    shared.squashChildrenMapping = true;
+    shared.mapOldValToNew.add(extent, one);
+    auto* secondClone = as<IRFunc>(cloneInst(&shared, &builder, function));
+    auto* keptParam = secondClone->getFirstBlock()->getFirstParam();
+    auto* remappedArray = as<IRArrayType>(keptParam->getFullType());
+    std::cout << "squash\t" << (keptParam->getNextParam() == nullptr) << '\t'
+              << (lookUp(&shared, entry) == secondClone->getFirstBlock()) << '\t'
+              << (lookUp(&shared, parameter) == keptParam && lookUp(&shared, extent) == one) << '\t'
+              << (remappedArray->getElementCount() == one) << '\t'
+              << (lookUp(&shared, lexicalScope) != lexicalScope &&
+                  lookUp(&shared, lexicalScope) != nullptr)
+              << '\n';
+
+    auto* generic = builder.emitGeneric();
+    builder.addExportDecoration(generic, toSlice("_SLgeneric"));
+    builder.setInsertInto(generic);
+    builder.emitBlock();
+    builder.emitReturn(builder.emitParam(builder.getTypeKind()));
+    builder.setInsertInto(root);
+    IRInst* specArgs[] = {integer, one};
+    auto* specialization = builder.emitSpecializeInst(builder.getTypeKind(), generic, 2, specArgs);
+    builder.addImportDecoration(specialization, toSlice("old-name"));
+    IRCloneEnv specialized;
+    specialized.mapOldValToNew.add(integer, floating);
+    auto* specClone = cloneInst(&specialized, &builder, specialization);
+    auto* specLinkage = specClone->findDecoration<IRLinkageDecoration>();
+    auto symbol = specLinkage->getMangledName();
+    std::cout << "specialized\t" << (specLinkage->getOp() == kIROp_ImportDecoration) << '\t';
+    std::cout.write(symbol.begin(), std::streamsize(symbol.getLength()));
+    std::cout << '\n';
+
+    auto* interfaceType = builder.createInterfaceType(0, nullptr);
+    auto* oldTable = builder.createWitnessTable(interfaceType, integer);
+    auto* canonical = builder.createWitnessTable(interfaceType, floating);
+    auto* oldKey = builder.createStructKey();
+    auto* newKey = builder.createStructKey();
+    builder.createWitnessTableEntry(oldTable, oldKey, integer);
+    builder.createWitnessTableEntry(canonical, newKey, floating);
+    IRCloneEnv dedup;
+    dedup.mapOldValToNew.add(integer, floating);
+    auto* returned = cloneInst(&dedup, &builder, oldTable);
+    std::cout << "canonical\t" << (returned == canonical) << '\t'
+              << (findWitnessTableEntry(canonical, oldKey) == nullptr) << '\t'
+              << (findWitnessTableEntry(canonical, newKey) == floating) << '\n';
+
+    auto* originalPtr = builder.getPtrType(integer);
+    auto* mappedPtr = builder.getPtrType(floating);
+    auto* originalLiteral =
+        builder.getPtrValue(originalPtr, reinterpret_cast<void*>(uintptr_t(0x1234)));
+    auto* existingLiteral =
+        builder.getPtrValue(mappedPtr, reinterpret_cast<void*>(uintptr_t(0x1234)));
+    originalLiteral->sourceLoc = SourceLoc::fromRaw(71);
+    existingLiteral->sourceLoc = SourceLoc::fromRaw(72);
+    IRCloneEnv ptrEnv;
+    ptrEnv.mapOldValToNew.add(originalPtr, mappedPtr);
+    auto* ptrClone = cloneInst(&ptrEnv, &builder, originalLiteral);
+    std::cout << "pointer\t" << (ptrClone == existingLiteral) << '\t'
+              << (ptrClone->getFullType() == mappedPtr) << '\t'
+              << (ptrClone->sourceLoc.getRaw() == 72) << '\n';
+
+    auto* argument = builder.createStructType();
+    builder.addExportDecoration(argument, toSlice("_SLargument"));
+    IRInst* sourceArgs[] = {integer};
+    auto* unlinked = builder.emitSpecializeInst(builder.getTypeKind(), generic, 1, sourceArgs);
+    IRCloneEnv linkedEnv;
+    linkedEnv.mapOldValToNew.add(integer, argument);
+    auto* linked = cloneInst(&linkedEnv, &builder, unlinked);
+    auto* exported = linked->findDecoration<IRExportDecoration>();
+    auto exportName = exported->getMangledName();
+    std::cout << "export\t";
+    std::cout.write(exportName.begin(), std::streamsize(exportName.getLength()));
+    std::cout << '\n';
+    IRCloneEnv ordered;
+    ordered.mapOldValToNew.add(integer, nullptr);
+    ordered.mapOldValToNew.add(floating, integer);
+    ordered.mapOldValToNew.add(argument, argument);
+    ordered.mapOldValToNew.remove(integer);
+    auto iter = ordered.mapOldValToNew.begin();
+    std::cout << "binding-order\t" << (iter->first == argument) << '\t'
+              << ((++iter)->first == floating) << '\n';
+    return 0;
+}
+
+static int exerciseGenericMigration()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    auto* root = module->getModuleInst();
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* one = builder.getIntValue(integer, 1);
+    auto* src = builder.emitGeneric();
+    builder.setInsertInto(src);
+    auto* first = builder.emitBlock();
+    auto* a = builder.emitParam(integer);
+    auto* sum = builder.emitAdd(integer, a, one);
+    auto* diff = builder.emitSub(integer, sum, one);
+    builder.emitReturn(diff);
+
+    builder.setInsertInto(root);
+    auto* dst = builder.emitGeneric();
+    builder.setInsertInto(dst);
+    auto* second = builder.emitBlock();
+    auto* b = builder.emitParam(integer);
+    auto* earlier = builder.emitAdd(integer, b, one);
+    auto* duplicate = builder.emitAdd(integer, b, one);
+    auto* stop = builder.emitSub(integer, earlier, one);
+    builder.emitReturn(stop);
+    builder.setInsertBefore(stop);
+
+    GenericChildrenMigrationContext migration;
+    migration.init(src, dst, stop);
+    auto* env = migration.getCloneEnv();
+    std::cout << "seed\t" << (lookUp(env, src) == dst) << '\t' << (lookUp(env, first) == second)
+              << '\t' << (migration.cloneInst(&builder, a) == b) << '\t'
+              << (migration.cloneInst(&builder, one) == one) << '\n';
+    auto* copiedSum = migration.cloneInst(&builder, sum);
+    auto* copiedDiff = migration.cloneInst(&builder, diff);
+    std::cout << "migrate\t" << (copiedSum == earlier) << '\t' << (lookUp(env, sum) == earlier)
+              << '\t' << (copiedDiff != stop && copiedDiff->getNextInst() == stop) << '\t'
+              << (copiedDiff->getOperand(0) == earlier) << '\t'
+              << (migration.cloneInst(&builder, diff) == copiedDiff) << '\n';
+
+    auto* indirect = builder.emitSub(integer, duplicate, one);
+    auto* initial = migration.deduplicate(indirect);
+    auto* repeated = migration.deduplicate(indirect);
+    std::cout << "recursive\t" << (initial == indirect) << '\t'
+              << (indirect->getOperand(0) == earlier) << '\t' << (repeated == copiedDiff) << '\t'
+              << (migration.deduplicate(nullptr) == nullptr) << '\n';
+
+    builder.setInsertInto(root);
+    auto* source =
+        builder.emitDebugSource(toSlice("migration.slang"), toSlice("// fixture"), false);
+    auto* original = builder.createFunc();
+    auto* target = builder.createFunc();
+    auto* name = builder.getStringValue(toSlice("original"));
+    builder.addNameHintDecoration(original, name);
+    builder.addNameHintDecoration(original, toSlice("later"));
+    builder.addImportDecoration(original, toSlice("_SLoriginal"));
+    builder.addDebugLocationDecoration(original, source, 7, 3);
+    builder.addDecoration(original, kIROp_KeepAliveDecoration);
+    copyNameHintAndDebugDecorations(target, original);
+    auto* debug = target->getFirstDecoration();
+    auto* linkage = debug->getNextDecoration();
+    auto* hint = linkage->getNextDecoration();
+    std::cout << "decorations\t"
+              << (debug->getOp() == kIROp_DebugLocationDecoration && debug->getOperand(0) == source)
+              << '\t' << (linkage->getOp() == kIROp_ImportDecoration) << '\t'
+              << (hint->getOp() == kIROp_NameHintDecoration && hint->getOperand(0) == name) << '\t'
+              << (!hint->getNextDecoration() &&
+                  debug != original->findDecoration<IRDebugLocationDecoration>())
+              << '\n';
+    builder.setInsertInto(original);
+    auto* body = builder.emitBlock();
+    builder.emitReturn();
+    auto* head = original->getFirstDecoration();
+    moveInstChildren(target, original);
+    std::cout << "move\t" << (!original->getFirstDecorationOrChild()) << '\t'
+              << (target->getFirstDecoration() == head) << '\t'
+              << (target->getFirstBlock() == body && body->getParent() == target) << '\n';
+    return 0;
+}
+
+static int exerciseDeadCode()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    auto* root = module->getModuleInst();
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* one = builder.getIntValue(integer, 1);
+    auto* f = builder.createFunc();
+    builder.addDecoration(f, kIROp_KeepAliveDecoration);
+    auto* dead = builder.createFunc();
+    auto* weak = builder.getWeakUse(dead);
+    builder.addDecoration(weak, kIROp_KeepAliveDecoration);
+    builder.addAnnotation(dead, AnnotationKind::ForwardDerivative, f);
+    auto* exported = builder.createFunc();
+    builder.addExportDecoration(exported, toSlice("_SLexported"));
+    auto* imported = builder.createFunc();
+    builder.addImportDecoration(imported, toSlice("_SLimported"));
+    auto* global = builder.createGlobalParam(integer);
+    builder.setInsertInto(f);
+    auto* entry = builder.emitBlock();
+    auto* merge = builder.emitBlock();
+    auto* other = builder.emitBlock();
+    auto* unreachableExit = builder.emitBlock();
+    builder.setInsertInto(other);
+    auto* carried = builder.emitAdd(integer, one, one);
+    auto* unusedAddress = builder.emitVar(integer);
+    builder.emitBranch(unreachableExit);
+    builder.setInsertInto(unreachableExit);
+    builder.emitReturn(carried);
+    builder.setInsertInto(entry);
+    auto* a = builder.emitParam(integer);
+    auto* unused = builder.emitAdd(integer, a, one);
+    auto* checkpoint = builder.emitReportCheckpointStore(integer, f, unusedAddress);
+    IRInst* args[] = {unused, a};
+    auto* branch = as<IRUnconditionalBranch>(builder.emitBranch(merge, 2, args));
+    builder.setInsertInto(merge);
+    auto* ignored = builder.emitParam(integer);
+    auto* kept = builder.emitParam(integer);
+    builder.emitReturn(kept);
+    unused->scratchData = 2;
+    other->scratchData = 1;
+    IRDeadCodeEliminationOptions opts;
+    opts.keepExportsAlive = true;
+    opts.keepGlobalParamsAlive = false;
+    auto changed = eliminateDeadCode(module.Ptr(), opts);
+    std::cout << "phi\t" << changed << '\t' << (!unused->getParent() && !ignored->getParent())
+              << '\t' << (branch->getArgCount() == 1 && branch->getArg(0) == a) << '\t'
+              << (entry->getFirstParam() == a && merge->getFirstParam() == kept) << '\t'
+              << (!other->getParent() && !unreachableExit->getParent() && !carried->getParent() &&
+                  f->scratchData == 2)
+              << '\n';
+    std::cout << "detached\t" << (checkpoint->getOperand(2) == unusedAddress) << '\t'
+              << (!unusedAddress->getParent() && !unusedAddress->getFullType()) << '\n';
+    bool annotation = false;
+    for (auto inst : module->getGlobalInsts())
+        annotation |= inst->getOp() == kIROp_Annotation;
+    std::cout << "roots\t" << (exported->getParent() == root && !imported->getParent()) << '\t'
+              << (!global->getParent()) << '\t' << (!dead->getParent() && !annotation) << '\t'
+              << (weak->getOperand(0) == getUnitPoisonVal(&builder)) << '\t'
+              << (!eliminateDeadCode(module.Ptr(), opts)) << '\n';
+
+    builder.setInsertInto(root);
+    auto* type = builder.createStructType();
+    builder.addDecoration(type, kIROp_OptimizableTypeDecoration);
+    auto* key0 = builder.createStructKey();
+    auto* key1 = builder.createStructKey();
+    auto* key2 = builder.createStructKey();
+    auto* key3 = builder.createStructKey();
+    auto* field0 = builder.createStructField(type, key0, integer);
+    auto* field1 = builder.createStructField(type, key1, integer);
+    auto* field2 = builder.createStructField(type, key2, integer);
+    auto* field3 = builder.createStructField(type, key3, integer);
+    auto* body = builder.createFunc();
+    builder.setInsertInto(body);
+    builder.emitBlock();
+    auto* left = builder.emitParam(integer);
+    auto* right = builder.emitParam(integer);
+    auto* variable = builder.emitVar(type);
+    auto* store = builder.emitStore(builder.emitFieldAddress(variable, key0), left);
+    auto* load = builder.emitLoad(builder.emitFieldAddress(variable, key3));
+    IRInst* values[] = {left, right, left, load};
+    auto* initial = builder.emitMakeStruct(type, 4, values);
+    auto* extract = builder.emitFieldExtract(initial, key1);
+    builder.emitReturn(extract);
+    auto trimmed = trimOptimizableTypes(module.Ptr());
+    auto* reduced = extract->getOperand(0);
+    std::cout << "trim\t" << (trimmed && !trimOptimizableTypes(module.Ptr())) << '\t'
+              << (!field0->getParent() && !field2->getParent() && !store->getParent()) << '\t'
+              << (type->getFirstChild() == field1 && field1->getNextInst() == field3) << '\t'
+              << (reduced != initial && reduced->getOperandCount() == 2) << '\t'
+              << (reduced->getOperand(0) == right && reduced->getOperand(1) == load) << '\n';
+
+    builder.setInsertInto(root);
+    auto* gen = builder.emitGeneric();
+    builder.setInsertInto(gen);
+    auto* block = builder.emitBlock();
+    auto* param = builder.emitParam(integer);
+    auto* literal = builder.getIntValue(integer, 42);
+    auto* before = builder.emitMul(integer, param, literal);
+    auto* value = builder.emitAdd(integer, param, literal);
+    auto* after = builder.emitSub(integer, value, literal);
+    builder.emitReturn(after);
+    IRInst* specialized = nullptr;
+    auto* hoisted = as<IRGeneric>(hoistValueFromGeneric(builder, value, specialized, true));
+    auto* ret = findGenericReturnVal(hoisted);
+    auto* newParam = hoisted->getFirstBlock()->getFirstParam();
+    std::cout << "hoist\t"
+              << (hoisted->getNextInst() == gen && hoisted->getFullType() == builder.getTypeKind())
+              << '\t'
+              << (ret->getOp() == kIROp_Add && ret->getOperand(0) == newParam && newParam != param)
+              << '\t' << (newParam->getNextInst() == ret && before->getParent() == block) << '\t'
+              << (specialized->getOperand(0) == hoisted && specialized->getOperand(1) == param)
+              << '\t' << (after->getOperand(0) == specialized && !value->getParent()) << '\n';
+    builder.setInsertInto(root);
+    auto* functionGeneric = builder.emitGeneric();
+    builder.setInsertInto(functionGeneric);
+    auto* genericEntry = builder.emitBlock();
+    auto* typeParam = (IRType*)builder.emitParam(builder.getTypeKind());
+    IRType* functionArgs[] = {typeParam};
+    auto* signature = builder.getFuncType(1, functionArgs, typeParam);
+    auto* nested = builder.createFunc();
+    nested->setFullType(signature);
+    builder.setInsertInto(nested);
+    builder.emitBlock();
+    auto* argument = builder.emitParam(typeParam);
+    builder.emitReturn(argument);
+    builder.setInsertInto(genericEntry);
+    builder.emitReturn(nested);
+    IRInst* untouched = nullptr;
+    auto* lifted = as<IRGeneric>(hoistValueFromGeneric(builder, nested, untouched));
+    auto* signatureGeneric = as<IRGeneric>(lifted->getFullType());
+    auto* liftedFunction = findGenericReturnVal(lifted);
+    auto* signatureResult = findGenericReturnVal(signatureGeneric);
+    std::cout << "signature\t"
+              << (untouched == nullptr && findGenericReturnVal(functionGeneric) == nested) << '\t'
+              << (signatureResult->getOp() == kIROp_FuncType &&
+                  liftedFunction->getFullType() != signatureResult)
+              << '\t'
+              << (findOuterGeneric(liftedFunction->getFullType()) == lifted &&
+                  findOuterGeneric(signatureResult) == signatureGeneric)
+              << '\n';
+    builder.setInsertInto(root);
+    auto* copiedEntry = as<IRFunc>(liftedFunction)->getFirstBlock();
+    auto* copiedArg = copiedEntry->getFirstParam();
+    std::cout << "identity\t"
+              << (copiedArg != argument &&
+                  (IRInst*)copiedArg->getFullType() == lifted->getFirstBlock()->getFirstParam())
+              << '\t' << (copiedEntry->getTerminator()->getOperand(0) == copiedArg) << '\n';
+    auto* untypedGeneric = builder.emitGeneric();
+    builder.setInsertInto(untypedGeneric);
+    builder.emitBlock();
+    auto* untyped = builder.createFunc();
+    builder.emitReturn(untyped);
+    auto* newGeneric = hoistValueFromGeneric(builder, untyped, untouched);
+    std::cout << "untyped\t" << (newGeneric != untyped && !newGeneric->getFullType()) << '\n';
+    return 0;
+}
+
+static int exerciseThreadGroups()
+{
+    Session session;
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file =
+        sources.createSourceFileWithString(PathInfo::makeFromString("groups.slang"), "a\nb\nc\n");
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto location = [&](unsigned index)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + 2 * index); };
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    builder.setInsertInto(module->getModuleInst());
+    auto* integer = builder.getIntType();
+    auto* one = builder.getIntValue(integer, 1);
+    auto* two = builder.getIntValue(integer, 2);
+    auto* specType = ensureSpecConstRate(&builder, integer);
+    auto* param = builder.createGlobalParam(specType);
+    auto* missing = builder.createGlobalParam(specType);
+    builder.addDefaultValueDecoration(param, one);
+    auto* even = builder.createGlobalParam(specType);
+    builder.addDefaultValueDecoration(even, two);
+    auto* plain = builder.createFunc();
+    auto* literal = builder.createFunc();
+    builder.addNumThreadsDecoration(literal, two, one, one);
+    auto* specialized = builder.createFunc();
+    auto* threads = cast<IRNumThreadsDecoration>(
+        builder.addNumThreadsDecoration(specialized, even, param, missing));
+    auto* valid =
+        cast<IRNumThreadsDecoration>(builder.addNumThreadsDecoration(plain, even, even, missing));
+    std::cout << "modes\t" << int(inferDerivativeGroupMode(builder.createFunc())) << '\t'
+              << int(inferDerivativeGroupMode(literal)) << '\t'
+              << int(inferDerivativeGroupMode(specialized));
+    builder.addDecoration(literal, kIROp_DerivativeGroupQuadDecoration);
+    builder.addDecoration(specialized, kIROp_DerivativeGroupLinearDecoration);
+    std::cout << '\t' << int(inferDerivativeGroupMode(literal)) << '\t'
+              << int(inferDerivativeGroupMode(specialized)) << '\n';
+    auto* constType = builder.getRateQualifiedType(builder.getConstExprRate(), integer);
+    auto* runtime = builder.createGlobalParam(integer);
+    IRInst* mixed[] = {param, runtime};
+    IRInst* fixed[] = {param, two};
+    auto* sum = builder.emitAdd(integer, param, two);
+    std::cout
+        << "rates\t" << (maybeAddRateType(&builder, specType, constType) == constType) << '\t'
+        << (maybeAddRateType(&builder, specType, integer) == specType) << '\t'
+        << (ensureSpecConstRate(&builder, constType) == specType) << '\t'
+        << shouldHaveSpecConstRate(kIROp_Add, integer, 2, mixed) << '\t'
+        << shouldHaveSpecConstRate(kIROp_Add, integer, 2, fixed) << '\t'
+        << canOperationBeSpecConst(kIROp_Eql, builder.getBoolType(), nullptr, sum->getOperands())
+        << '\t' << isSpecConstRateType(sum->getFullType()) << '\n';
+    IRTypeLayout::Builder typeBuilder(&builder);
+    IRVarLayout::Builder layout(&builder, typeBuilder.build());
+    layout.findOrAddResourceInfo(LayoutResourceKind::SpecializationConstant)->offset =
+        LayoutOffset(17);
+    builder.addLayoutDecoration(param, layout.build());
+    std::cout << "ids\t" << getSpecializationConstantId(param) << '\t'
+              << getSpecializationConstantId(missing) << '\n';
+    auto* vector = builder.getVectorType(integer, two);
+    IRInst* shape[] = {integer, one, two, one};
+    auto* matrix = builder.getType(kIROp_MatrixType, 4, shape);
+    auto* structure = builder.createStructType();
+    auto* key = builder.createStructKey();
+    builder.createStructField(structure, key, matrix);
+    std::cout << "shape\t" << getIRVectorElementSize(vector) << '\t'
+              << getIRVectorElementSize(matrix) << '\t' << (getIRVectorBaseType(vector) == integer)
+              << '\t' << (getElementType(builder, matrix) == vector) << '\t'
+              << (getFieldType(structure, key) == matrix) << '\t'
+              << (getFieldType(structure, builder.createStructKey()) == nullptr) << '\t'
+              << (getUnsignedTypeFromSignedType(&builder, vector) ==
+                  builder.getVectorType(builder.getUIntType(), two))
+              << '\n';
+    DiagnosticSink sink(&sources, nullptr);
+    verifyComputeDerivativeGroupModifiers(&sink, location(0), true, true, nullptr);
+    verifyComputeDerivativeGroupModifiers(&sink, location(0), true, false, valid);
+    verifyComputeDerivativeGroupModifiers(&sink, location(0), false, true, valid);
+    verifyComputeDerivativeGroupModifiers(&sink, location(1), true, true, threads);
+    verifyComputeDerivativeGroupModifiers(&sink, location(2), false, true, threads);
+    std::cout << "errors\t" << sink.getErrorCount() << '\n';
+    auto diagnostics = sink.outputBuffer.getUnownedSlice();
+    std::cout.write(diagnostics.begin(), std::streamsize(diagnostics.getLength()));
+    return 0;
+}
+
+static int exerciseDefUse()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto* linkage = session->getBuiltinLinkage();
+    RefPtr<Module> program = new Module(linkage);
+    for (auto target : {CodeGenTarget::SPIRV, CodeGenTarget::CPPSource})
+    {
+        TargetRequest request(linkage, target);
+        TargetProgram targetProgram(program, &request);
+        auto module = IRModule::create(session);
+        IRBuilder builder(module);
+        builder.setInsertInto(module->getModuleInst());
+        auto* integer = builder.getIntType();
+        auto* one = builder.getIntValue(integer, 1);
+        auto* condition = builder.getBoolValue(true);
+        auto* function = builder.createFunc();
+        builder.setInsertInto(function);
+        auto* entry = builder.emitBlock();
+        IRBlock* yes = nullptr;
+        IRBlock* no = nullptr;
+        IRBlock* after = nullptr;
+        builder.emitIfElseWithBlocks(condition, yes, no, after);
+        builder.setInsertInto(yes);
+        auto* local = builder.emitVar(integer);
+        auto* value = builder.emitAdd(integer, one, one);
+        auto* address = builder.emitGetOffsetPtr(local, one);
+        auto* next = builder.emitGetOffsetPtr(address, one);
+        builder.emitStore(next, value);
+        builder.emitBranch(after);
+        builder.setInsertInto(no);
+        builder.emitBranch(after);
+        builder.setInsertInto(after);
+        builder.emitStore(next, value);
+        builder.emitStore(next, one);
+        builder.emitReturn(builder.emitLoad(local));
+        legalizeDefUse(function, &targetProgram);
+        auto dump = [&](IRFunc* func)
+        {
+            std::unordered_map<IRInst*, int> indices;
+            int index = 1;
+            for (auto* block : func->getBlocks())
+                for (auto* inst : block->getChildren())
+                    indices[inst] = index++;
+            for (auto* block : func->getBlocks())
+            {
+                std::cout << "block";
+                for (auto* inst : block->getChildren())
+                {
+                    std::cout << '\t' << int(inst->getOp());
+                    for (UInt i = 0; i < inst->getOperandCount(); ++i)
+                        std::cout << ',' << indices[inst->getOperand(i)];
+                }
+                std::cout << '\n';
+            }
+        };
+        std::cout << "local\t" << (local->getParent() == entry) << '\n';
+        dump(function);
+
+        builder.setInsertInto(module->getModuleInst());
+        auto* loop = builder.createFunc();
+        builder.setInsertInto(loop);
+        auto* header = builder.emitBlock();
+        auto* test = builder.emitBlock();
+        auto* body = builder.emitBlock();
+        auto* exit = builder.emitBlock();
+        builder.setInsertInto(header);
+        builder.emitLoop(test, exit, test);
+        builder.setInsertInto(test);
+        auto* inside = builder.emitVar(integer);
+        auto* escaped = builder.emitVar(integer);
+        builder.emitLoopTest(condition, body, exit);
+        builder.setInsertInto(body);
+        builder.emitStore(inside, one);
+        builder.emitStore(escaped, one);
+        builder.emitBranch(test);
+        builder.setInsertInto(exit);
+        builder.emitReturn(builder.emitLoad(escaped));
+        legalizeDefUse(loop, &targetProgram);
+        std::cout << "loop\t" << (inside->getParent() == test) << '\t'
+                  << (escaped->getParent() == header) << '\n';
+        dump(loop);
+    }
+    return 0;
+}
+
+static int exerciseDecoratedTypes()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    auto* root = module->getModuleInst();
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* zero = builder.getIntValue(integer, 0);
+    auto* one = builder.getIntValue(integer, 1);
+    auto* two = builder.getIntValue(integer, 2);
+    for (uint32_t i = 0; i <= uint32_t(KnownBuiltinDeclName::COUNT) + 1; ++i)
+    {
+        auto* generic = builder.emitGeneric();
+        builder.setInsertInto(generic);
+        builder.emitBlock();
+        auto* func = builder.createFunc();
+        if (i != uint32_t(KnownBuiltinDeclName::COUNT))
+            builder.addKnownBuiltinDecoration(func, KnownBuiltinDeclName(i));
+        builder.emitReturn(func);
+        builder.setInsertInto(root);
+        auto name = getBuiltinFuncName(generic);
+        std::cout << "builtin\t" << uint32_t(getBuiltinFuncEnum(generic)) << '\t';
+        if (name.getLength())
+            std::cout.write(name.begin(), std::streamsize(name.getLength()));
+        std::cout << '\n';
+    }
+    auto* shape = builder.getType(kIROp_TextureShape2DType);
+    for (auto* shadow : {zero, one})
+    {
+        IRInst* args[] = {integer, shape, one, one, two, one, shadow, one, two};
+        auto* combined = builder.getType(kIROp_TextureType, 9, args);
+        args[7] = zero;
+        auto* texture = builder.getType(kIROp_TextureType, 9, args);
+        auto* sampler = getSamplerTypeFromCombinedTextureSampler(combined);
+        std::cout << "split\t" << (getTextureTypeFromCombinedTextureSampler(combined) == texture)
+                  << '\t' << int(sampler->getOp()) << '\n';
+    }
+    auto* func = builder.createFunc();
+    std::cout << "linkage\t" << getMangledName(func).getLength() << '\t';
+    builder.addExportDecoration(func, toSlice("_SLpack"));
+    auto name = getMangledName(func);
+    std::cout.write(name.begin(), std::streamsize(name.getLength()));
+    std::cout << '\n';
+    builder.setInsertInto(func);
+    builder.emitBlock();
+    IRInst* values[]{one, two};
+    IRInst* reversed[]{two, one};
+    auto* tuple = builder.emitMakeTuple(2, values);
+    auto* pack = builder.emitMakeValuePack(2, values);
+    auto* ret = builder.emitReturn();
+    for (auto* old : {tuple, pack})
+    {
+        old->sourceLoc = SourceLoc::fromRaw(71);
+        auto* result = emitPackLike(module, old, makeArrayView(reversed, 2));
+        std::cout << "pack\t" << int(result->getOp()) << '\t'
+                  << (result->getFullType() == old->getFullType()) << '\t'
+                  << (result->getNextInst() == old) << '\t' << result->sourceLoc.getRaw() << '\t'
+                  << (result->getOperand(0) == two && result->getOperand(1) == one) << '\n';
+    }
+    std::cout << "absent\t" << (emitPackLike(module, ret, makeArrayView(values, 2)) == nullptr)
+              << '\n';
+    return 0;
+}
+
+static int exerciseLegalLayout()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    builder.setInsertInto(module->getModuleInst());
+    auto* integer = builder.getIntType();
+    auto* two = builder.getIntValue(integer, 2);
+    auto* sampler = builder.getType(kIROp_SamplerStateType);
+    IRInst* arrayArgs[]{sampler, two};
+    auto* array = builder.getType(kIROp_ArrayType, 2, arrayArgs);
+    auto* runtime = builder.getType(kIROp_UnsizedArrayType, integer);
+    IRInst* tupleArgs[]{runtime, array};
+    auto* tuple = builder.getType(kIROp_TupleType, 2, tupleArgs);
+    auto* recursive = builder.createStructType();
+    builder.createStructField(recursive, builder.createStructKey(), recursive);
+    builder.createStructField(recursive, builder.createStructKey(), tuple);
+    auto* pointers = builder.getPtrType(tuple);
+    auto* storage = builder.getPtrType(integer, AddressSpace::StorageBuffer);
+    auto* user = builder.getPtrType(integer, AddressSpace::UserPointer);
+    auto* resources = builder.getPtrType(builder.getPtrType(array));
+    auto* nullable = builder.createStructType();
+    builder.createStructField(nullable, builder.createStructKey(), nullptr);
+    builder.createStructField(nullable, builder.createStructKey(), tuple);
+    IRInst* nullArgs[]{nullptr, two};
+    auto* nullPointer = builder.getType(kIROp_PtrType, 1, nullArgs);
+    auto* nullArray = builder.getType(kIROp_ArrayType, 2, nullArgs);
+    IRType* cases[]{
+        integer,
+        array,
+        runtime,
+        tuple,
+        recursive,
+        pointers,
+        storage,
+        user,
+        resources,
+        nullable,
+        nullPointer,
+        nullArray};
+    for (auto* type : cases)
+    {
+        IRType* leaf = integer;
+        auto opaque = isOpaqueType(type, &leaf);
+        std::cout << "type\t" << opaque << '\t' << int(leaf->getOp()) << '\t' << isUnsizedType(type)
+                  << '\t' << isPointerToResourceType(type) << '\n';
+    }
+    auto* located = builder.createGlobalParam(integer);
+    located->sourceLoc = SourceLoc::fromRaw(31);
+    auto* use = builder.emitAdd(integer, located, two);
+    use->sourceLoc = SourceLoc::fromRaw(47);
+    builder.emitAdd(integer, located, two);
+    std::cout << "location\t" << findBestSourceLocFromUses(located).getRaw() << '\t'
+              << findBestSourceLocFromUses(use).getRaw() << '\n';
+    using Kind = LayoutResourceKind;
+    IRTypeLayout::Builder scalarBuilder(&builder);
+    scalarBuilder.addResourceUsage(Kind::ShaderResource, LayoutSize(1));
+    auto* scalar = scalarBuilder.build();
+    auto var = [&](IRTypeLayout* type, UInt index, UInt space, UInt reg, UInt sub)
+    {
+        IRVarLayout::Builder layout(&builder, type);
+        auto* info = layout.findOrAddResourceInfo(Kind::ShaderResource);
+        info->offset = LayoutOffset(index);
+        info->space = space;
+        layout.findOrAddResourceInfo(Kind::RegisterSpace)->offset = LayoutOffset(reg);
+        layout.findOrAddResourceInfo(Kind::SubElementRegisterSpace)->offset = LayoutOffset(sub);
+        return layout.build();
+    };
+    auto* outer = var(scalar, 10, 2, 200, 13);
+    auto* container = var(scalar, 0, 0, 3, 0);
+    auto* key = builder.createStructKey();
+    IRStructTypeLayout::Builder fields(&builder);
+    fields.addField(key, outer);
+    auto* structure = fields.build();
+    IRParameterGroupTypeLayout::Builder groupBuilder(&builder);
+    groupBuilder.setContainerVarLayout(container);
+    groupBuilder.setElementVarLayout(outer);
+    groupBuilder.setOffsetElementTypeLayout(structure);
+    auto* group = groupBuilder.build();
+    auto* wrapped = IRArrayTypeLayout::Builder(&builder, group).build();
+    auto* inner = var(group, 1, 4, 100, 5);
+    LegalVarChain chain;
+    LegalVarChainLink parent(chain, outer);
+    LegalVarChainLink gap(parent, nullptr);
+    LegalVarChainLink child(gap, inner);
+    std::cout << "fields\t" << (getDerefTypeLayout(group) == structure) << '\t'
+              << (getDerefTypeLayout(wrapped) == wrapped) << '\t'
+              << (getFieldLayout(wrapped, key) == outer) << '\t'
+              << (getFieldLayout(wrapped, builder.createStructKey()) == nullptr) << '\t'
+              << (createVarLayout(&builder, child, nullptr) == nullptr) << '\n';
+    scalarBuilder.addResourceUsage(Kind::RegisterSpace, LayoutSize(1));
+    for (auto* ty : {scalar, scalarBuilder.build()})
+    {
+        auto* layout = createVarLayout(&builder, child, ty);
+        auto* srv = layout->findOffsetAttr(Kind::ShaderResource);
+        std::cout << "chain\t" << srv->getOffset() << '\t' << srv->getSpace() << '\t'
+                  << layout->findOffsetAttr(Kind::RegisterSpace)->getOffset() << '\t'
+                  << (createSimpleVarLayout(&builder, child.primaryChain, ty) == layout) << '\n';
+    }
+    return 0;
+}
+
+struct ProbeResourcePolicy : IRTypeLegalizationContext
+{
+    using IRTypeLegalizationContext::IRTypeLegalizationContext;
+    bool isSpecialType(IRType* type) override
+    {
+        return as<IRPseudoPtrType>(type) || isResourceType(type);
+    }
+    bool isSimpleType(IRType*) override { return false; }
+    LegalType createLegalUniformBufferType(IROp op, LegalType type, IRInst* layout) override
+    {
+        return createLegalUniformBufferTypeForResources(this, op, type, layout);
+    }
+};
+
+static int exerciseLegalTypes()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto* linkage = session->getBuiltinLinkage();
+    RefPtr<Module> program = new Module(linkage);
+    TargetRequest request(linkage, CodeGenTarget::SPIRV);
+    TargetProgram target(program, &request);
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("resources.slang"),
+        "a\nb\nc\n");
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](unsigned index)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + index * 2); };
+    DiagnosticSink sink(&sources, nullptr);
+    auto module = IRModule::create(session);
+    IRBuilder builder(module);
+    builder.setInsertInto(module->getModuleInst());
+    ProbeResourcePolicy context(&target, module, &sink);
+    auto* integer = builder.getIntType();
+    auto* sampler = builder.getType(kIROp_SamplerStateType);
+    auto* empty = builder.createStructType();
+    auto* data = builder.createStructKey();
+    auto* resource = builder.createStructKey();
+    auto* absent = builder.createStructKey();
+    resource->sourceLoc = loc(2);
+    auto* original = builder.createStructType();
+    original->sourceLoc = loc(0);
+    builder.addNameHintDecoration(original, toSlice("Payload"));
+    auto* originalField = builder.createStructField(original, data, integer);
+    builder.addDecoration(originalField, kIROp_KeepAliveDecoration);
+    builder.createStructField(original, resource, sampler);
+    builder.createStructField(original, absent, empty);
+    auto* group = builder.getType(kIROp_ConstantBufferType, original);
+    builder.createGlobalParam(group)->sourceLoc = loc(1);
+    auto result = legalizeType(&context, group);
+    auto pair = result.getPair();
+    auto* buffer = pair->ordinaryType.getSimple();
+    auto* ordinary = cast<IRStructType>(buffer->getOperand(0));
+    auto special = pair->specialType.getImplicitDeref()->valueType.getTuple();
+    auto* field = findStructField(ordinary, data);
+    std::cout << "ordinary\t" << (buffer->getOp() == kIROp_ConstantBufferType) << '\t'
+              << (ordinary == original->getNextInst()) << '\t' << (ordinary->sourceLoc == loc(0))
+              << '\t' << bool(ordinary->findDecoration<IRNameHintDecoration>()) << '\t'
+              << bool(original->findDecoration<IRNameHintDecoration>()) << '\t'
+              << (field->getFieldType() == integer) << '\t'
+              << bool(field->findDecoration<IRKeepAliveDecoration>()) << '\t'
+              << !originalField->findDecoration<IRKeepAliveDecoration>() << '\t'
+              << (findStructField(ordinary, resource)->getFieldType() == builder.getVoidType())
+              << '\t'
+              << (findStructField(ordinary, absent)->getFieldType() == builder.getVoidType())
+              << '\n';
+    std::cout << "special\t" << special->elements.getCount() << '\t'
+              << (special->elements[0].key == resource) << '\t'
+              << (special->elements[0].type.getSimple() == sampler);
+    for (auto* key : {data, resource, absent})
+        std::cout << '\t' << pair->pairInfo->findElement(key)->flags;
+    auto again = legalizeType(&context, group);
+    std::cout << '\t' << (again.getPair().Ptr() == pair.Ptr()) << '\n';
+    auto structure = legalizeType(&context, original);
+    auto wrapped = createLegalUniformBufferTypeForExistentials(
+                       &context,
+                       kIROp_ConstantBufferType,
+                       structure,
+                       nullptr)
+                       .getWrappedBuffer();
+    auto* hoisted = cast<IRStructType>(wrapped->simpleType->getOperand(0));
+    auto mapping = wrapped->elementInfo.getPair();
+    auto first = mapping->ordinary.getSimple();
+    auto moved = mapping->special.getTuple()->elements[0];
+    auto second = moved.field.getSimple();
+    std::cout << "wrapped\t" << (first->type == ordinary) << '\t' << (moved.key == resource) << '\t'
+              << (second->type == sampler) << '\t'
+              << (first->key != data && second->key != resource) << '\t'
+              << (findStructField(hoisted, second->key)->getFieldType() == sampler) << '\n';
+    auto nullable = createLegalUniformBufferTypeForExistentials(
+                        &context,
+                        kIROp_ConstantBufferType,
+                        LegalType::simple(nullptr),
+                        nullptr)
+                        .getWrappedBuffer();
+    auto* wrapper = cast<IRStructType>(nullable->simpleType->getOperand(0));
+    auto nullField = nullable->elementInfo.getSimple();
+    std::cout << "null-field\t" << (nullField->type == nullptr) << '\t'
+              << (findStructField(wrapper, nullField->key)->getFieldType() == nullptr) << '\n';
+    auto* address = builder.getPtrType(empty, AddressSpace::UserPointer);
+    auto pointer = legalizeType(&context, address);
+    auto* ptr = cast<IRPtrType>(pointer.getSimple());
+    auto* simple = builder.getPtrType(empty);
+    auto* structured = builder.getType(kIROp_HLSLStructuredBufferType, empty);
+    auto replacement = legalizeType(&context, structured).getSimple();
+    std::cout << "empty\t" << (ptr->getAddressSpace() == AddressSpace::UserPointer) << '\t'
+              << (ptr->getValueType() == builder.getVoidType()) << '\t'
+              << (legalizeType(&context, simple).flavor == LegalFlavor::none) << '\t'
+              << (replacement->getOperand(0) == integer) << '\n';
+    auto* node = builder.createStructType();
+    auto* link = builder.getPtrType(node);
+    builder.createStructField(node, builder.createStructKey(), link);
+    auto* nullBuffer = builder.getType(kIROp_HLSLStructuredBufferType, (IRInst*)nullptr);
+    auto* pseudo = builder.getType(kIROp_PseudoPtrType, (IRInst*)nullptr);
+    auto* pointerToPseudo = builder.getPtrType(pseudo);
+    auto* physicalToPseudo = builder.getPtrType(pseudo, AddressSpace::UserPointer);
+    auto* expected = builder.getType(kIROp_PtrType, (IRInst*)nullptr);
+    std::cout << "recursive\t" << (legalizeType(&context, node).getSimple() == node) << '\t'
+              << (legalizeType(&context, link).getSimple() == link) << '\t'
+              << (legalizeType(&context, nullBuffer).getSimple() == nullBuffer) << '\t'
+              << (legalizeType(&context, pointerToPseudo).getSimple() == expected) << '\t'
+              << (legalizeType(&context, physicalToPseudo).getSimple()->getOperand(0) == nullptr)
+              << '\n';
+    auto* aggregate = builder.createStructType();
+    auto* key = builder.createStructKey();
+    builder.createStructField(aggregate, key, pseudo);
+    auto* count = builder.getIntValue(integer, 5);
+    auto* array = builder.getArrayTypeBase(kIROp_ArrayType, aggregate, count);
+    auto tuple = legalizeType(&context, array).getTuple();
+    auto* nested = tuple->elements[0].type.getSimple();
+    std::cout << "nested-null\t" << (tuple->elements[0].key == key) << '\t'
+              << (nested->getOperand(0) == nullptr) << '\t' << (nested->getOperand(1) == count)
+              << '\n';
+    auto diagnostics = sink.outputBuffer.getUnownedSlice();
+    std::cout.write(diagnostics.begin(), std::streamsize(diagnostics.getLength()));
+    return 0;
+}
+
+static int exerciseSets()
+{
+    Session session;
+    for (unsigned count : {0, 1, 2, 3, 16, 17, 18, 33, 65})
+    {
+        for (bool seeded : {false, true})
+        {
+            if (seeded && count < 2)
+                continue;
+            auto module = IRModule::create(&session);
+            IRBuilder builder(module);
+            builder.setInsertInto(module->getModuleInst());
+            std::vector<IRInst*> values;
+            HashSet<IRInst*> elements;
+            std::unordered_map<IRInst*, unsigned> indices;
+            for (unsigned i = 0; i < count; ++i)
+            {
+                auto* element = builder.createStructType();
+                indices.emplace(element, i);
+                values.push_back(element);
+                elements.add(element);
+            }
+            if (seeded && count < 16)
+                builder.getUniqueID(values.back());
+            else if (seeded)
+                for (auto index : {count - 1, 0u, count / 2, 4u})
+                    builder.getUniqueID(values[index]);
+            auto* set = builder.getSet(kIROp_TypeSet, elements);
+            std::vector<IRInst*> ordered;
+            std::cout << count << '\t' << seeded << '\t' << set->isSingleton();
+            for (UInt i = 0; i < set->getCount(); ++i)
+            {
+                auto* value = set->getElement(i);
+                ordered.push_back(value);
+                std::cout << '\t' << indices.at(value);
+            }
+            auto* again =
+                builder.getSetFromSortedElements(kIROp_TypeSet, ordered.size(), ordered.data());
+            HashSet<IRInst*> reversed;
+            for (auto it = values.rbegin(); it != values.rend(); ++it)
+                reversed.add(*it);
+            auto* reordered = builder.getSet(kIROp_TypeSet, reversed);
+            std::cout << '\t' << (set == reordered) << '\t' << (set == again) << '\t'
+                      << builder.getUniqueID(builder.createStructType()) << '\n';
+        }
+    }
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    builder.setInsertInto(module->getModuleInst());
+    auto* integer = builder.getIntType();
+    auto* unbounded = builder.getUnboundedTypeElement(integer);
+    auto* missing = builder.getUninitializedTypeElement(integer);
+    for (auto* element : {static_cast<IRInst*>(unbounded), static_cast<IRInst*>(missing)})
+    {
+        auto* set = builder.getSingletonSet(kIROp_TypeSet, element);
+        std::cout << "element\t" << set->isSingleton() << '\t'
+                  << (set->tryGetUnboundedElement() == element) << '\t'
+                  << (set->tryGetUninitializedElement() == element) << '\n';
+    }
+    auto* second = builder.getUnboundedTypeElement(builder.getFloatType());
+    auto* secondMissing = builder.getUninitializedTypeElement(builder.getFloatType());
+    IRInst* ordered[] = {integer, second, unbounded, secondMissing, missing};
+    for (auto* value : ordered)
+        builder.getUniqueID(value);
+    auto* mixed = builder.getSetFromSortedElements(kIROp_TypeSet, 5, ordered);
+    auto* tag = builder.getSetTagType(mixed);
+    std::cout << "mixed\t" << mixed->isUnbounded() << '\t' << mixed->containsUninitializedElement()
+              << '\t' << (mixed->tryGetUnboundedElement() == second) << '\t'
+              << (mixed->tryGetUninitializedElement() == secondMissing) << '\t'
+              << (tag->getSet() == mixed) << '\t' << tag->isSingleton() << '\n';
+    auto* witness = builder.getUninitializedWitnessTableElement(integer);
+    auto* tables = cast<IRWitnessTableSet>(builder.getSingletonSet(kIROp_WitnessTableSet, witness));
+    auto* types = cast<IRTypeSet>(builder.getSingletonSet(kIROp_TypeSet, integer));
+    auto* single = builder.getTaggedUnionType(tables, types);
+    auto* many = builder.getTaggedUnionType(tables, cast<IRTypeSet>(mixed));
+    std::cout << "union\t" << single->isSingleton() << '\t' << many->isSingleton() << '\n';
+    return 0;
+}
+
+static int exerciseSignatures()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    IRBuilder builder(module);
+    auto* root = module->getModuleInst();
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* floating = builder.getFloatType();
+    auto* zero = builder.getIntValue(integer, 0);
+    auto* one = builder.getIntValue(integer, 1);
+    auto* plain = builder.getFuncType(0, nullptr, integer);
+    auto* func = builder.createFunc();
+    func->setFullType(plain);
+    fixUpDebugFuncType(func);
+    auto* name = builder.getStringValue(toSlice("signature"));
+    auto* source = builder.emitDebugSource(toSlice("func.slang"), toSlice("// fixture"), false);
+    auto* parent = builder.emitDebugCompilationUnit(source);
+    auto* old = builder.emitDebugFunction(name, one, zero, source, plain, parent);
+    builder.addDecoration(old, kIROp_KeepAliveDecoration);
+    builder.addDecoration(func, kIROp_DebugFuncDecoration, old);
+    auto debug = [&]()
+    {
+        return cast<IRDebugFunction>(func->findDecoration<IRDebugFuncDecoration>()->getDebugFunc());
+    };
+    fixUpDebugFuncType(func);
+    std::cout << "signature\t" << (debug() == old);
+    builder.setInsertInto(func);
+    auto* entry = builder.emitBlock();
+    builder.setInsertInto(entry);
+    builder.emitParam(integer);
+    auto* qualified = ensureSpecConstRate(&builder, floating);
+    builder.emitParam(qualified);
+    fixUpFuncType(func);
+    std::cout << '\t' << (func->getResultType() == integer) << '\t' << func->getParamCount() << '\t'
+              << (func->getParamType(0) == integer) << '\t' << (func->getParamType(1) == qualified);
+    fixUpFuncType(func, floating);
+    fixUpDebugFuncType(func);
+    auto* current = debug();
+    fixUpDebugFuncType(func);
+    std::cout << '\t' << (current != old) << '\t' << (debug() == current) << '\t'
+              << (current->getDebugType() == func->getDataType()) << '\t'
+              << (func->getResultType() == floating) << '\t'
+              << (current->getParentScope() == parent) << '\t' << (current->getFile() == source)
+              << '\t' << bool(current->findDecoration<IRKeepAliveDecoration>()) << '\t'
+              << bool(old->findDecoration<IRKeepAliveDecoration>()) << '\n';
+    builder.setInsertInto(root);
+    IRInst* elements[] = {integer, floating};
+    auto* pack = builder.getType(kIROp_TypePack, 2, elements);
+    auto* empty = builder.getType(kIROp_TypePack);
+    auto* nested = builder.getType(kIROp_TypePack, pack);
+    auto* attr = builder.getAttr(kIROp_NoDiffAttr);
+    IRType* params[] = {empty, pack, nested, integer};
+    auto* packed = builder.getFuncType(4, params, integer, attr);
+    auto* value = builder.createFunc();
+    value->setFullType(packed);
+    auto* expanded = maybeExpandConcreteFuncTypePacks(&builder, value, packed);
+    std::cout << "packs\t" << (expanded == value->getFullType()) << '\t'
+              << (expanded->getAttr() == attr) << '\t' << expanded->getParamCount() << '\t'
+              << (expanded->getParamType(0) == integer) << '\t'
+              << (expanded->getParamType(1) == floating) << '\t'
+              << (expanded->getParamType(2) == pack) << '\t'
+              << (expanded->getParamType(3) == integer) << '\t'
+              << (maybeExpandConcreteFuncTypePacks(&builder, plain) == plain) << '\n';
+    IRType* nullableParams[] = {pack};
+    auto* nullable = builder.getFuncType(1, nullableParams, nullptr);
+    auto* expandedNull = maybeExpandConcreteFuncTypePacks(&builder, nullable);
+    fixUpFuncType(func, nullptr);
+    fixUpFuncType(func);
+    std::cout << "nullable\t" << (func->getResultType() == nullptr) << '\t'
+              << expandedNull->getParamCount() << '\t' << (expandedNull->getOperand(0) == nullptr)
+              << '\n';
+    func->setFullType(nullptr);
+    fixUpDebugFuncType(func);
+    auto* noType = debug();
+    fixUpDebugFuncType(func);
+    std::cout << "untyped\t" << (noType->getDebugType() == nullptr) << '\t' << (noType == debug())
+              << '\n';
+    auto* size = builder.createGlobalParam(ensureSpecConstRate(&builder, integer));
+    auto* array = builder.getArrayTypeBase(kIROp_ArrayType, integer, size);
+    auto* unsized = builder.getArrayTypeBase(kIROp_UnsizedArrayType, integer, nullptr);
+    std::cout << "sizes\t" << getArraySizeVal(array->getElementCount()) << '\t'
+              << getArraySizeVal(one) << '\t' << (unsized->getElementCount() == nullptr) << '\n';
+    auto* doubleType = builder.getType(kIROp_DoubleType);
+    for (uint64_t bits :
+         {UINT64_C(0),
+          UINT64_C(0x8000000000000000),
+          UINT64_C(0x7ff0000000000000),
+          UINT64_C(0xfff0000000000000),
+          UINT64_C(0x7ff8000000000001)})
+    {
+        auto* literal =
+            cast<IRConstant>(builder.getFloatValue(doubleType, std::bit_cast<double>(bits)));
+        std::cout << "kind\t" << int(literal->getFloatKind()) << '\t' << literal->isFinite() << '\t'
+                  << literal->isValueEqual(cast<IRConstant>(builder.getFloatValue(doubleType, 0.0)))
+                  << '\n';
+    }
+    auto* other = cast<IRConstant>(builder.getIntValue(builder.getUIntType(), 1));
+    std::cout << "values\t" << cast<IRConstant>(one)->isValueEqual(other) << '\t'
+              << cast<IRConstant>(one)->equal(other) << '\t'
+              << (builder.getNullPtrValue(integer) == builder.getPtrValue(integer, nullptr))
+              << '\n';
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 2 && std::strcmp(argv[1], "ir-signatures") == 0)
+        return exerciseSignatures();
+    if (argc == 2 && std::strcmp(argv[1], "ir-sets") == 0)
+        return exerciseSets();
+    if (argc == 2 && std::strcmp(argv[1], "legal-types") == 0)
+        return exerciseLegalTypes();
+    if (argc == 2 && std::strcmp(argv[1], "legal-layout") == 0)
+        return exerciseLegalLayout();
+    if (argc == 2 && std::strcmp(argv[1], "decorated-types") == 0)
+        return exerciseDecoratedTypes();
+    if (argc == 2 && std::strcmp(argv[1], "def-use") == 0)
+        return exerciseDefUse();
+    if (argc == 2 && std::strcmp(argv[1], "thread-groups") == 0)
+        return exerciseThreadGroups();
+    if (argc == 2 && std::strcmp(argv[1], "write") == 0)
+        return writeModule();
+    if (argc == 2 && std::strcmp(argv[1], "read") == 0)
+        return readModule();
+    if (argc == 2 && std::strcmp(argv[1], "builder") == 0)
+        return exerciseBuilder();
+    if (argc == 2 && std::strcmp(argv[1], "structured-builder") == 0)
+        return exerciseStructuredBuilder();
+    if (argc == 2 && std::strcmp(argv[1], "casts") == 0)
+        return exerciseCasts();
+    if (argc == 2 && std::strcmp(argv[1], "declarations") == 0)
+        return exerciseDeclarations();
+    if (argc == 2 && std::strcmp(argv[1], "control-flow") == 0)
+        return exerciseControlFlow();
+    if (argc == 2 && std::strcmp(argv[1], "dominators") == 0)
+        return exerciseDominators();
+    if (argc == 2 && std::strcmp(argv[1], "storage-and-asm") == 0)
+        return exerciseStorageAndAsm();
+    if (argc == 2 && std::strcmp(argv[1], "layouts") == 0)
+        return exerciseLayouts();
+    if (argc == 2 && std::strcmp(argv[1], "ir-dump") == 0)
+        return exerciseIrDump();
+    if (argc == 2 && std::strcmp(argv[1], "side-effects") == 0)
+        return exerciseSideEffects();
+    if (argc == 2 && std::strcmp(argv[1], "target-intrinsics") == 0)
+        return exerciseTargetIntrinsics();
+    if (argc == 2 && std::strcmp(argv[1], "ir-diagnostics") == 0)
+        return exerciseIrDiagnostics();
+    if (argc == 2 && std::strcmp(argv[1], "address-aliasing") == 0)
+        return exerciseAddressAliasing();
+    if (argc == 2 && std::strcmp(argv[1], "address-effects") == 0)
+        return exerciseAddressEffects();
+    if (argc == 2 && std::strcmp(argv[1], "ir-utilities") == 0)
+        return exerciseIrUtilities();
+    if (argc == 2 && std::strcmp(argv[1], "resource-types") == 0)
+        return exerciseResourceTypes();
+    if (argc == 2 && std::strcmp(argv[1], "ir-cloning") == 0)
+        return exerciseIrCloning();
+    if (argc == 2 && std::strcmp(argv[1], "generic-migration") == 0)
+        return exerciseGenericMigration();
+    if (argc == 2 && std::strcmp(argv[1], "dead-code") == 0)
+        return exerciseDeadCode();
+    return 1;
+}

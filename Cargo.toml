@@ -5,6 +5,10 @@ edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
 repository = "https://github.com/soirihiroka/rslang"
 
+[features]
+ir-break-alloc = []
+ir-validation = []
+
 [dependencies]
 fast-float2 = "0.2"
 indexmap = "2"

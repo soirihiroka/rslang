@@ -1,0 +1,5713 @@
+// IR module parity fixture for Slang 3024065830519bee5e45a13599ee5a6051edd90b.
+
+use std::{collections::HashMap, fmt::Write};
+
+use crate::{
+    fossil::{Scalar, get_root_value},
+    ir::{InsertLocation, InstId, InstPayload, IrModule, UseId, UseSlot},
+    ir_insts_info::IrOp,
+    ir_insts_stable_names::get_opcode_stable_name,
+    name::NamePool,
+    riff::{BuildCursor, Builder, RootChunk},
+    serialize_source_loc::{SerialSourceLocData, SerialSourceLocReader, SerialSourceLocWriter},
+    serialize_types::{IrModulePropertyKeys, SerialBinary},
+    source_loc::{PathInfo, SourceLoc, SourceLocType, SourceManager},
+};
+
+use super::{
+    MetadataError, ModuleError, PINNED_COMPILER_VERSION, read_serialized_module_info,
+    read_serialized_module_ir, write_serialized_module_ir,
+};
+
+const SYMBOL: &[u8] = b"ir_fixture_symbol";
+const FLOAT_BITS: u64 = 0x7ff8_0000_0000_0042;
+const POINTER_BITS: usize = 0x0000_1234_fedc_ba98u64 as usize;
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ir_cloning() {
+    use std::{env, process::Command};
+
+    use crate::{
+        ir::IrBuilder,
+        ir_clone::{IrCloneEnv, clone_inst, look_up},
+        ir_util::find_witness_table_entry,
+    };
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("ir-cloning").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let floating = builder.get_type(IrOp::FloatType, &[]).unwrap();
+    let void = builder.get_type(IrOp::VoidType, &[]).unwrap();
+    let one = builder.get_int_value(integer, 1).unwrap();
+    let zero = builder.get_int_value(integer, 0).unwrap();
+    let name = builder.get_string_value(b"cloneFixture").unwrap();
+    let source = builder
+        .emit_debug_source(b"clone.slang", b"// fixture", false)
+        .unwrap();
+    let debug_type = builder.get_func_type(void, &[], None).unwrap();
+    let debug_function = builder
+        .emit_debug_function(name, one, zero, source, debug_type, None)
+        .unwrap();
+    let lexical = builder
+        .emit_debug_lexical_block(source, one, zero, debug_function)
+        .unwrap();
+    let nested = builder
+        .emit_debug_lexical_block(source, one, one, lexical)
+        .unwrap();
+    let function = builder.create_func().unwrap();
+    builder
+        .module_mut()
+        .set_full_type(function, Some(debug_type))
+        .unwrap();
+    builder
+        .add_decoration(function, IrOp::DebugFuncDecoration, &[Some(debug_function)])
+        .unwrap();
+    builder
+        .add_decoration(function, IrOp::NameHintDecoration, &[Some(name)])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(function));
+    let entry = builder.emit_block().unwrap();
+    let exit = builder.emit_block().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(entry));
+    let extent = builder.emit_param(Some(integer)).unwrap();
+    let parameter = builder.emit_param(None).unwrap();
+    let array = builder
+        .get_array_type_base(IrOp::ArrayType, integer, Some(extent), None)
+        .unwrap();
+    builder
+        .module_mut()
+        .set_full_type(parameter, Some(array))
+        .unwrap();
+    builder
+        .module_mut()
+        .set_source_loc(parameter, SourceLoc::from_raw(71))
+        .unwrap();
+    builder.emit_debug_scope(nested, None).unwrap();
+    let branch = builder.emit_branch(exit, &[Some(parameter)]).unwrap();
+    builder
+        .module_mut()
+        .set_source_loc(branch, SourceLoc::from_raw(72))
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(exit));
+    builder.emit_param(Some(array)).unwrap();
+    builder.emit_return().unwrap();
+
+    let mut output = String::new();
+    fn row(output: &mut String, label: &str, fields: &[bool]) {
+        output.push_str(label);
+        for &field in fields {
+            write!(output, "\t{}", u8::from(field)).unwrap();
+        }
+        output.push('\n');
+    }
+    let operand =
+        |module: &IrModule, id, index| module.require(id).unwrap().required_operand(index).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let mut local = IrCloneEnv::default();
+    let first_clone = clone_inst(&mut local, &mut builder, function)
+        .unwrap()
+        .unwrap();
+    let repeated = clone_inst(&mut local, &mut builder, function).unwrap();
+    let module = builder.module();
+    let blocks: Vec<_> = module.children(first_clone).unwrap().collect();
+    let new_entry = blocks[0];
+    let new_exit = blocks[1];
+    let parameters: Vec<_> = module.block_params(new_entry).unwrap().collect();
+    let new_extent = parameters[0];
+    let new_param = parameters[1];
+    let new_array = module.require(new_param).unwrap().full_type().unwrap();
+    let new_branch = module.block_terminator(new_entry).unwrap().unwrap();
+    row(
+        &mut output,
+        "flow",
+        &[
+            first_clone != function && look_up(Some(&local), function) == Some(first_clone),
+            look_up(Some(&local), entry).is_none() && look_up(Some(&local), extent).is_none(),
+            new_array != array && operand(module, new_array, 1) == new_extent,
+            operand(module, new_branch, 0) == new_exit
+                && operand(module, new_branch, 1) == new_param,
+            module.require(new_param).unwrap().source_loc.raw() == 71
+                && module.require(new_branch).unwrap().source_loc.raw() == 72,
+            repeated == Some(first_clone),
+        ],
+    );
+    let debug_decoration = module
+        .find_decoration(first_clone, IrOp::DebugFuncDecoration)
+        .unwrap()
+        .unwrap();
+    let new_debug = operand(module, debug_decoration, 0);
+    let scope_marker = module
+        .children(new_entry)
+        .unwrap()
+        .find(|&id| module.require(id).unwrap().op() == IrOp::DebugScope)
+        .unwrap();
+    let new_nested = operand(module, scope_marker, 0);
+    let new_lexical = operand(module, new_nested, 3);
+    row(
+        &mut output,
+        "debug",
+        &[
+            new_debug != debug_function
+                && module.require(new_debug).unwrap().parent() == Some(root),
+            new_nested != nested && new_lexical != lexical,
+            operand(module, new_lexical, 3) == new_debug,
+            look_up(Some(&local), nested).is_none(),
+        ],
+    );
+
+    let mut shared = IrCloneEnv::default();
+    shared.squash_children_mapping = true;
+    shared.set_replacement(extent, Some(one));
+    let second_clone = clone_inst(&mut shared, &mut builder, function)
+        .unwrap()
+        .unwrap();
+    let module = builder.module();
+    let second_entry = module.children(second_clone).unwrap().next().unwrap();
+    let remaining_params: Vec<_> = module.block_params(second_entry).unwrap().collect();
+    let kept_param = remaining_params[0];
+    let remapped_array = module.require(kept_param).unwrap().full_type().unwrap();
+    row(
+        &mut output,
+        "squash",
+        &[
+            remaining_params.len() == 1,
+            look_up(Some(&shared), entry) == Some(second_entry),
+            look_up(Some(&shared), parameter) == Some(kept_param)
+                && look_up(Some(&shared), extent) == Some(one),
+            operand(module, remapped_array, 1) == one,
+            look_up(Some(&shared), lexical).is_some_and(|id| id != lexical),
+        ],
+    );
+
+    let generic = builder.emit_generic().unwrap();
+    let generic_name = builder.get_string_value(b"_SLgeneric").unwrap();
+    builder
+        .add_decoration(generic, IrOp::ExportDecoration, &[Some(generic_name)])
+        .unwrap();
+    let kind = builder.get_type(IrOp::TypeKind, &[]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(generic));
+    builder.emit_block().unwrap();
+    let type_param = builder.emit_param(Some(kind)).unwrap();
+    builder.emit_return_value(Some(type_param)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let specialization = builder
+        .emit_specialize(Some(kind), generic, &[Some(integer), Some(one)])
+        .unwrap();
+    let old_name = builder.get_string_value(b"old-name").unwrap();
+    builder
+        .add_decoration(specialization, IrOp::ImportDecoration, &[Some(old_name)])
+        .unwrap();
+    let mut specialized_env = IrCloneEnv::default();
+    specialized_env.set_replacement(integer, Some(floating));
+    let spec_clone = clone_inst(&mut specialized_env, &mut builder, specialization)
+        .unwrap()
+        .unwrap();
+    let module = builder.module();
+    let spec_linkage = module
+        .find_decoration(spec_clone, IrOp::ImportDecoration)
+        .unwrap()
+        .unwrap();
+    let symbol = module
+        .string_value(operand(module, spec_linkage, 0))
+        .unwrap();
+    assert_eq!(
+        symbol,
+        b"_SLgenericGbbb437e5232e90efd727805b9f5d2fc73a8df783"
+    );
+    writeln!(
+        output,
+        "specialized\t1\t{}",
+        std::str::from_utf8(symbol).unwrap()
+    )
+    .unwrap();
+
+    let interface = builder.create_interface_type(&[]).unwrap();
+    let old_table = builder
+        .create_witness_table(interface, Some(integer))
+        .unwrap();
+    let canonical = builder
+        .create_witness_table(interface, Some(floating))
+        .unwrap();
+    let old_key = builder.create_struct_key().unwrap();
+    let new_key = builder.create_struct_key().unwrap();
+    builder
+        .create_witness_table_entry(Some(old_table), old_key, Some(integer))
+        .unwrap();
+    builder
+        .create_witness_table_entry(Some(canonical), new_key, Some(floating))
+        .unwrap();
+    let mut dedup = IrCloneEnv::default();
+    dedup.set_replacement(integer, Some(floating));
+    let returned = clone_inst(&mut dedup, &mut builder, old_table).unwrap();
+    row(
+        &mut output,
+        "canonical",
+        &[
+            returned == Some(canonical),
+            find_witness_table_entry(builder.module_mut(), canonical, Some(old_key))
+                .unwrap()
+                .is_none(),
+            find_witness_table_entry(builder.module_mut(), canonical, Some(new_key)).unwrap()
+                == Some(floating),
+        ],
+    );
+    let original_ptr = builder.get_type(IrOp::PtrType, &[Some(integer)]).unwrap();
+    let mapped_ptr = builder.get_type(IrOp::PtrType, &[Some(floating)]).unwrap();
+    let original_literal = builder.get_ptr_value(original_ptr, 0x1234).unwrap();
+    let existing_literal = builder.get_ptr_value(mapped_ptr, 0x1234).unwrap();
+    builder
+        .module_mut()
+        .set_source_loc(original_literal, SourceLoc::from_raw(71))
+        .unwrap();
+    builder
+        .module_mut()
+        .set_source_loc(existing_literal, SourceLoc::from_raw(72))
+        .unwrap();
+    let mut ptr_env = IrCloneEnv::default();
+    ptr_env.set_replacement(original_ptr, Some(mapped_ptr));
+    let ptr_clone = clone_inst(&mut ptr_env, &mut builder, original_literal)
+        .unwrap()
+        .unwrap();
+    let literal = builder.module().require(ptr_clone).unwrap();
+    row(
+        &mut output,
+        "pointer",
+        &[
+            ptr_clone == existing_literal,
+            literal.full_type() == Some(mapped_ptr),
+            literal.source_loc.raw() == 72,
+        ],
+    );
+
+    let argument = builder.create_struct_type().unwrap();
+    let arg_name = builder.get_string_value(b"_SLargument").unwrap();
+    builder
+        .add_decoration(argument, IrOp::ExportDecoration, &[Some(arg_name)])
+        .unwrap();
+    let unlinked = builder
+        .emit_specialize(Some(kind), generic, &[Some(integer)])
+        .unwrap();
+    let mut linked_env = IrCloneEnv::default();
+    linked_env.set_replacement(integer, Some(argument));
+    let linked = clone_inst(&mut linked_env, &mut builder, unlinked)
+        .unwrap()
+        .unwrap();
+    let module = builder.module();
+    let exported = module
+        .find_decoration(linked, IrOp::ExportDecoration)
+        .unwrap()
+        .unwrap();
+    let export_name = module.string_value(operand(module, exported, 0)).unwrap();
+    assert_eq!(
+        export_name,
+        b"_SLgenericG7ce5f733fb5a20df04957904ec00a93c0b0fe0a6"
+    );
+    writeln!(
+        output,
+        "export\t{}",
+        std::str::from_utf8(export_name).unwrap()
+    )
+    .unwrap();
+    let mut ordered = IrCloneEnv::default();
+    ordered.set_replacement(integer, None);
+    ordered.set_replacement(floating, Some(integer));
+    ordered.set_replacement(argument, Some(argument));
+    ordered.remove_local_mapping(integer);
+    let bindings = ordered.local_bindings();
+    row(
+        &mut output,
+        "binding-order",
+        &[bindings[0].0 == argument, bindings[1].0 == floating],
+    );
+    assert!(output.contains("binding-order\t1\t1\n"), "{output}");
+    assert!(output.contains("pointer\t1\t1\t1\n"), "{output}");
+    assert!(
+        output.contains("flow\t1\t1\t1\t1\t1\t1\ndebug\t1\t1\t1\t1\nsquash\t1\t1\t1\t1\t1\n"),
+        "{output}"
+    );
+    assert!(output.contains("canonical\t1\t1\t1\n"), "{output}");
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_resource_type_and_storage_classifiers() {
+    use std::{env, process::Command};
+
+    use crate::{
+        capability::CapabilitySet,
+        ir::IrBuilder,
+        ir_util::{
+            ParameterDirection, does_inst_only_depend_on_operand_types,
+            does_op_produce_resource_content_address, does_op_read_resource_contents,
+            does_user_result_transfer_storage_access_from_use, find_call_argument_parameter_type,
+            from_direction_and_type, get_base_type_style, get_global_var_value_type,
+            get_type_style, get_work_graph_record_element_type,
+            has_generic_assembly_implementation, is_address_inst,
+            is_descriptor_handle_represented_as_uint64, is_empty_type,
+            is_image_sampler_or_acceleration_structure_type, is_pointer_to_immutable_location,
+            is_resource_global_candidate_for_per_invocation_replacement,
+            is_resource_value_or_array_type_supported_for_per_invocation_replacement,
+            is_shader_or_cuda_kernel_entry_point, is_single_resource_value_type, is_struct_empty,
+            is_unsized_buffer_type, is_work_graph_record_type, peel_address_forwarding_ops,
+            split_parameter_direction_and_type,
+        },
+        type_system_shared::{AccessQualifier, AddressSpace, BaseType},
+    };
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("resource-types").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let void = builder.get_type(IrOp::VoidType, &[]).unwrap();
+    let [zero, one, two] = [0, 1, 2].map(|value| builder.get_int_value(integer, value).unwrap());
+    let empty = builder.create_struct_type().unwrap();
+    let opaque = builder.create_struct_type().unwrap();
+    builder
+        .add_target_intrinsic_decoration(opaque, &CapabilitySet::default(), b"NativeOpaque", None)
+        .unwrap();
+    let array_empty = builder
+        .get_array_type_base(IrOp::ArrayType, empty, Some(two), None)
+        .unwrap();
+    let packed = builder.create_struct_type().unwrap();
+    let key = builder.create_struct_key().unwrap();
+    builder
+        .create_struct_field(Some(packed), key, array_empty)
+        .unwrap();
+    let empty_ptr = builder.get_type(IrOp::PtrType, &[Some(empty)]).unwrap();
+
+    let mut output = String::new();
+    let mut row = |label: &str, fields: &[bool]| {
+        output.push_str(label);
+        for &field in fields {
+            write!(&mut output, "\t{}", u8::from(field)).unwrap();
+        }
+        output.push('\n');
+    };
+    let module = builder.module();
+    row(
+        "empty",
+        &[
+            is_struct_empty(module, Some(empty)).unwrap(),
+            is_empty_type(module, empty).unwrap(),
+            is_struct_empty(module, Some(opaque)).unwrap(),
+            is_empty_type(module, opaque).unwrap(),
+            is_struct_empty(module, Some(packed)).unwrap(),
+            is_empty_type(module, packed).unwrap(),
+            is_empty_type(module, empty_ptr).unwrap(),
+        ],
+    );
+
+    let shape = builder.get_type(IrOp::TextureShape2DType, &[]).unwrap();
+    let texture = builder
+        .get_type(
+            IrOp::TextureType,
+            &[integer, shape, zero, zero, zero, one, zero, zero, zero].map(Some),
+        )
+        .unwrap();
+    let combined = builder
+        .get_type(
+            IrOp::TextureType,
+            &[integer, shape, zero, zero, zero, one, zero, one, zero].map(Some),
+        )
+        .unwrap();
+    let wrapped_texture = builder.get_attributed_type(texture, &[]).unwrap();
+    let array = builder
+        .get_array_type_base(IrOp::ArrayType, wrapped_texture, Some(two), None)
+        .unwrap();
+    let rate = builder.get_type(IrOp::ConstExprRate, &[]).unwrap();
+    let wrapped_array = builder.get_rate_qualified_type(rate, array).unwrap();
+    let unbounded = builder
+        .get_array_type_base(IrOp::UnsizedArrayType, texture, None, None)
+        .unwrap();
+    let append = builder
+        .get_type(IrOp::HLSLAppendStructuredBufferType, &[Some(integer)])
+        .unwrap();
+    let unsized_buffer = builder
+        .get_type(IrOp::HLSLUnsizedRWByteAddressBufferType, &[])
+        .unwrap();
+    let module = builder.module();
+    let supported = |ty| {
+        is_resource_value_or_array_type_supported_for_per_invocation_replacement(module, Some(ty))
+            .unwrap()
+    };
+    row(
+        "resources",
+        &[
+            is_single_resource_value_type(module, Some(wrapped_texture)).unwrap(),
+            is_single_resource_value_type(module, Some(wrapped_array)).unwrap(),
+            supported(wrapped_array),
+            supported(combined),
+            supported(unbounded),
+            supported(append),
+            is_unsized_buffer_type(module, unsized_buffer).unwrap(),
+            supported(unsized_buffer),
+        ],
+    );
+
+    let global = builder.create_global_var(wrapped_texture, None).unwrap();
+    let global_ptr = builder
+        .module()
+        .require(global)
+        .unwrap()
+        .full_type()
+        .unwrap();
+    let attribute_ptr = builder.get_attributed_type(global_ptr, &[]).unwrap();
+    builder
+        .module_mut()
+        .set_full_type(global, Some(attribute_ptr))
+        .unwrap();
+    let unmarked =
+        is_resource_global_candidate_for_per_invocation_replacement(builder.module(), global)
+            .unwrap();
+    builder
+        .add_decoration(global, IrOp::FileOrNamespaceScopeMutableVarDecoration, &[])
+        .unwrap();
+    let marked =
+        is_resource_global_candidate_for_per_invocation_replacement(builder.module(), global)
+            .unwrap();
+    let keeps_pointee =
+        get_global_var_value_type(builder.module(), global).unwrap() == wrapped_texture;
+    let global_rate = builder
+        .get_rate_qualified_type(rate, attribute_ptr)
+        .unwrap();
+    builder
+        .module_mut()
+        .set_full_type(global, Some(global_rate))
+        .unwrap();
+    row(
+        "global",
+        &[
+            unmarked,
+            marked,
+            keeps_pointee,
+            is_resource_global_candidate_for_per_invocation_replacement(builder.module(), global)
+                .unwrap(),
+        ],
+    );
+
+    let function = builder.create_func().unwrap();
+    let unmarked_function =
+        is_shader_or_cuda_kernel_entry_point(builder.module(), function).unwrap();
+    builder
+        .add_decoration(function, IrOp::CudaKernelDecoration, &[])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(function));
+    builder.emit_block().unwrap();
+    let ptr = builder.get_type(IrOp::PtrType, &[Some(integer)]).unwrap();
+    let out_type = builder
+        .get_type(IrOp::OutParamType, &[Some(integer)])
+        .unwrap();
+    let ref_type = builder
+        .get_ref_param_type(integer, AccessQualifier::Read, AddressSpace::GroupShared)
+        .unwrap();
+    let wrapped_ref_type = builder.get_attributed_type(ref_type, &[]).unwrap();
+    let signature = builder
+        .get_func_type(void, &[out_type, wrapped_ref_type], None)
+        .unwrap();
+    let indirect = builder.emit_param(Some(signature)).unwrap();
+    let variable = builder.emit_var(integer, None).unwrap();
+    let call = builder
+        .emit_call(Some(void), indirect, &[Some(variable), Some(variable)])
+        .unwrap();
+    let (info, value_type) =
+        split_parameter_direction_and_type(builder.module(), Some(wrapped_ref_type)).unwrap();
+    let rejoined = from_direction_and_type(&mut builder, info, value_type).unwrap();
+    let operand = |user, slot| UseId {
+        user,
+        slot: UseSlot::Operand(slot),
+    };
+    row(
+        "call",
+        &[
+            find_call_argument_parameter_type(builder.module(), call, operand(call, 0))
+                .unwrap()
+                .is_none(),
+            find_call_argument_parameter_type(builder.module(), call, operand(call, 1)).unwrap()
+                == Some(out_type),
+            find_call_argument_parameter_type(builder.module(), call, operand(call, 2)).unwrap()
+                == Some(ref_type),
+            info.kind == ParameterDirection::Ref && value_type == Some(integer),
+            rejoined == Some(ref_type),
+        ],
+    );
+
+    let projection = builder
+        .emit_inst(IrOp::GetOffsetPtr, Some(ptr), &[Some(variable), Some(zero)])
+        .unwrap();
+    let pointer_cast = builder
+        .emit_inst(IrOp::PtrCast, Some(ptr), &[Some(projection)])
+        .unwrap();
+    let value_cast = builder
+        .emit_inst(IrOp::BitCast, Some(integer), &[Some(projection)])
+        .unwrap();
+    let boolean = builder.get_type(IrOp::BoolType, &[]).unwrap();
+    let query = builder
+        .emit_inst(IrOp::IsInt, Some(boolean), &[Some(variable)])
+        .unwrap();
+    let store = builder.emit_store(variable, one).unwrap();
+    let layout = builder
+        .get_type(IrOp::DefaultBufferLayoutType, &[])
+        .unwrap();
+    let constant_buffer = builder
+        .get_type(IrOp::ConstantBufferType, &[Some(integer), Some(layout)])
+        .unwrap();
+    let ordinary_buffer = builder.create_global_param(Some(constant_buffer)).unwrap();
+    let sbt = builder
+        .emit_inst(IrOp::GetOptiXSbtDataPtr, Some(constant_buffer), &[])
+        .unwrap();
+    let forwarded_sbt = builder
+        .emit_inst(IrOp::BitCast, Some(constant_buffer), &[Some(sbt)])
+        .unwrap();
+    let [read, immutable, uniform] = [
+        (AccessQualifier::Read, AddressSpace::Generic),
+        (AccessQualifier::Immutable, AddressSpace::Generic),
+        (AccessQualifier::ReadWrite, AddressSpace::Uniform),
+    ]
+    .map(|(access, space)| {
+        let ty = builder
+            .get_pointer_type(IrOp::PtrType, integer, access, space, Some(layout))
+            .unwrap();
+        builder.get_poison(ty).unwrap()
+    });
+    let texture_handle = builder
+        .get_type(IrOp::DescriptorHandleType, &[Some(wrapped_texture)])
+        .unwrap();
+    let buffer_handle = builder
+        .get_type(IrOp::DescriptorHandleType, &[Some(unsized_buffer)])
+        .unwrap();
+    let node = builder
+        .get_type(IrOp::NodeOutputType, &[Some(packed)])
+        .unwrap();
+    let empty_node = builder.get_type(IrOp::EmptyNodeOutputType, &[]).unwrap();
+    builder.emit_generic_asm(b"target text").unwrap();
+    let module = builder.module();
+    let transfers = |user, slot| {
+        does_user_result_transfer_storage_access_from_use(module, operand(user, slot)).unwrap()
+    };
+    row(
+        "storage",
+        &[
+            is_address_inst(module, projection).unwrap(),
+            transfers(projection, 0),
+            transfers(projection, 1),
+            transfers(pointer_cast, 0),
+            transfers(value_cast, 0),
+            transfers(store, 0),
+        ],
+    );
+    row(
+        "classifiers",
+        &[
+            does_inst_only_depend_on_operand_types(module, query).unwrap(),
+            does_inst_only_depend_on_operand_types(module, store).unwrap(),
+            unmarked_function,
+            is_shader_or_cuda_kernel_entry_point(module, function).unwrap(),
+            has_generic_assembly_implementation(module, function).unwrap(),
+            get_type_style(IrOp::CharType) == IrOp::INVALID,
+            get_base_type_style(BaseType::Char) == IrOp::IntType,
+        ],
+    );
+    row(
+        "immutability",
+        &[
+            is_pointer_to_immutable_location(module, ordinary_buffer).unwrap(),
+            is_pointer_to_immutable_location(module, forwarded_sbt).unwrap(),
+            peel_address_forwarding_ops(module, forwarded_sbt).unwrap() == sbt,
+            is_pointer_to_immutable_location(module, read).unwrap(),
+            is_pointer_to_immutable_location(module, immutable).unwrap(),
+            is_pointer_to_immutable_location(module, uniform).unwrap(),
+        ],
+    );
+    row(
+        "target-classes",
+        &[
+            is_descriptor_handle_represented_as_uint64(module, Some(texture_handle), false)
+                .unwrap(),
+            is_descriptor_handle_represented_as_uint64(module, Some(texture_handle), true).unwrap(),
+            is_descriptor_handle_represented_as_uint64(module, Some(buffer_handle), true).unwrap(),
+            is_work_graph_record_type(module, node).unwrap(),
+            get_work_graph_record_element_type(module, node).unwrap() == Some(packed),
+            is_work_graph_record_type(module, empty_node).unwrap(),
+            get_work_graph_record_element_type(module, empty_node)
+                .unwrap()
+                .is_none(),
+            is_image_sampler_or_acceleration_structure_type(module, Some(texture)).unwrap(),
+            does_op_read_resource_contents(IrOp::ImageGatherOffset),
+            does_op_produce_resource_content_address(IrOp::ImageSubscript),
+        ],
+    );
+    assert!(output.contains("empty\t1\t1\t1\t0\t0\t1\t0\n"), "{output}");
+    assert!(
+        output.contains("immutability\t1\t0\t1\t0\t1\t1\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains("call\t1\t1\t1\t1\t1\nstorage\t1\t1\t0\t1\t0\t0\n"),
+        "{output}"
+    );
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ir_utilities() {
+    use std::{env, process::Command};
+
+    use crate::{
+        ir::IrBuilder,
+        ir_util::{
+            collect_blocks_in_function_loop_region, emit_loop_blocks, find_interface_requirement,
+            find_witness_table_entry, get_phi_args, get_spirv_sampled_element_type,
+            get_swap_side_comparison_op, hoist_inst_out_of_asm_blocks, is_one, is_zero,
+            remove_linkage_decorations, remove_phi_args, replace_vector_element_type,
+        },
+    };
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("ir-utilities").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let [zero, one, two] = [0, 1, 2].map(|value| builder.get_int_value(integer, value).unwrap());
+    let [first_key, second_key, absent_key] =
+        std::array::from_fn(|_| builder.create_struct_key().unwrap());
+    let second = builder
+        .create_interface_requirement_entry(second_key, Some(two))
+        .unwrap();
+    let first = builder
+        .create_interface_requirement_entry(first_key, Some(one))
+        .unwrap();
+    let interface = builder
+        .create_interface_type(&[Some(second), Some(first)])
+        .unwrap();
+    let witness = builder
+        .create_witness_table(interface, Some(integer))
+        .unwrap();
+    builder
+        .create_witness_table_entry(Some(witness), first_key, Some(two))
+        .unwrap();
+    builder
+        .create_witness_table_entry(Some(witness), second_key, Some(zero))
+        .unwrap();
+    let void_type = builder.get_type(IrOp::VoidType, &[]).unwrap();
+    let unit_witness = builder
+        .create_witness_table(void_type, Some(integer))
+        .unwrap();
+    let void = builder.get_void_value(None).unwrap();
+
+    let mut rows = String::new();
+    let mut row = |label: &str, fields: &[bool]| {
+        rows.push_str(label);
+        for &field in fields {
+            write!(rows, "\t{}", u8::from(field)).unwrap();
+        }
+        rows.push('\n');
+    };
+    row(
+        "witness",
+        &[
+            find_interface_requirement(builder.module(), interface, Some(first_key)).unwrap()
+                == Some(one),
+            find_interface_requirement(builder.module(), interface, Some(second_key)).unwrap()
+                == Some(two),
+            find_interface_requirement(builder.module(), interface, Some(absent_key))
+                .unwrap()
+                .is_none(),
+            find_witness_table_entry(builder.module_mut(), witness, Some(second_key)).unwrap()
+                == Some(zero),
+            find_witness_table_entry(builder.module_mut(), witness, Some(absent_key))
+                .unwrap()
+                .is_none(),
+            find_witness_table_entry(builder.module_mut(), unit_witness, Some(absent_key)).unwrap()
+                == Some(void),
+        ],
+    );
+
+    let function = builder.create_func().unwrap();
+    let exported = builder.get_string_value(b"exported").unwrap();
+    let hint = builder.get_string_value(b"hint").unwrap();
+    builder
+        .add_decoration(function, IrOp::ExportDecoration, &[Some(exported)])
+        .unwrap();
+    let hint_decoration = builder
+        .add_decoration(function, IrOp::NameHintDecoration, &[Some(hint)])
+        .unwrap();
+    builder
+        .add_decoration(function, IrOp::PublicDecoration, &[])
+        .unwrap();
+    builder
+        .add_decoration(function, IrOp::KeepAliveDecoration, &[])
+        .unwrap();
+    remove_linkage_decorations(builder.module_mut(), Some(function)).unwrap();
+    let decorations: Vec<_> = builder.module().decorations(function).unwrap().collect();
+    row(
+        "linkage",
+        &[
+            decorations.first() == Some(&hint_decoration),
+            decorations.len() == 1,
+        ],
+    );
+
+    builder.set_insert_location(InsertLocation::AtEnd(function));
+    let entry = builder.emit_block().unwrap();
+    let vector = builder.get_vector_type(integer, 2).unwrap();
+    let all_zero = builder
+        .emit_inst(IrOp::MakeVector, Some(vector), &[Some(zero), Some(zero)])
+        .unwrap();
+    let mixed = builder
+        .emit_inst(IrOp::MakeVector, Some(vector), &[Some(one), Some(zero)])
+        .unwrap();
+    let float = builder.get_type(IrOp::FloatType, &[]).unwrap();
+    let negative_zero = builder.get_float_value(float, -0.0).unwrap();
+    row(
+        "numeric",
+        &[
+            is_zero(builder.module(), all_zero).unwrap(),
+            is_zero(builder.module(), mixed).unwrap(),
+            is_one(builder.module(), one).unwrap(),
+            is_zero(builder.module(), negative_zero).unwrap(),
+            get_swap_side_comparison_op(IrOp::Leq) == IrOp::Geq,
+            get_swap_side_comparison_op(IrOp::Add) == IrOp::Nop,
+        ],
+    );
+
+    let (parameter, body, on_break) = emit_loop_blocks(&mut builder, zero, two).unwrap();
+    let preserved_insertion = builder.insertion_block().unwrap() == Some(entry);
+    let loop_inst = builder.module().block_terminator(entry).unwrap().unwrap();
+    let [head, break_target, continue_target] = std::array::from_fn(|index| {
+        builder
+            .module()
+            .require(loop_inst)
+            .unwrap()
+            .required_operand(index)
+            .unwrap()
+    });
+    let step = builder
+        .module()
+        .block_terminator(continue_target)
+        .unwrap()
+        .unwrap();
+    let comparison = builder.module().block_terminator(head).unwrap().unwrap();
+    let true_target = builder
+        .module()
+        .require(comparison)
+        .unwrap()
+        .required_operand(1)
+        .unwrap();
+    let step_value = builder
+        .module()
+        .branch_arguments(step)
+        .unwrap()
+        .next()
+        .unwrap();
+    let incoming = get_phi_args(builder.module(), parameter).unwrap();
+    row(
+        "loop",
+        &[
+            preserved_insertion,
+            builder.module().block_params(head).unwrap().next() == Some(parameter)
+                && body == true_target,
+            on_break == break_target,
+            incoming == [step_value, Some(zero)],
+        ],
+    );
+    remove_phi_args(builder.module_mut(), parameter).unwrap();
+    row(
+        "phi",
+        &[
+            builder.module().branch_arguments(loop_inst).unwrap().len() == 0
+                && builder.module().branch_arguments(step).unwrap().len() == 0,
+        ],
+    );
+
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let nested_function = builder.create_func().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(nested_function));
+    let [
+        nested_entry,
+        outer_head,
+        inner_head,
+        inner_break,
+        outer_break,
+    ] = std::array::from_fn(|_| builder.emit_block().unwrap());
+    builder.set_insert_location(InsertLocation::AtEnd(nested_entry));
+    let outer_loop = builder
+        .emit_loop(outer_head, outer_break, outer_head, &[])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(outer_head));
+    let inner_loop = builder
+        .emit_loop(inner_head, inner_break, inner_head, &[])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(inner_head));
+    builder.emit_branch(outer_break, &[]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(inner_break));
+    builder.emit_unreachable().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(outer_break));
+    builder.emit_return().unwrap();
+    let inner_region =
+        collect_blocks_in_function_loop_region(builder.module(), nested_function, inner_loop)
+            .unwrap();
+    let outer_region =
+        collect_blocks_in_function_loop_region(builder.module(), nested_function, outer_loop)
+            .unwrap();
+    row(
+        "regions",
+        &[
+            inner_region.has_multi_level_breaks,
+            inner_region.blocks == [inner_head],
+            outer_region.has_multi_level_breaks,
+            outer_region.blocks == [outer_head, inner_head],
+        ],
+    );
+
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let asm_function = builder.create_func().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(asm_function));
+    let asm_block = builder.emit_block().unwrap();
+    let var = builder.emit_var(integer, None).unwrap();
+    let asm = builder.emit_spirv_asm(Some(void_type)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(asm));
+    let first_load = builder.emit_load(var).unwrap();
+    let operand = builder.emit_spirv_asm_operand_inst(first_load).unwrap();
+    let second_load = builder.emit_load(var).unwrap();
+    let instruction = builder.emit_spirv_asm_inst(zero, &[Some(operand)]).unwrap();
+    hoist_inst_out_of_asm_blocks(builder.module_mut(), asm_block).unwrap();
+    let block_children: Vec<_> = builder.module().children(asm_block).unwrap().collect();
+    let asm_children: Vec<_> = builder.module().children(asm).unwrap().collect();
+    row(
+        "asm",
+        &[
+            block_children.get(..3) == Some([var, first_load, second_load].as_slice()),
+            block_children.get(3) == Some(&asm),
+            asm_children == [operand, instruction],
+        ],
+    );
+
+    let half = builder.get_type(IrOp::HalfType, &[]).unwrap();
+    let byte = builder.get_type(IrOp::UInt8Type, &[]).unwrap();
+    let uint = builder.get_type(IrOp::UIntType, &[]).unwrap();
+    let original = builder.get_vector_type(half, 2).unwrap();
+    let replaced =
+        replace_vector_element_type(builder.module_mut(), Some(original), integer).unwrap();
+    row(
+        "sampled",
+        &[
+            get_spirv_sampled_element_type(builder.module_mut(), original).unwrap() == float,
+            get_spirv_sampled_element_type(builder.module_mut(), byte).unwrap() == uint,
+            builder
+                .module()
+                .require(replaced)
+                .unwrap()
+                .operands()
+                .collect::<Vec<_>>()
+                == [Some(integer), Some(two)],
+        ],
+    );
+    assert!(rows.contains("loop\t1\t1\t1\t1\nphi\t1\n"), "{rows}");
+    assert!(rows.contains("regions\t1\t1\t0\t1\n"), "{rows}");
+    assert!(rows.contains("asm\t1\t1\t1\nsampled\t1\t1\t1\n"), "{rows}");
+    assert_eq!(rows, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_address_effects() {
+    use std::{env, process::Command};
+
+    use crate::{
+        ir::IrBuilder,
+        ir_util::{can_call_access_address, can_inst_have_side_effect_at_address},
+        type_system_shared::{AccessQualifier, AddressSpace},
+    };
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("address-effects").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let void = builder.get_type(IrOp::VoidType, &[]).unwrap();
+    let ptr = builder
+        .get_pointer_type(
+            IrOp::PtrType,
+            integer,
+            AccessQualifier::ReadWrite,
+            AddressSpace::Generic,
+            None,
+        )
+        .unwrap();
+    let borrow = builder
+        .get_borrow_in_param_type(integer, AddressSpace::Generic, false)
+        .unwrap();
+    let global = builder.create_global_var(integer, None).unwrap();
+    let [opaque, observer, read_none, consumer, caller] =
+        std::array::from_fn(|_| builder.create_func().unwrap());
+    builder
+        .add_decoration(observer, IrOp::NoSideEffectDecoration, &[])
+        .unwrap();
+    builder
+        .add_decoration(read_none, IrOp::ReadNoneDecoration, &[])
+        .unwrap();
+    builder
+        .add_decoration(consumer, IrOp::ReadNoneDecoration, &[])
+        .unwrap();
+    let shape = builder.get_type(IrOp::TextureShape2DType, &[]).unwrap();
+    let zero = builder.get_int_value(integer, 0).unwrap();
+    let one = builder.get_int_value(integer, 1).unwrap();
+    let texture_type = builder
+        .get_type(
+            IrOp::TextureType,
+            &[integer, shape, zero, zero, zero, one, zero, zero, zero].map(Some),
+        )
+        .unwrap();
+    let texture = builder.create_global_param(Some(texture_type)).unwrap();
+    let coord_type = builder.get_vector_type(integer, 2).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(caller));
+    let entry = builder.emit_block().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(caller));
+    let merge = builder.emit_block().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(entry));
+    let ordinary_param = builder.emit_param(Some(ptr)).unwrap();
+    let borrow_param = builder.emit_param(Some(borrow)).unwrap();
+    let local = builder.emit_var(integer, None).unwrap();
+    let other = builder.emit_var(integer, None).unwrap();
+    let handles = builder.emit_var(texture_type, None).unwrap();
+    let unknown_call = builder.emit_call(Some(void), opaque, &[]).unwrap();
+    let observe_call = builder.emit_call(Some(void), observer, &[]).unwrap();
+    let no_read_call = builder.emit_call(Some(void), read_none, &[]).unwrap();
+    let pass_address = builder
+        .emit_call(Some(void), consumer, &[Some(local)])
+        .unwrap();
+    let store = builder.emit_store(local, one).unwrap();
+    let coord = builder
+        .emit_inst(
+            IrOp::MakeVector,
+            Some(coord_type),
+            &[Some(zero), Some(zero)],
+        )
+        .unwrap();
+    let image_subscript = builder
+        .emit_inst(
+            IrOp::ImageSubscript,
+            Some(ptr),
+            &[Some(texture), Some(coord), None],
+        )
+        .unwrap();
+    let image_store = builder
+        .emit_image_store(Some(void), &[Some(texture), Some(coord), Some(one)])
+        .unwrap();
+    let image_atomic = builder
+        .emit_inst(
+            IrOp::AtomicAdd,
+            Some(integer),
+            &[Some(image_subscript), Some(one)],
+        )
+        .unwrap();
+    let fence = builder
+        .emit_inst(IrOp::MetalTextureFence, Some(void), &[Some(texture)])
+        .unwrap();
+    let extension_name = builder.get_string_value(b"test").unwrap();
+    let extension = builder
+        .emit_inst(
+            IrOp::RequireTargetExtension,
+            Some(void),
+            &[Some(extension_name)],
+        )
+        .unwrap();
+    let branch = builder.emit_branch(merge, &[Some(borrow_param)]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(merge));
+    let phi = builder.emit_param(Some(borrow)).unwrap();
+    let phi_call = builder.emit_call(Some(void), opaque, &[]).unwrap();
+    builder.emit_return().unwrap();
+
+    let mut rows = String::new();
+    for (label, call, address) in [
+        ("local", unknown_call, local),
+        ("plain-param", unknown_call, ordinary_param),
+        ("borrow-param", unknown_call, borrow_param),
+        ("phi", phi_call, phi),
+        ("global-read", observe_call, global),
+        ("global-read-none", no_read_call, global),
+        ("passed-local", pass_address, local),
+        ("distinct-local", pass_address, other),
+    ] {
+        let side_effect =
+            can_inst_have_side_effect_at_address(&mut module, caller, call, address, None).unwrap();
+        let access = can_call_access_address(&mut module, caller, call, address, None).unwrap();
+        writeln!(
+            rows,
+            "{label}\t{}\t{}",
+            u8::from(side_effect),
+            u8::from(access)
+        )
+        .unwrap();
+    }
+    for (label, inst, address) in [
+        ("store-same", store, local),
+        ("store-distinct", store, other),
+        ("branch", branch, borrow_param),
+        ("store-resource", image_store, handles),
+        ("store-texel", image_store, image_subscript),
+        ("atomic-resource", image_atomic, handles),
+        ("atomic-texel", image_atomic, image_subscript),
+        ("fence-resource", fence, handles),
+        ("fence-texel", fence, image_subscript),
+        ("require-target", extension, local),
+    ] {
+        let side_effect =
+            can_inst_have_side_effect_at_address(&mut module, caller, inst, address, None).unwrap();
+        writeln!(rows, "{label}\t{}", u8::from(side_effect)).unwrap();
+    }
+    assert!(rows.contains("global-read\t0\t1\n"), "{rows}");
+    assert!(rows.contains("borrow-param\t0\t0\nphi\t1\t1\n"), "{rows}");
+    assert!(
+        rows.contains("atomic-resource\t0\natomic-texel\t1\n"),
+        "{rows}"
+    );
+    assert_eq!(rows, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ir_diagnostics() {
+    use std::{env, process::Command};
+
+    use crate::{diagnostic_sink::DiagnosticSink, ir::IrBuilder};
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("ir-diagnostics").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"callers.slang".to_vec()),
+        b"a\nb\nc\nd\ne\nf\ng\nh\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let location = |index: u32| view.read().unwrap().range().loc_at(index * 2).unwrap();
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let int_type = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let float_type = builder.get_type(IrOp::FloatType, &[]).unwrap();
+    let type_kind = builder.get_type(IrOp::TypeKind, &[]).unwrap();
+    let void = builder.get_type(IrOp::VoidType, &[]).unwrap();
+    let [zero, one, two, eight, padding] =
+        [0, 1, 2, 8, 255].map(|value| builder.get_int_value(int_type, value).unwrap());
+    let vector = builder
+        .get_type(IrOp::VectorType, &[Some(float_type), Some(two)])
+        .unwrap();
+    let optional = builder
+        .get_type(IrOp::OptionalType, &[Some(vector)])
+        .unwrap();
+    let wrapped = builder.get_attributed_type(optional, &[]).unwrap();
+    let coop = builder
+        .get_type(
+            IrOp::CoopMatrixType,
+            &[float_type, two, eight, eight, one].map(Some),
+        )
+        .unwrap();
+    let tensor = builder
+        .get_type(
+            IrOp::TensorAddressingTensorViewType,
+            &[two, one, one, zero, padding].map(Some),
+        )
+        .unwrap();
+    let multisample = builder
+        .get_type(IrOp::SubpassInputType, &[float_type, one].map(Some))
+        .unwrap();
+    let shape = builder.get_type(IrOp::TextureShape2DType, &[]).unwrap();
+    let texture = builder
+        .get_type(
+            IrOp::TextureType,
+            &[float_type, shape, one, one, eight, two, zero, one, zero].map(Some),
+        )
+        .unwrap();
+    let interface = builder.create_interface_type(&[]).unwrap();
+    let witness = builder
+        .create_witness_table(interface, Some(int_type))
+        .unwrap();
+    let witness_name = builder.get_string_value(b"Witness").unwrap();
+    builder
+        .add_decoration(witness, IrOp::NameHintDecoration, &[Some(witness_name)])
+        .unwrap();
+    let witness_type = builder.module().data_type(witness).unwrap().unwrap();
+
+    let generic = builder.emit_generic().unwrap();
+    let base = builder.get_string_value(b"Base").unwrap();
+    builder
+        .add_decoration(generic, IrOp::NameHintDecoration, &[Some(base)])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(generic));
+    let entry = builder.emit_block().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(entry));
+    builder.emit_param(Some(type_kind)).unwrap();
+    let parameter = builder.emit_param(Some(int_type)).unwrap();
+    builder.emit_param(Some(witness_type)).unwrap();
+    let name = builder.get_string_value(b"MS").unwrap();
+    builder
+        .add_decoration(parameter, IrOp::NameHintDecoration, &[Some(name)])
+        .unwrap();
+    let generic_subpass = builder
+        .get_type(IrOp::SubpassInputType, &[float_type, parameter].map(Some))
+        .unwrap();
+    let generic_texture = builder
+        .get_type(
+            IrOp::TextureType,
+            &[
+                float_type, shape, parameter, one, eight, one, zero, zero, zero,
+            ]
+            .map(Some),
+        )
+        .unwrap();
+    builder.emit_return_value(Some(generic_subpass)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let specialize = builder
+        .emit_specialize(
+            Some(type_kind),
+            generic,
+            &[int_type, one, witness].map(Some),
+        )
+        .unwrap();
+    let unnamed = builder.create_param(Some(int_type)).unwrap();
+    let linked = builder.create_func().unwrap();
+    let symbol = builder.get_string_value(b"_SLlinked").unwrap();
+    builder
+        .add_decoration(linked, IrOp::ExportDecoration, &[Some(symbol)])
+        .unwrap();
+    let print = |module: &IrModule, output: &mut Vec<u8>, label: &[u8], id| {
+        output.extend_from_slice(label);
+        output.push(b'\t');
+        module.append_diagnostic_arg(id, output).unwrap();
+        output.push(b'\n');
+    };
+    let mut output = Vec::new();
+    print(builder.module(), &mut output, b"linked", Some(linked));
+    let name = builder.get_string_value(b"linked").unwrap();
+    builder
+        .add_decoration(linked, IrOp::NameHintDecoration, &[Some(name)])
+        .unwrap();
+    for (label, value) in [
+        (b"named".as_slice(), Some(linked)),
+        (b"wrapped", Some(wrapped)),
+        (b"coop", Some(coop)),
+        (b"tensor", Some(tensor)),
+        (b"subpass", Some(multisample)),
+        (b"generic-subpass", Some(generic_subpass)),
+        (b"texture", Some(texture)),
+        (b"generic-texture", Some(generic_texture)),
+        (b"specialization", Some(specialize)),
+        (b"unnamed", Some(unnamed)),
+        (b"none", None),
+    ] {
+        print(builder.module(), &mut output, label, value);
+    }
+
+    let functions_and_blocks: Vec<_> = (0..7)
+        .map(|index| {
+            builder.set_insert_location(InsertLocation::AtEnd(root));
+            let func = builder.create_func().unwrap();
+            let text = builder
+                .get_string_value(format!("func{index}").as_bytes())
+                .unwrap();
+            builder
+                .add_decoration(func, IrOp::NameHintDecoration, &[Some(text)])
+                .unwrap();
+            builder.set_insert_location(InsertLocation::AtEnd(func));
+            (func, builder.emit_block().unwrap())
+        })
+        .collect();
+    let (first_func, first_block) = functions_and_blocks[0];
+    builder
+        .module_mut()
+        .set_source_loc(first_block, location(0))
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(first_block));
+    let start = builder.emit_return().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(functions_and_blocks[6].1));
+    let oldest_call = builder.emit_call(Some(void), first_func, &[]).unwrap();
+    builder
+        .module_mut()
+        .set_source_loc(oldest_call, location(7))
+        .unwrap();
+    for (index, pair) in functions_and_blocks.windows(2).enumerate() {
+        builder.set_insert_location(InsertLocation::AtEnd(pair[1].1));
+        let call = builder.emit_call(Some(void), pair[0].0, &[]).unwrap();
+        builder
+            .module_mut()
+            .set_source_loc(call, location(index as u32 + 1))
+            .unwrap();
+        builder.emit_return().unwrap();
+    }
+    let inherited = module.get_diagnostic_pos(Some(start)).unwrap() == location(0);
+    let absent = module.get_diagnostic_pos(None).unwrap().is_valid();
+    output.extend_from_slice(
+        format!("position\t{}\t{}\n", u8::from(inherited), u8::from(absent)).as_bytes(),
+    );
+    let mut sink = DiagnosticSink::new(Some(sources), None);
+    module.diagnose_call_stack(start, &mut sink).unwrap();
+    output.extend_from_slice(sink.output());
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        text.contains("wrapped\tOptional<vector<float,2>>\n"),
+        "{text}"
+    );
+    assert!(text.contains("tensor\tTensorView<2,1,1,0,255>\n"), "{text}");
+    assert!(text.contains("specialization\tBase<1>\n"), "{text}");
+    assert!(text.contains("position\t1\t0\n"), "{text}");
+    assert_eq!(text.matches("see call to").count(), 5, "{text}");
+    assert!(text.contains("see call to 'func4'"), "{text}");
+    assert!(!text.contains("see call to 'func5'"), "{text}");
+    assert_eq!(text, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_dominator_traversal_and_tree_queries() {
+    use std::{env, process::Command, sync::Arc};
+
+    use indexmap::IndexSet;
+
+    use crate::{
+        ir::IrBuilder,
+        ir_dominators::{
+            compute_postorder_with_reachability, get_postorder_on_reverse_cfg,
+            get_reverse_mirrored_postorder,
+        },
+    };
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("dominators").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let function = builder.create_func().unwrap();
+    let mut blocks = Vec::new();
+    for _ in 0..9 {
+        builder.set_insert_location(InsertLocation::AtEnd(function));
+        blocks.push(builder.emit_block().unwrap());
+    }
+    let condition = builder.get_bool_value(true).unwrap();
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(blocks[0]));
+    let first = builder.emit_var(integer, None).unwrap();
+    let second = builder.emit_var(integer, None).unwrap();
+    builder
+        .emit_conditional_branch(condition, blocks[1], blocks[2])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(blocks[1]));
+    builder.emit_branch(blocks[3], &[]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(blocks[2]));
+    builder
+        .emit_conditional_branch(condition, blocks[3], blocks[8])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(blocks[3]));
+    builder
+        .emit_conditional_branch(condition, blocks[4], blocks[5])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(blocks[4]));
+    builder.emit_return().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(blocks[5]));
+    builder.emit_missing_return().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(blocks[6]));
+    builder.emit_branch(blocks[3], &[]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(blocks[7]));
+    builder.emit_branch(blocks[7], &[]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(blocks[8]));
+    builder.emit_branch(blocks[2], &[]).unwrap();
+
+    let tree = builder
+        .module_mut()
+        .find_or_create_dominator_tree(function)
+        .unwrap()
+        .unwrap();
+    let module = builder.module();
+    let block_number = |block| {
+        blocks
+            .iter()
+            .copied()
+            .position(|id| Some(id) == block)
+            .map_or(-1, |index| index as i32)
+    };
+    let print_order = |out: &mut String, label, order: &[InstId]| {
+        out.push_str(label);
+        for &block in order {
+            write!(out, "\t{}", block_number(Some(block))).unwrap();
+        }
+        out.push('\n');
+    };
+    let mut output = String::new();
+    let mut forward = vec![blocks[7]];
+    let mut reachable = IndexSet::new();
+    compute_postorder_with_reachability(module, function, &mut forward, &mut reachable, false)
+        .unwrap();
+    print_order(&mut output, "forward", &forward);
+    print_order(
+        &mut output,
+        "mirrored",
+        &get_reverse_mirrored_postorder(module, function).unwrap(),
+    );
+    print_order(
+        &mut output,
+        "reverse-cfg",
+        &get_postorder_on_reverse_cfg(module, function).unwrap(),
+    );
+    output.push_str("reachable");
+    for block in &blocks {
+        write!(output, "\t{}", u8::from(reachable.contains(block))).unwrap();
+    }
+    output.push('\n');
+    print_order(
+        &mut output,
+        "discovery",
+        &reachable.into_iter().collect::<Vec<_>>(),
+    );
+    writeln!(
+        output,
+        "cache\t{}",
+        u8::from(Arc::ptr_eq(
+            &tree,
+            &module.find_dominator_tree(function).unwrap()
+        ))
+    )
+    .unwrap();
+    output.push_str("idom");
+    for &block in &blocks {
+        write!(
+            output,
+            "\t{}",
+            block_number(tree.immediate_dominator(block))
+        )
+        .unwrap();
+    }
+    output.push('\n');
+    print_order(
+        &mut output,
+        "entry-children",
+        &tree
+            .immediately_dominated_blocks(blocks[0])
+            .collect::<Vec<_>>(),
+    );
+    print_order(
+        &mut output,
+        "entry-descendants",
+        &tree
+            .properly_dominated_blocks(blocks[0])
+            .collect::<Vec<_>>(),
+    );
+    print_order(
+        &mut output,
+        "join-children",
+        &tree
+            .immediately_dominated_blocks(blocks[3])
+            .collect::<Vec<_>>(),
+    );
+    print_order(
+        &mut output,
+        "dead-descendants",
+        &tree
+            .properly_dominated_blocks(blocks[6])
+            .collect::<Vec<_>>(),
+    );
+    write!(output, "dominates").unwrap();
+    for result in [
+        tree.properly_dominates(blocks[6], blocks[6]),
+        tree.dominates(blocks[6], blocks[4]),
+        tree.immediately_dominates(blocks[2], blocks[8]),
+        tree.dominates_inst(module, first, second).unwrap(),
+        tree.dominates_inst(module, second, first).unwrap(),
+    ] {
+        write!(output, "\t{}", u8::from(result)).unwrap();
+    }
+    output.push('\n');
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+fn fixture_module() -> (IrModule, SourceManager) {
+    let mut names = NamePool::default();
+    let mut module = IrModule::new();
+    let root = module.root();
+    module.set_name(Some(names.intern(b"ir_fixture")));
+    let ty = module.allocate_inst(IrOp::IntType, 0).unwrap();
+    let literal = module.allocate_inst(IrOp::IntLit, 0).unwrap();
+    module
+        .set_payload(literal, InstPayload::Integer((-903i64) as u64))
+        .unwrap();
+    let flag = module.allocate_inst(IrOp::BoolLit, 0).unwrap();
+    module.set_payload(flag, InstPayload::Integer(1)).unwrap();
+    let floating = module.allocate_inst(IrOp::FloatLit, 0).unwrap();
+    module
+        .set_payload(floating, InstPayload::Float(FLOAT_BITS))
+        .unwrap();
+    let pointer = module.allocate_inst(IrOp::PtrLit, 0).unwrap();
+    module
+        .set_payload(pointer, InstPayload::Pointer(POINTER_BITS))
+        .unwrap();
+    let void_literal = module.allocate_inst(IrOp::VoidLit, 0).unwrap();
+    let string = module.allocate_inst(IrOp::StringLit, 0).unwrap();
+    module
+        .set_payload(string, InstPayload::Bytes(SYMBOL.to_vec()))
+        .unwrap();
+    let blob = module.allocate_inst(IrOp::BlobLit, 0).unwrap();
+    module
+        .set_payload(blob, InstPayload::Bytes(b"a\0\xff".to_vec()))
+        .unwrap();
+    let first = module.allocate_inst(IrOp::GlobalConstant, 1).unwrap();
+    let second = module.allocate_inst(IrOp::GlobalConstant, 1).unwrap();
+    let export_a = module.allocate_inst(IrOp::ExportDecoration, 1).unwrap();
+    let export_b = module.allocate_inst(IrOp::ExportDecoration, 1).unwrap();
+
+    for id in [
+        literal,
+        string,
+        ty,
+        first,
+        blob,
+        flag,
+        floating,
+        pointer,
+        void_literal,
+        second,
+    ] {
+        module.insert(id, InsertLocation::AtEnd(root)).unwrap();
+    }
+    module
+        .insert(export_a, InsertLocation::AtStart(first))
+        .unwrap();
+    module
+        .insert(export_b, InsertLocation::AtStart(second))
+        .unwrap();
+    for id in [literal, first, second] {
+        module.set_full_type(id, Some(ty)).unwrap();
+    }
+    for (id, operand) in [
+        (first, literal),
+        (second, literal),
+        (export_a, string),
+        (export_b, string),
+    ] {
+        module
+            .init_use(
+                UseId {
+                    user: id,
+                    slot: UseSlot::Operand(0),
+                },
+                Some(operand),
+            )
+            .unwrap();
+    }
+
+    let sources = SourceManager::default();
+    let file = sources
+        .create_source_file_with_string(PathInfo::from_string(b"ir.slang".to_vec()), b"ab\ncd\n");
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(4).unwrap();
+    module.set_source_loc(first, loc).unwrap();
+    module.set_source_loc(second, loc).unwrap();
+
+    (module, sources)
+}
+
+fn fixture() -> Vec<u8> {
+    let (module, sources) = fixture_module();
+    let mut builder = Builder::default();
+    let mut cursor = BuildCursor::new(&mut builder);
+    cursor.begin_list(SerialBinary::CONTAINER);
+    let mut locations = SerialSourceLocWriter::new(sources);
+    write_serialized_module_ir(&mut cursor, &module, Some(&mut locations)).unwrap();
+    let mut data = SerialSourceLocData::default();
+    locations.write(&mut data).unwrap();
+    assert_eq!(data.write_to(&mut cursor), 0);
+    cursor.end();
+    builder.write_to_blob().unwrap().buffer().unwrap().to_vec()
+}
+
+fn restore(image: &[u8]) -> (IrModule, SourceManager, String) {
+    let root = RootChunk::from_bytes(image).unwrap().list();
+    let ir = root
+        .find_data(IrModulePropertyKeys::IR_MODULE)
+        .unwrap()
+        .unwrap();
+    let mut compiler = Vec::new();
+    let mut name = Vec::new();
+    let mut version = 0;
+    let mut wire_version = 0;
+    read_serialized_module_info(
+        ir.chunk(),
+        Some(&mut compiler),
+        &mut version,
+        Some(&mut name),
+        Some(&mut wire_version),
+    )
+    .unwrap();
+    assert_eq!(compiler, PINNED_COMPILER_VERSION);
+    assert_eq!(name, b"ir_fixture");
+    let metadata = format!(
+        "{version}\t{wire_version}\t{}\t{}\n",
+        String::from_utf8_lossy(&compiler),
+        String::from_utf8_lossy(&name)
+    );
+
+    let debug = root.find_list(SerialSourceLocData::DEBUG).unwrap().unwrap();
+    let mut data = SerialSourceLocData::default();
+    data.read_from(debug).unwrap();
+    let destination = SourceManager::default();
+    let mut locs = SerialSourceLocReader::default();
+    locs.read(&data, Some(&destination)).unwrap();
+    let mut names = NamePool::default();
+    let mut module = None;
+    read_serialized_module_ir(ir.chunk(), &mut names, Some(&mut locs), &mut module).unwrap();
+    let module = module.unwrap();
+    assert_eq!(module.name(), names.lookup(b"ir_fixture").as_ref());
+    (module, destination, metadata)
+}
+
+fn snapshot(image: &[u8]) -> String {
+    let (module, sources, mut snapshot) = restore(image);
+    writeln!(
+        snapshot,
+        "symbols\t{}",
+        module.find_mangled_name(SYMBOL).len()
+    )
+    .unwrap();
+
+    let mut instructions = Vec::new();
+    let mut stack = vec![module.root()];
+    while let Some(id) = stack.pop() {
+        instructions.push(id);
+        let children: Vec<_> = module.decorations_and_children(id).unwrap().collect();
+        stack.extend(children.into_iter().rev());
+    }
+    let indices: HashMap<_, _> = instructions
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| (id, index as isize))
+        .collect();
+    let index_of = |id: Option<InstId>| id.map_or(-1, |id| indices[&id]);
+    for id in instructions {
+        let inst = module.inst(id).unwrap();
+        write!(
+            snapshot,
+            "{}\t{}\t{}",
+            inst.op().raw(),
+            index_of(inst.parent()),
+            index_of(inst.full_type())
+        )
+        .unwrap();
+        for target in inst.operands() {
+            write!(snapshot, "\t{}", index_of(target)).unwrap();
+        }
+        if inst.source_loc.is_valid() {
+            let loc = sources.humane_loc(inst.source_loc, SourceLocType::Nominal);
+            write!(
+                snapshot,
+                "\t{}:{}:{}",
+                String::from_utf8_lossy(&loc.path.found_path),
+                loc.line,
+                loc.column
+            )
+            .unwrap();
+        }
+        match inst.payload() {
+            InstPayload::Integer(bits) => write!(snapshot, "\t{}", *bits as i64).unwrap(),
+            InstPayload::Float(bits) => write!(snapshot, "\t{bits}").unwrap(),
+            InstPayload::Pointer(bits) => write!(snapshot, "\t{bits}").unwrap(),
+            InstPayload::Bytes(bytes) => {
+                write!(snapshot, "\t{}", bytes.len()).unwrap();
+                for byte in bytes {
+                    write!(snapshot, ":{byte}").unwrap();
+                }
+            }
+            InstPayload::None => {}
+        }
+        snapshot.push_str("\tuses");
+        for edge in module.uses(id).unwrap() {
+            write!(snapshot, ":{}:", indices[&edge.user]).unwrap();
+            match edge.slot {
+                UseSlot::FullType => snapshot.push('t'),
+                UseSlot::Operand(index) => write!(snapshot, "{index}").unwrap(),
+            }
+        }
+        snapshot.push('\n');
+    }
+    snapshot
+}
+
+#[test]
+fn ir_round_trip_builds_forward_refs_use_order_and_mangled_names() {
+    let image = fixture();
+    let (module, source_mgr, _) = restore(&image);
+    let globals = module.find_mangled_name(SYMBOL);
+    assert_eq!(globals.len(), 2);
+    let first = module.inst(globals[0]).unwrap();
+    let second = module.inst(globals[1]).unwrap();
+    assert_eq!(first.operand(0), second.operand(0));
+    assert_eq!(first.full_type(), second.full_type());
+    let literal = first.operand(0).unwrap();
+    assert_eq!(
+        module
+            .uses(literal)
+            .unwrap()
+            .map(|edge| edge.user)
+            .collect::<Vec<_>>(),
+        [globals[1], globals[0]]
+    );
+    assert_eq!(
+        module.inst(literal).unwrap().payload(),
+        &InstPayload::Integer((-903i64) as u64)
+    );
+    let children = module.children(module.root()).unwrap().collect::<Vec<_>>();
+    assert_eq!(
+        children
+            .iter()
+            .map(|&id| module.inst(id).unwrap().op())
+            .collect::<Vec<_>>(),
+        [
+            IrOp::IntType,
+            IrOp::GlobalConstant,
+            IrOp::GlobalConstant,
+            IrOp::IntLit,
+            IrOp::BoolLit,
+            IrOp::FloatLit,
+            IrOp::PtrLit,
+            IrOp::VoidLit,
+            IrOp::StringLit,
+            IrOp::BlobLit,
+        ]
+    );
+    assert_eq!(
+        module.inst(children[5]).unwrap().payload(),
+        &InstPayload::Float(FLOAT_BITS)
+    );
+    assert_eq!(
+        module.inst(children[6]).unwrap().payload(),
+        &InstPayload::Pointer(POINTER_BITS)
+    );
+    assert_eq!(
+        module.inst(children[7]).unwrap().payload(),
+        &InstPayload::None
+    );
+    let loc = source_mgr.humane_loc(first.source_loc, SourceLocType::Nominal);
+    assert_eq!(loc.path.found_path, b"ir.slang");
+    assert_eq!((loc.line, loc.column), (2, 2));
+}
+
+#[test]
+fn unsupported_serialization_version_is_reported_before_loading_the_graph() {
+    let mut bytes = fixture();
+    let ir = RootChunk::from_bytes(&bytes)
+        .unwrap()
+        .list()
+        .find_data(IrModulePropertyKeys::IR_MODULE)
+        .unwrap()
+        .unwrap();
+    let payload_at = ir.payload().as_ptr().addr() - bytes.as_ptr().addr();
+    let root = crate::fossil::get_root_value(ir.payload()).unwrap();
+    let version_at = payload_at + root.field(0).unwrap().data_offset().unwrap();
+    bytes[version_at..version_at + 8].copy_from_slice(&17u64.to_ne_bytes());
+    let ir = RootChunk::from_bytes(&bytes)
+        .unwrap()
+        .list()
+        .find_data(IrModulePropertyKeys::IR_MODULE)
+        .unwrap()
+        .unwrap();
+    let mut serialization_version = 0;
+    let mut module_version = u64::MAX;
+    assert_eq!(
+        read_serialized_module_info(
+            ir.chunk(),
+            None,
+            &mut module_version,
+            None,
+            Some(&mut serialization_version)
+        ),
+        Err(MetadataError::UnsupportedVersion)
+    );
+    assert_eq!(serialization_version, 17);
+    assert_eq!(module_version, u64::MAX);
+    let mut output = None;
+    assert_eq!(
+        read_serialized_module_ir(ir.chunk(), &mut NamePool::default(), None, &mut output),
+        Err(ModuleError::Metadata(MetadataError::UnsupportedVersion))
+    );
+    assert!(output.is_none());
+}
+
+#[test]
+fn unknown_stable_opcode_publishes_the_partial_module_and_reports_failure() {
+    let mut bytes = fixture();
+    let ir = RootChunk::from_bytes(&bytes)
+        .unwrap()
+        .list()
+        .find_data(IrModulePropertyKeys::IR_MODULE)
+        .unwrap()
+        .unwrap();
+    let payload_at = ir.payload().as_ptr().addr() - bytes.as_ptr().addr();
+    let table = get_root_value(ir.payload())
+        .unwrap()
+        .field(2)
+        .unwrap()
+        .ptr_target()
+        .unwrap()
+        .unwrap()
+        .field(2)
+        .unwrap()
+        .field(0)
+        .unwrap()
+        .ptr_target()
+        .unwrap()
+        .unwrap();
+    let known = Scalar::Int32(get_opcode_stable_name(IrOp::VoidLit) as i32);
+    let opcode = (0..table.element_count().unwrap())
+        .map(|index| table.element(index).unwrap().field(0).unwrap())
+        .find(|field| field.scalar() == Ok(known))
+        .unwrap();
+    let opcode_at = payload_at + opcode.data_offset().unwrap();
+    bytes[opcode_at..opcode_at + 4].copy_from_slice(&(-1i32).to_ne_bytes());
+    let ir = RootChunk::from_bytes(&bytes)
+        .unwrap()
+        .list()
+        .find_data(IrModulePropertyKeys::IR_MODULE)
+        .unwrap()
+        .unwrap();
+
+    let mut output = None;
+    let mut names = NamePool::default();
+    assert_eq!(
+        read_serialized_module_ir(ir.chunk(), &mut names, None, &mut output),
+        Err(ModuleError::UnrecognizedInstructions)
+    );
+    let module = output.unwrap();
+    assert!(
+        module
+            .children(module.root())
+            .unwrap()
+            .any(|id| module.inst(id).unwrap().op() == IrOp::Unrecognized)
+    );
+    assert_eq!(module.name(), names.lookup(b"ir_fixture").as_ref());
+    assert!(module.find_mangled_name(SYMBOL).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_ir_modules_match_bytes_and_cross_read() {
+    use std::{
+        env,
+        io::Write as _,
+        process::{Command, Stdio},
+    };
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(&probe).arg("write").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let wrapped = fixture();
+    let mut reader = Command::new(probe)
+        .arg("read")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    reader.stdin.take().unwrap().write_all(&wrapped).unwrap();
+    let native_read = reader.wait_with_output().unwrap();
+    assert!(
+        native_read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native_read.stderr)
+    );
+    assert_eq!(
+        snapshot(&native.stdout),
+        String::from_utf8(native_read.stdout).unwrap()
+    );
+    assert_eq!(wrapped, native.stdout);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_builders_match_literal_bits_array_identity_and_specialization_rate() {
+    use std::{env, process::Command};
+
+    use crate::ir::IrBuilder;
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("builder").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    let cases = [
+        (IrOp::FloatType, f64::from_bits(0xfff0_0008_4000_0000)),
+        (IrOp::FloatType, -0.0),
+        (IrOp::HalfType, 1023.5 / (1u32 << 24) as f64),
+        (IrOp::FloatE4M3Type, 15.0 / 1024.0),
+        (IrOp::FloatE5M2Type, 7.0 / (1u32 << 17) as f64),
+        (IrOp::BFloat16Type, 1.0 + 1.0 / 256.0),
+    ];
+    let mut output = String::new();
+    for (op, input) in cases {
+        let ty = builder.get_type(op, &[]).unwrap();
+        let first = builder.get_float_value(ty, input).unwrap();
+        let second = builder.get_float_value(ty, input).unwrap();
+        let InstPayload::Float(bits) = builder.module().inst(first).unwrap().payload() else {
+            panic!("the builder returned a non-float payload");
+        };
+        writeln!(
+            output,
+            "{}\t{}\t{}",
+            op.raw(),
+            bits,
+            u8::from(first == second)
+        )
+        .unwrap();
+    }
+
+    let int_type = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let float_type = builder.get_type(IrOp::FloatType, &[]).unwrap();
+    let uint_type = builder.get_type(IrOp::UIntType, &[]).unwrap();
+    let unsigned_length = builder.get_int_value(uint_type, 8).unwrap();
+    let signed_length = builder.get_int_value(int_type, 8).unwrap();
+    let array = builder
+        .get_array_type_base(IrOp::ArrayType, float_type, Some(unsigned_length), None)
+        .unwrap();
+    let equivalent = builder
+        .get_array_type_base(IrOp::ArrayType, float_type, Some(signed_length), None)
+        .unwrap();
+    writeln!(
+        output,
+        "array\t{}\t{}",
+        u8::from(array == equivalent),
+        u8::from(builder.module().inst(array).unwrap().operand(1) == Some(signed_length))
+    )
+    .unwrap();
+
+    let spec_rate = builder.get_type(IrOp::SpecConstRate, &[]).unwrap();
+    let const_expr = builder.get_type(IrOp::ConstExprRate, &[]).unwrap();
+    let spec_int = builder
+        .get_rate_qualified_type(spec_rate, int_type)
+        .unwrap();
+    let const_int = builder
+        .get_rate_qualified_type(const_expr, int_type)
+        .unwrap();
+    let spec_float = builder
+        .get_rate_qualified_type(spec_rate, float_type)
+        .unwrap();
+    let mut global_param = |ty| {
+        let module = builder.module_mut();
+        let id = module.allocate_inst(IrOp::GlobalParam, 0).unwrap();
+        module.set_full_type(id, Some(ty)).unwrap();
+        module.insert(id, InsertLocation::AtEnd(root)).unwrap();
+        id
+    };
+    let specialization = global_param(spec_int);
+    let runtime = global_param(int_type);
+    let float_specialization = global_param(spec_float);
+    let half = builder.get_float_value(float_type, 0.5).unwrap();
+    let constant_args = [Some(specialization), Some(signed_length)];
+    let mixed_args = [Some(specialization), Some(runtime)];
+    let floating_args = [Some(float_specialization), Some(half)];
+    let sum = builder
+        .create_inst(IrOp::Add, Some(const_int), &constant_args, &[])
+        .unwrap();
+    let same_sum = builder
+        .create_inst(IrOp::Add, Some(int_type), &constant_args, &[])
+        .unwrap();
+    let mixed = builder
+        .create_inst(IrOp::Add, Some(int_type), &mixed_args, &[])
+        .unwrap();
+    let floating = builder
+        .create_inst(IrOp::Add, Some(float_type), &floating_args, &[])
+        .unwrap();
+    let module = builder.module();
+    let facts = [
+        sum == same_sum,
+        module.inst(sum).unwrap().full_type() == Some(spec_int),
+        module.inst(sum).unwrap().parent() == Some(root),
+        module.inst(mixed).unwrap().parent().is_none(),
+        module.inst(floating).unwrap().parent().is_none(),
+    ];
+    output.push_str("spec");
+    for fact in facts {
+        write!(output, "\t{}", u8::from(fact)).unwrap();
+    }
+    output.push('\n');
+    assert_eq!(output.as_bytes(), native.stdout.as_slice());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_builders_match_debug_defaults_and_resource_operand_lists() {
+    use std::{env, process::Command};
+
+    use crate::ir::IrBuilder;
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe)
+        .arg("structured-builder")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let source = builder
+        .emit_debug_source(b"debug.slang", b"int f() {}", true)
+        .unwrap();
+    let compilation = builder.emit_debug_compilation_unit(source).unwrap();
+    let name = builder.get_string_value(b"f").unwrap();
+    let line = builder.get_default_int_value(7).unwrap();
+    let column = builder.get_default_int_value(1).unwrap();
+    let function = builder
+        .emit_debug_function(name, line, column, source, integer, None)
+        .unwrap();
+    let with_parent = builder
+        .emit_debug_function(name, line, column, source, integer, Some(compilation))
+        .unwrap();
+    let scope = builder
+        .emit_debug_lexical_block(source, line, column, function)
+        .unwrap();
+    let var = builder
+        .emit_debug_var(integer, source, line, column, scope, None)
+        .unwrap();
+    let parameter = builder
+        .emit_debug_var(integer, source, line, column, scope, Some(column))
+        .unwrap();
+    let inline_site = builder
+        .emit_debug_inlined_at(line, column, source, function, None)
+        .unwrap();
+    let nested = builder
+        .emit_debug_inlined_at(line, column, source, function, Some(inline_site))
+        .unwrap();
+    let mut output = String::from("debug");
+    for id in [function, with_parent, var, parameter, inline_site, nested] {
+        write!(
+            output,
+            "\t{}",
+            builder.module().inst(id).unwrap().operand_count()
+        )
+        .unwrap();
+    }
+    let outer = builder.module().inst(nested).unwrap().operand(4);
+    writeln!(output, "\t{}", u8::from(outer == Some(inline_site))).unwrap();
+
+    let short_length = builder.get_default_int_value(2).unwrap();
+    let boundary_length = builder.get_default_int_value(4096).unwrap();
+    let long_length = builder.get_default_int_value(4097).unwrap();
+    let short = builder
+        .get_array_type_base(IrOp::ArrayType, integer, Some(short_length), None)
+        .unwrap();
+    let long = builder
+        .get_array_type_base(IrOp::ArrayType, integer, Some(long_length), None)
+        .unwrap();
+    let boundary_type = builder
+        .get_array_type_base(IrOp::ArrayType, integer, Some(boundary_length), None)
+        .unwrap();
+    let array = builder
+        .emit_default_construct(short, false)
+        .unwrap()
+        .unwrap();
+    let deferred = builder.emit_default_construct(long, true).unwrap().unwrap();
+    let boundary = builder
+        .emit_default_construct(boundary_type, false)
+        .unwrap()
+        .unwrap();
+    let has_no_expanded_long_default = builder
+        .emit_default_construct(long, false)
+        .unwrap()
+        .is_none();
+    let array = builder.module().inst(array).unwrap();
+    writeln!(
+        output,
+        "default\t{}\t{}\t{}\t{}\t{}\t{}",
+        array.op().raw(),
+        array.operand_count(),
+        u8::from(array.operand(0) == array.operand(1)),
+        u8::from(has_no_expanded_long_default),
+        builder.module().inst(deferred).unwrap().op().raw(),
+        builder.module().inst(boundary).unwrap().operand_count()
+    )
+    .unwrap();
+
+    let interface = builder
+        .module_mut()
+        .allocate_inst(IrOp::InterfaceType, 0)
+        .unwrap();
+    builder
+        .module_mut()
+        .insert(interface, InsertLocation::AtEnd(root))
+        .unwrap();
+    let matrix_ty = builder
+        .get_type(
+            IrOp::CoopMatrixType,
+            &[interface, column, line, line, column].map(Some),
+        )
+        .unwrap();
+    let matrix = builder
+        .emit_default_construct(matrix_ty, false)
+        .unwrap()
+        .unwrap();
+    let matrix = builder.module().inst(matrix).unwrap();
+    writeln!(
+        output,
+        "coop\t{}\t{}\t{}",
+        matrix.op().raw(),
+        matrix.operand_count(),
+        u8::from(matrix.operand(0).is_none())
+    )
+    .unwrap();
+
+    let heap = builder.emit_spirv_resource_descriptor_heap().unwrap();
+    let value = builder.get_default_int_value(50).unwrap();
+    let alignment = builder.get_default_int_value(16).unwrap();
+    let default_store = builder
+        .emit_byte_address_buffer_store(heap, column, None, value)
+        .unwrap();
+    let aligned_store = builder
+        .emit_byte_address_buffer_store(heap, column, Some(alignment), value)
+        .unwrap();
+    let null_alignment = builder
+        .emit_byte_address_buffer_store_with_alignment(heap, column, None, value)
+        .unwrap();
+    let module = builder.module();
+    let default_store = module.inst(default_store).unwrap();
+    let default_alignment = default_store.operand(2).unwrap();
+    let alignment_ty = module
+        .inst(module.data_type(default_alignment).unwrap().unwrap())
+        .unwrap()
+        .op();
+    let InstPayload::Integer(bits) = module.inst(default_alignment).unwrap().payload() else {
+        panic!("the default alignment must be an integer");
+    };
+    writeln!(
+        output,
+        "resource\t{}\t{}\t{}\t{}\t{}\t{}",
+        default_store.operand_count(),
+        alignment_ty.raw(),
+        *bits as i64,
+        u8::from(module.inst(aligned_store).unwrap().operand(2) == Some(alignment)),
+        module.inst(null_alignment).unwrap().operand_count(),
+        u8::from(module.inst(null_alignment).unwrap().operand(2).is_none())
+    )
+    .unwrap();
+    assert_eq!(output.as_bytes(), native.stdout.as_slice());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_casts_match_opcode_sequences_shape_and_pointer_width_indices() {
+    use std::{env, process::Command};
+
+    use crate::ir::IrBuilder;
+
+    fn global_param(builder: &mut IrBuilder<'_>, ty: InstId) -> InstId {
+        let module = builder.module_mut();
+        let id = module.allocate_inst(IrOp::GlobalParam, 0).unwrap();
+        module.set_full_type(id, Some(ty)).unwrap();
+        module
+            .insert(id, InsertLocation::AtEnd(module.root()))
+            .unwrap();
+        id
+    }
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("casts").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let f32 = builder.get_type(IrOp::FloatType, &[]).unwrap();
+    let i32 = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let boolean = builder.get_type(IrOp::BoolType, &[]).unwrap();
+    let floating = builder.get_float_value(f32, -2.75).unwrap();
+    let compared = builder.emit_cast(boolean, floating, true).unwrap().unwrap();
+    let constexpr_compare = builder.emit_constexpr_cast(boolean, floating).unwrap();
+    let void = builder.get_type(IrOp::VoidType, &[]).unwrap();
+    let discarded = builder.emit_cast(void, floating, true).unwrap().unwrap();
+    let rate = builder.get_type(IrOp::ConstExprRate, &[]).unwrap();
+    let const_ty = builder.get_rate_qualified_type(rate, i32).unwrap();
+    let qualified = builder
+        .emit_cast(const_ty, floating, false)
+        .unwrap()
+        .unwrap();
+    let string = builder.get_string_value(b"x").unwrap();
+    let rejects_other = builder.emit_cast(i32, string, false).unwrap().is_none();
+    let builtin = builder.emit_cast(i32, string, true).unwrap().unwrap();
+    let graph = builder.module();
+    let compared = graph.inst(compared).unwrap();
+    let constexpr_compare = graph.inst(constexpr_compare).unwrap();
+    let qualified = graph.inst(qualified).unwrap();
+    let mut output = String::new();
+    writeln!(
+        output,
+        "cast\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        compared.op().raw(),
+        compared.operand_count(),
+        constexpr_compare.op().raw(),
+        constexpr_compare.operand_count(),
+        graph.inst(discarded).unwrap().op().raw(),
+        qualified.op().raw(),
+        u8::from(qualified.full_type() == Some(const_ty)),
+        u8::from(rejects_other),
+        graph.inst(builtin).unwrap().op().raw(),
+    )
+    .unwrap();
+
+    let enum_ty = builder
+        .module_mut()
+        .allocate_inst(IrOp::EnumType, 1)
+        .unwrap();
+    builder
+        .module_mut()
+        .init_use(
+            UseId {
+                user: enum_ty,
+                slot: UseSlot::Operand(0),
+            },
+            Some(i32),
+        )
+        .unwrap();
+    builder
+        .module_mut()
+        .insert(enum_ty, InsertLocation::AtEnd(root))
+        .unwrap();
+    let rows = builder.get_int_value(i32, 2).unwrap();
+    let columns = builder.get_int_value(i32, 3).unwrap();
+    let layout = builder.get_int_value(i32, 1).unwrap();
+    let from = builder
+        .get_type(
+            IrOp::MatrixType,
+            &[enum_ty, rows, columns, layout].map(Some),
+        )
+        .unwrap();
+    let to = builder
+        .get_type(IrOp::MatrixType, &[f32, rows, columns, layout].map(Some))
+        .unwrap();
+    let from = global_param(&mut builder, from);
+    let converted = builder.emit_cast(to, from, true).unwrap().unwrap();
+    let graph = builder.module();
+    let converted = graph.inst(converted).unwrap();
+    let middle = graph.inst(converted.operand(0).unwrap()).unwrap();
+    let middle_ty = graph.inst(middle.full_type().unwrap()).unwrap();
+    writeln!(
+        output,
+        "chain\t{}\t{}\t{}\t{}",
+        middle.op().raw(),
+        converted.op().raw(),
+        graph
+            .inst(middle_ty.operand(0).unwrap())
+            .unwrap()
+            .op()
+            .raw(),
+        u8::from(
+            middle_ty
+                .operands()
+                .skip(1)
+                .eq([Some(rows), Some(columns), Some(layout)])
+        ),
+    )
+    .unwrap();
+
+    let vec2_ty = builder.get_vector_type(i32, 2).unwrap();
+    let vec3_ty = builder.get_vector_type(i32, 3).unwrap();
+    let vec4_ty = builder.get_vector_type(i32, 4).unwrap();
+    let vec3 = global_param(&mut builder, vec3_ty);
+    let shrink = builder.emit_vector_reshape(vec2_ty, vec3).unwrap();
+    let grow = builder.emit_vector_reshape(vec4_ty, vec3).unwrap();
+    let graph = builder.module();
+    let shrink = graph.inst(shrink).unwrap();
+    let grow = graph.inst(grow).unwrap();
+    let InstPayload::Integer(zero) = graph.inst(grow.operand(3).unwrap()).unwrap().payload() else {
+        panic!("vector tail must be the integer zero");
+    };
+    writeln!(
+        output,
+        "reshape\t{}\t{}\t{}\t{}\t{}",
+        shrink.op().raw(),
+        shrink.operand_count(),
+        grow.op().raw(),
+        grow.operand_count(),
+        *zero as i64,
+    )
+    .unwrap();
+
+    let tuple = builder.emit_make_tuple_inferred(&[rows, columns]).unwrap();
+    let second = builder
+        .emit_get_tuple_element_constant_index(Some(i32), tuple, 1)
+        .unwrap();
+    write!(output, "tuple\t{}", u8::from(second == Some(columns))).unwrap();
+    if let Ok(wide) = usize::try_from(1u64 << 32) {
+        let wide = builder
+            .emit_get_tuple_element_constant_index(Some(i32), tuple, wide)
+            .unwrap()
+            .unwrap();
+        let graph = builder.module();
+        let wide = graph.inst(wide).unwrap();
+        let InstPayload::Integer(bits) = graph.inst(wide.operand(1).unwrap()).unwrap().payload()
+        else {
+            panic!("the narrowed tuple index must be an integer");
+        };
+        write!(output, "\t{}\t{}", wide.op().raw(), *bits as i64).unwrap();
+    }
+    output.push('\n');
+    assert_eq!(output.as_bytes(), native.stdout.as_slice());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_global_placement_linking_order_and_memory_attributes() {
+    use std::{env, process::Command};
+
+    use crate::{ir::IrBuilder, type_system_shared::AnnotationKind};
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("declarations").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let detached = builder.create_generic().unwrap();
+    let generic = builder.emit_generic().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(generic));
+    let first = builder.emit_block().unwrap();
+    let marker = builder
+        .add_decoration(first, IrOp::KeepAliveDecoration, &[])
+        .unwrap();
+    let same_marker = builder
+        .add_decoration(first, IrOp::KeepAliveDecoration, &[])
+        .unwrap();
+    let ordinary = builder.emit_var(integer, None).unwrap();
+    let tail = builder.emit_param(Some(integer)).unwrap();
+    let head = builder.emit_param_at_head(Some(integer)).unwrap();
+    let second = builder.emit_block().unwrap();
+    let module = builder.module();
+    let facts = [
+        module.inst(detached).unwrap().parent().is_none(),
+        module.inst(generic).unwrap().parent() == Some(root),
+        marker == same_marker,
+        module.block_params(first).unwrap().eq([head, tail])
+            && module.first_ordinary_inst(first).unwrap() == Some(ordinary),
+        module.inst(first).unwrap().next() == Some(second)
+            && module.inst(second).unwrap().parent() == Some(generic),
+        builder.insertion_block().unwrap() == Some(second),
+    ];
+    let mut output = String::from("declarations");
+    for fact in facts {
+        write!(output, "\t{}", u8::from(fact)).unwrap();
+    }
+    output.push('\n');
+
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let a = builder.create_global_param(Some(integer)).unwrap();
+    let b = builder.create_func().unwrap();
+    builder
+        .add_decoration(a, IrOp::HLSLExportDecoration, &[])
+        .unwrap();
+    builder
+        .add_decoration(a, IrOp::DownstreamModuleExportDecoration, &[])
+        .unwrap();
+    builder
+        .add_decoration(b, IrOp::DownstreamModuleExportDecoration, &[])
+        .unwrap();
+    builder
+        .add_known_builtin_decoration(a, crate::ir_util::KnownBuiltinDeclName::NullDifferential)
+        .unwrap();
+    builder
+        .add_annotation(a, AnnotationKind::ForwardDerivative, b)
+        .unwrap();
+    let linking = builder.module().get_or_create_linking_info().unwrap();
+    let exports = linking.hlsl_exports();
+    writeln!(
+        output,
+        "link\t{}\t{}\t{}\t{}\t{}",
+        linking.global_params().len(),
+        exports.len(),
+        u8::from(exports == [a, b]),
+        linking.known_builtins().len(),
+        linking.annotations_for_target(Some(a)).len(),
+    )
+    .unwrap();
+
+    let constexpr = builder.get_type(IrOp::ConstExprRate, &[]).unwrap();
+    let inner = builder.get_rate_qualified_type(constexpr, integer).unwrap();
+    let ptr = builder.get_type(IrOp::PtrType, &[Some(inner)]).unwrap();
+    let group_shared = builder.get_type(IrOp::GroupSharedRate, &[]).unwrap();
+    let outer = builder.get_rate_qualified_type(group_shared, ptr).unwrap();
+    let address = builder.create_global_param(Some(outer)).unwrap();
+    let loaded = builder.emit_load(address).unwrap();
+    let align = builder.get_default_int_value(16).unwrap();
+    let scope = builder.get_default_int_value(2).unwrap();
+    let aligned = builder
+        .emit_load_with_alignment(Some(integer), address, Some(align))
+        .unwrap();
+    let stored = builder
+        .emit_store_with_memory_scope(address, loaded, Some(align), Some(scope))
+        .unwrap();
+    let copy = builder
+        .emit_copy_logical(address, address, Some(aligned))
+        .unwrap();
+    let module = builder.module();
+    let aligned = module.inst(aligned).unwrap();
+    let stored = module.inst(stored).unwrap();
+    let copy = module.inst(copy).unwrap();
+    writeln!(
+        output,
+        "memory\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        u8::from(module.inst(loaded).unwrap().full_type() == Some(integer)),
+        u8::from(stored.full_type().is_none()),
+        stored.operand_count(),
+        u8::from(stored.operand(2) == aligned.operand(1)),
+        module.inst(stored.operand(3).unwrap()).unwrap().op().raw(),
+        copy.operand_count(),
+        u8::from(copy.operand(2) == aligned.operand(1)),
+    )
+    .unwrap();
+    assert_eq!(output.as_bytes(), native.stdout.as_slice());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_cfg_edges_and_element_address_operands() {
+    use std::{env, process::Command};
+
+    use crate::ir::IrBuilder;
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("control-flow").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let function = builder.create_func().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(function));
+    let entry = builder.emit_block().unwrap();
+    let condition = builder.get_bool_value(true).unwrap();
+    let (conditional, yes, no, after) = builder.emit_if_else_with_blocks(condition).unwrap();
+    let graph = builder.module();
+    let mut output = String::new();
+    let successors = graph.block_successors(entry).unwrap();
+    writeln!(
+        output,
+        "if\t{}\t{}\t{}\t{}\t{}\t{}",
+        u8::from(graph.block_terminator(entry).unwrap() == Some(conditional)),
+        u8::from(
+            graph
+                .children(function)
+                .unwrap()
+                .eq([entry, yes, after, no])
+        ),
+        successors.len(),
+        u8::from(successors.eq([Some(yes), Some(no)])),
+        graph.predecessor_edges(after).unwrap().count(),
+        u8::from(builder.insertion_block().unwrap() == Some(yes)),
+    )
+    .unwrap();
+
+    builder.emit_branch(after, &[]).unwrap();
+    let switch_break = builder.create_block().unwrap();
+    builder
+        .module_mut()
+        .insert(switch_break, InsertLocation::AtEnd(function))
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(no));
+    let one = builder.get_default_int_value(1).unwrap();
+    let two = builder.get_default_int_value(2).unwrap();
+    builder
+        .emit_switch(
+            one,
+            switch_break,
+            after,
+            &[Some(one), Some(after), Some(two), Some(after)],
+        )
+        .unwrap();
+    let graph = builder.module();
+    write!(
+        output,
+        "switch\t{}\t{}",
+        graph.block_successors(no).unwrap().len(),
+        graph.predecessor_edges(switch_break).unwrap().count(),
+    )
+    .unwrap();
+    for edge in graph.predecessor_edges(after).unwrap() {
+        let edge = edge.unwrap();
+        let predecessor = graph.inst(edge.user).unwrap().parent();
+        let UseSlot::Operand(slot) = edge.slot else {
+            panic!("an edge must be an operand")
+        };
+        write!(
+            output,
+            "\t{}:{slot}",
+            if predecessor == Some(no) { 'f' } else { 't' }
+        )
+        .unwrap();
+    }
+    output.push('\n');
+
+    output.push_str("reverse-switch");
+    for edge in graph.successor_edges(no).unwrap().rev() {
+        let UseSlot::Operand(slot) = edge.slot else {
+            panic!("a successor must be an operand");
+        };
+        write!(output, "\t{slot}").unwrap();
+    }
+    output.push('\n');
+
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let i32 = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let count = builder.get_default_int_value(8).unwrap();
+    let array = builder
+        .get_array_type_base(IrOp::ArrayType, i32, Some(count), None)
+        .unwrap();
+    let pointer = builder.get_type(IrOp::PtrType, &[Some(array)]).unwrap();
+    let group = builder.get_type(IrOp::GroupSharedRate, &[]).unwrap();
+    let rate = builder.get_rate_qualified_type(group, pointer).unwrap();
+    let storage = builder.create_global_param(Some(rate)).unwrap();
+    let element = builder.emit_element_address(storage, one).unwrap();
+    let graph = builder.module();
+    let element = graph.inst(element).unwrap();
+    let element_type = element.full_type().unwrap();
+    let (_, address, layout) = graph.pointer_type_qualifiers(element_type).unwrap();
+    writeln!(
+        output,
+        "element\t{}\t{}\t{}\t{}",
+        element.op().raw(),
+        u8::from(graph.inst(element_type).unwrap().operand(0) == Some(i32)),
+        address,
+        u8::from(layout.is_none()),
+    )
+    .unwrap();
+
+    let four = builder.get_default_int_value(4).unwrap();
+    let layout = builder.get_default_int_value(0).unwrap();
+    let matrix = builder
+        .get_type(IrOp::MatrixType, &[i32, four, four, layout].map(Some))
+        .unwrap();
+    let dest = builder.emit_var(matrix, None).unwrap();
+    let vector = builder.get_vector_type(i32, 2).unwrap();
+    let source = builder
+        .emit_make_vector(Some(vector), &[Some(one), Some(two)])
+        .unwrap();
+    let store = builder
+        .emit_matrix_swizzle_store(dest, source, &[(2, 0), (1, 3)])
+        .unwrap();
+    let graph = builder.module();
+    let store = graph.inst(store).unwrap();
+    write!(
+        output,
+        "matrix-store\t{}",
+        u8::from(store.full_type().is_none())
+    )
+    .unwrap();
+    for index in store.operands().skip(2) {
+        write!(output, "\t{}", graph.int_value(index.unwrap()).unwrap()).unwrap();
+    }
+    output.push('\n');
+    assert_eq!(output.as_bytes(), native.stdout.as_slice());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_storage_arithmetic_managed_pointers_and_spirv_asm() {
+    use std::{env, process::Command};
+
+    use crate::{
+        ir::{IrBuilder, TypeLayoutRuleName},
+        type_system_shared::AddressSpace,
+    };
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("storage-and-asm").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let unsigned = builder.get_type(IrOp::UIntType, &[]).unwrap();
+    let one = builder.get_default_int_value(1).unwrap();
+    let two = builder.get_default_int_value(2).unwrap();
+    let iface = builder.create_interface_type(&[]).unwrap();
+    let com_type = builder.get_type(IrOp::ComPtrType, &[Some(iface)]).unwrap();
+    let com = builder.create_global_param(Some(com_type)).unwrap();
+    let iface_value = builder.create_global_param(Some(iface)).unwrap();
+    let buffer_type = builder
+        .get_type(IrOp::HLSLRWStructuredBufferType, &[Some(integer)])
+        .unwrap();
+    let buffer = builder.create_global_param(Some(buffer_type)).unwrap();
+    let wrapped_buffer_type = builder.get_attributed_type(buffer_type, &[]).unwrap();
+    let wrapped_buffer = builder
+        .create_global_param(Some(wrapped_buffer_type))
+        .unwrap();
+    let function = builder.create_func().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(function));
+    let entry = builder.emit_block().unwrap();
+    let config = builder
+        .emit_make_storage_type_lowering_config(
+            AddressSpace::UserPointer,
+            TypeLayoutRuleName::Std140,
+            true,
+        )
+        .unwrap();
+
+    let external = builder.emit_global_constant(integer).unwrap();
+    let null = builder
+        .emit_global_constant_with_value(integer, None)
+        .unwrap();
+    let definition = builder
+        .emit_global_constant_with_value(integer, Some(one))
+        .unwrap();
+    let local = builder.emit_var(integer, None).unwrap();
+    let load = builder
+        .emit_cast_storage_to_logical_deref(integer, local, config)
+        .unwrap();
+    let deref = builder
+        .emit_cast_storage_to_logical_deref(unsigned, local, config)
+        .unwrap();
+    let cast_value = builder
+        .emit_cast_storage_to_logical(unsigned, one, config)
+        .unwrap();
+    let layout = builder
+        .get_type(IrOp::DefaultBufferLayoutType, &[])
+        .unwrap();
+    let size = builder.emit_size_of(integer, Some(layout)).unwrap();
+    let shift = builder.emit_shr(integer, two, one).unwrap();
+    let const_shift = builder.emit_constexpr_shr(unsigned, two, one).unwrap();
+    let comparison = builder.emit_less(one, two).unwrap();
+    let mask = builder.emit_wave_mask_match(unsigned, two, one).unwrap();
+    let identity = builder
+        .emit_cast_storage_to_logical(integer, one, config)
+        .unwrap();
+
+    let native_ptr = builder.emit_get_native_ptr(iface_value).unwrap();
+    let from_com = builder.emit_get_native_ptr(com).unwrap();
+    let extract_type = builder.emit_extract_existential_type(iface_value).unwrap();
+    let extract_value = builder
+        .emit_extract_existential_value(extract_type, iface_value)
+        .unwrap();
+    let from_extract = builder.emit_get_native_ptr(extract_value).unwrap();
+    let managed = builder.emit_var(com_type, None).unwrap();
+    let write_ref = builder.emit_get_managed_ptr_write_ref(managed).unwrap();
+
+    let element_ptr = builder
+        .emit_rw_structured_buffer_get_element_ptr(buffer, one)
+        .unwrap();
+    let explicit_ptr_type = builder.get_type(IrOp::PtrType, &[Some(unsigned)]).unwrap();
+    let explicit_element_ptr = builder
+        .emit_rw_structured_buffer_get_element_ptr_as(explicit_ptr_type, buffer, two)
+        .unwrap();
+    let marker = builder.emit_non_uniform_resource_index_inst(one).unwrap();
+    let wrapped_element = builder
+        .emit_rw_structured_buffer_get_element_ptr(wrapped_buffer, one)
+        .unwrap();
+    let inferred_ptr_type = builder.get_type(IrOp::PtrType, &[Some(integer)]).unwrap();
+
+    let asm = builder.emit_spirv_asm(Some(integer)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(asm));
+    let opcode = builder.emit_spirv_asm_operand_literal(two).unwrap();
+    let detached = builder.create_spirv_asm_operand_inst(local).unwrap();
+    let attached = builder.emit_spirv_asm_operand_inst(local).unwrap();
+    let bare_enum = builder.emit_spirv_asm_operand_enum(one).unwrap();
+    let typed_enum = builder
+        .emit_spirv_asm_operand_enum_with_type(one, Some(unsigned))
+        .unwrap();
+    let sampled = builder
+        .emit_spirv_asm_operand_sampled_type(integer)
+        .unwrap();
+    let image = builder.emit_spirv_asm_operand_image_type(integer).unwrap();
+    let sampled_image = builder
+        .emit_spirv_asm_operand_sampled_image_type(integer)
+        .unwrap();
+    let result = builder.emit_spirv_asm_operand_result().unwrap();
+    let asm_inst = builder
+        .emit_spirv_asm_inst(opcode, &[Some(typed_enum), Some(result)])
+        .unwrap();
+
+    let graph = builder.module();
+    let inst = |id| graph.inst(id).unwrap();
+    let ty = |id| inst(id).full_type().unwrap();
+    let ty_op = |id| inst(ty(id)).op().raw();
+    let mut output = String::new();
+    write!(output, "config\t{}", ty_op(config)).unwrap();
+    for operand in inst(config).operands().flatten() {
+        let InstPayload::Integer(value) = inst(operand).payload() else {
+            panic!("integer operand expected in storage config")
+        };
+        write!(output, "\t{}:{}", ty_op(operand), *value as i64).unwrap();
+    }
+    output.push('\n');
+    writeln!(
+        output,
+        "global\t{}\t{}\t{}",
+        inst(external).operand_count(),
+        u8::from(inst(null).operand_count() == 1 && inst(null).operand(0).is_none()),
+        u8::from(
+            inst(definition).operand(0) == Some(one) && inst(definition).parent() == Some(root)
+        ),
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "storage\t{}\t{}\t{}",
+        u8::from(identity == one),
+        u8::from(inst(load).operand(0) == Some(local)),
+        u8::from(
+            inst(deref).operand(1) == Some(config) && inst(cast_value).operand(1) == Some(config)
+        ),
+    )
+    .unwrap();
+    output.push_str("typed");
+    for value in [
+        load,
+        deref,
+        cast_value,
+        size,
+        shift,
+        const_shift,
+        comparison,
+        mask,
+    ] {
+        write!(output, "\t{}:{}", inst(value).op().raw(), ty_op(value)).unwrap();
+    }
+    output.push('\n');
+    writeln!(
+        output,
+        "native\t{}\t{}\t{}\t{}\t{}",
+        ty_op(native_ptr),
+        u8::from(inst(ty(native_ptr)).operand(0) == Some(iface)),
+        u8::from(ty(from_com) == ty(native_ptr)),
+        u8::from(inst(from_extract).operand(0) == Some(iface_value)),
+        u8::from(inst(ty(write_ref)).operand(0) == Some(ty(native_ptr))),
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "buffer\t{}\t{}\t{}\t{}\t{}",
+        u8::from(ty(element_ptr) == inferred_ptr_type),
+        u8::from(ty(explicit_element_ptr) == explicit_ptr_type),
+        u8::from(
+            inst(explicit_element_ptr)
+                .operands()
+                .eq([Some(buffer), Some(two)])
+        ),
+        u8::from(ty(marker) == ty(one)),
+        u8::from(inst(ty(wrapped_element)).operand(0) == Some(buffer_type)),
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "asm\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        u8::from(inst(asm).parent() == Some(entry)),
+        u8::from(inst(detached).parent().is_none()),
+        u8::from(inst(attached).parent() == Some(asm)),
+        u8::from(ty(attached) == ty(local)),
+        inst(bare_enum).operand_count(),
+        inst(typed_enum).operand_count(),
+        u8::from(inst(typed_enum).operand(1) == Some(unsigned)),
+        ty_op(sampled),
+        ty_op(image),
+        ty_op(sampled_image),
+        inst(result).operand_count(),
+        u8::from(
+            inst(asm_inst).parent() == Some(asm)
+                && inst(asm_inst)
+                    .operands()
+                    .eq([Some(opcode), Some(typed_enum), Some(result)])
+        ),
+    )
+    .unwrap();
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_layout_attributes_and_queries() {
+    use std::{env, process::Command};
+
+    use crate::{
+        ir::{
+            IrBuilder, LayoutOffset, LayoutResourceKind as Kind, LayoutSize, TypeLayoutBuilder,
+            TypeLayoutShape, VarLayoutBuilder,
+        },
+        profile::Stage,
+    };
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("layouts").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let mut scalar_builder = TypeLayoutBuilder::new(TypeLayoutShape::Plain);
+    for (category, size) in [
+        (Kind::Uniform, LayoutSize::from_raw(1)),
+        (Kind::ShaderResource, LayoutSize::from_raw(2)),
+        (Kind::Uniform, LayoutSize::from_raw(3)),
+        (Kind::DescriptorTableSlot, LayoutSize::ZERO),
+        (Kind::MetalPayload, LayoutSize::INVALID),
+        (Kind::MetalPayload, LayoutSize::from_raw(4)),
+    ] {
+        scalar_builder.add_resource_usage(category, size).unwrap();
+    }
+    for (category, alignment) in [
+        (Kind::Uniform, 4),
+        (Kind::ShaderResource, 8),
+        (Kind::DescriptorTableSlot, 16),
+        (Kind::MetalPayload, 2),
+        (Kind::PushConstantBuffer, 32),
+    ] {
+        scalar_builder.add_alignment(category, alignment).unwrap();
+    }
+    let scalar = scalar_builder.build(&mut builder).unwrap();
+
+    let mut scalar_clone = TypeLayoutBuilder::new(TypeLayoutShape::Plain);
+    scalar_clone
+        .add_resource_usage_from(builder.module(), scalar)
+        .unwrap();
+    let scalar_clone = scalar_clone.build(&mut builder).unwrap();
+    let mut array_builder = TypeLayoutBuilder::new(TypeLayoutShape::Array(scalar));
+    array_builder
+        .add_resource_usage(Kind::Uniform, LayoutSize::from_raw(20))
+        .unwrap();
+    array_builder.add_alignment(Kind::Uniform, 16).unwrap();
+    let array = array_builder.build(&mut builder).unwrap();
+    let mut unbounded_builder = TypeLayoutBuilder::new(TypeLayoutShape::Plain);
+    unbounded_builder
+        .add_resource_usage(Kind::Uniform, LayoutSize::INFINITE)
+        .unwrap();
+    unbounded_builder.add_alignment(Kind::Uniform, 32).unwrap();
+    let unbounded = unbounded_builder.build(&mut builder).unwrap();
+    let four = builder.get_default_int_value(4).unwrap();
+    let explicit_null_alignment = builder
+        .get_attr(IrOp::TypeAlignmentAttr, &[Some(four), None])
+        .unwrap();
+
+    let wide = 0x1_8000_0001u64 as usize;
+    let wide_size = builder
+        .get_type_size_attr(Kind::Uniform, LayoutSize::from_raw(wide))
+        .unwrap();
+    let wide_offset = builder.get_var_offset_attr(Kind::Uniform, wide, 0).unwrap();
+
+    let mut var_builder = VarLayoutBuilder::new(scalar);
+    var_builder
+        .find_or_add_resource_info(Kind::Uniform)
+        .unwrap()
+        .offset = LayoutOffset::from_raw(0);
+    let srv = var_builder
+        .find_or_add_resource_info(Kind::ShaderResource)
+        .unwrap();
+    srv.offset = LayoutOffset::from_raw(3);
+    srv.space = 2;
+    var_builder
+        .find_or_add_resource_info(Kind::MetalAttribute)
+        .unwrap()
+        .offset = LayoutOffset::INVALID;
+    var_builder
+        .set_system_value_semantic(&mut builder, b"SV_Position", 0)
+        .unwrap();
+    var_builder
+        .set_user_semantic(&mut builder, b"TEXCOORD", 3)
+        .unwrap();
+    var_builder.set_stage(&mut builder, Stage::Vertex).unwrap();
+    let var = var_builder.build(&mut builder).unwrap();
+    let mut var_clone = VarLayoutBuilder::new(scalar);
+    var_clone
+        .clone_everything_but_offsets_from(builder.module(), var)
+        .unwrap();
+    let copy = var_clone.build(&mut builder).unwrap();
+
+    let key = builder.create_struct_key().unwrap();
+    let struct_builder = TypeLayoutBuilder::new(TypeLayoutShape::Struct(vec![(key, var)]));
+    let structure = struct_builder.build(&mut builder).unwrap();
+    let struct_var = VarLayoutBuilder::new(structure)
+        .build(&mut builder)
+        .unwrap();
+    let group_builder = TypeLayoutBuilder::new(TypeLayoutShape::ParameterGroup {
+        container: Some(copy),
+        element: Some(var),
+        offset_element: Some(structure),
+    });
+    let group = group_builder.build(&mut builder).unwrap();
+    let group_var = VarLayoutBuilder::new(group).build(&mut builder).unwrap();
+    let direct_scope = builder
+        .get_entry_point_layout(Some(struct_var), Some(copy))
+        .unwrap();
+    let group_scope = builder
+        .get_entry_point_layout(Some(group_var), Some(copy))
+        .unwrap();
+    let function = builder.create_func().unwrap();
+    let decoration = builder
+        .add_layout_decoration(function, Some(direct_scope))
+        .unwrap();
+    builder.add_high_level_decl_decoration(function, 0).unwrap();
+
+    let module = builder.module();
+    let mut output = String::from("sizes");
+    for size in module.type_layout_size_attrs(scalar).unwrap() {
+        write!(
+            output,
+            "\t{}:{}",
+            module.layout_attr_kind(size).unwrap().raw(),
+            module.type_size_attr_size(size).unwrap().raw()
+        )
+        .unwrap();
+    }
+    output.push_str("\nalignments");
+    for alignment in module.type_layout_alignment_attrs(scalar).unwrap() {
+        write!(
+            output,
+            "\t{}:{}:{}",
+            module.layout_attr_kind(alignment).unwrap().raw(),
+            module.type_alignment_attr_alignment(alignment).unwrap(),
+            module.inst(alignment).unwrap().operand_count()
+        )
+        .unwrap();
+    }
+    output.push('\n');
+    writeln!(
+        output,
+        "strides\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        u8::from(scalar_clone == scalar),
+        module.type_layout_stride_in_bytes(scalar).unwrap().raw(),
+        module.type_layout_stride_in_bytes(array).unwrap().raw(),
+        module
+            .array_type_layout_element_stride_in_bytes(array)
+            .unwrap()
+            .raw(),
+        u8::from(module.type_layout_unwrap_array(array).unwrap() == scalar),
+        u8::from(
+            module
+                .type_layout_stride_in_bytes(unbounded)
+                .unwrap()
+                .is_infinite()
+        ),
+        module
+            .type_layout_alignment(scalar, Kind::DescriptorTableSlot)
+            .unwrap(),
+        module
+            .layout_attr_kind(explicit_null_alignment)
+            .unwrap()
+            .raw(),
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "wide\t{}\t{}",
+        module.type_size_attr_size(wide_size).unwrap().raw(),
+        module.var_offset_attr_values(wide_offset).unwrap().0
+    )
+    .unwrap();
+    output.push_str("offsets");
+    for offset in module.var_layout_offset_attrs(var).unwrap() {
+        let (address, space) = module.var_offset_attr_values(offset).unwrap();
+        write!(
+            output,
+            "\t{}:{address}:{space}:{}",
+            module.layout_attr_kind(offset).unwrap().raw(),
+            module.inst(offset).unwrap().operand_count()
+        )
+        .unwrap();
+    }
+    output.push('\n');
+    let semantic = module
+        .var_layout_find_system_value_semantic_attr(copy)
+        .unwrap()
+        .unwrap();
+    let (semantic_name, semantic_index) = module.semantic_attr_value(semantic).unwrap();
+    let var_layout = module.inst(var).unwrap();
+    let op = |id| module.inst(id).unwrap().op().raw();
+    writeln!(
+        output,
+        "var\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        u8::from(
+            module
+                .var_layout_uses_resource_kind(var, Kind::Uniform)
+                .unwrap()
+        ),
+        u8::from(
+            module
+                .var_layout_uses_resource_from_kinds(var, Kind::ShaderResource.flag().unwrap())
+                .unwrap()
+        ),
+        u8::from(
+            module
+                .var_layout_uses_resource_kind(var, Kind::MetalAttribute)
+                .unwrap()
+        ),
+        module.var_layout_offset_attrs(copy).unwrap().len(),
+        module.var_layout_stage(copy).unwrap().raw(),
+        semantic_name.len(),
+        semantic_index,
+        op(var_layout.operand(3).unwrap()),
+        op(var_layout.operand(4).unwrap()),
+        op(var_layout.operand(5).unwrap()),
+    )
+    .unwrap();
+    let field = module
+        .attribute_run(structure, IrOp::StructFieldLayoutAttr)
+        .unwrap()[0];
+    writeln!(
+        output,
+        "scope\t{}\t{}\t{}\t{}\t{}",
+        u8::from(module.scope_struct_layout(direct_scope).unwrap() == structure),
+        u8::from(module.scope_struct_layout(group_scope).unwrap() == structure),
+        u8::from(module.inst(field).unwrap().operand(1) == Some(var)),
+        u8::from(module.inst(decoration).unwrap().operand(0) == Some(direct_scope)),
+        op(module.decorations(function).unwrap().next().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_textual_ir_byte_for_byte() {
+    use std::{env, process::Command};
+
+    use crate::ir::{IrBuilder, IrDumpInputs, IrDumpMode, IrDumpOptions};
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("ir-dump").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let (mut module, sources) = fixture_module();
+    let root = module.root();
+    let int_literal = module.children(root).unwrap().next().unwrap();
+    let blob = module
+        .children(root)
+        .unwrap()
+        .find(|&id| module.inst(id).unwrap().op() == IrOp::BlobLit)
+        .unwrap();
+    let main_location = module
+        .children(root)
+        .unwrap()
+        .find_map(|id| {
+            let loc = module.inst(id).unwrap().source_loc;
+            loc.is_valid().then_some(loc)
+        })
+        .unwrap();
+    let int_type = module.inst(int_literal).unwrap().full_type();
+    let included_file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"included.slang".to_vec()),
+        b"example\nlast",
+    );
+    let included_view = sources.create_source_view(included_file, None, SourceLoc::default());
+    let included_location = included_view.read().unwrap().range().loc_at(3).unwrap();
+    let hint = {
+        let mut builder = IrBuilder::new(&mut module);
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        builder.get_string_value(b"9.foo_\xff5").unwrap()
+    };
+    let emit = |module: &mut IrModule, parent, op, ty, operands: &[Option<InstId>]| {
+        let id = module.allocate_inst(op, operands.len() as u32).unwrap();
+        module.insert(id, InsertLocation::AtEnd(parent)).unwrap();
+        module.set_full_type(id, ty).unwrap();
+        for (index, &operand) in operands.iter().enumerate() {
+            module
+                .init_use(
+                    UseId {
+                        user: id,
+                        slot: UseSlot::Operand(index as u32),
+                    },
+                    operand,
+                )
+                .unwrap();
+        }
+        id
+    };
+    let rate = emit(&mut module, root, IrOp::ConstExprRate, None, &[]);
+    let qualified = emit(
+        &mut module,
+        root,
+        IrOp::RateQualifiedType,
+        None,
+        &[Some(rate), int_type],
+    );
+    let declaration = emit(&mut module, root, IrOp::Func, int_type, &[]);
+    emit(
+        &mut module,
+        declaration,
+        IrOp::NameHintDecoration,
+        None,
+        &[Some(hint)],
+    );
+    let generic = emit(&mut module, root, IrOp::Generic, None, &[]);
+    let generic_block = emit(&mut module, generic, IrOp::Block, None, &[]);
+    let nested = emit(&mut module, generic_block, IrOp::Func, int_type, &[]);
+    emit(
+        &mut module,
+        nested,
+        IrOp::NameHintDecoration,
+        None,
+        &[Some(hint)],
+    );
+    let first = emit(&mut module, nested, IrOp::Block, None, &[]);
+    let second = emit(&mut module, nested, IrOp::Block, None, &[]);
+    let parameter = emit(&mut module, first, IrOp::Param, int_type, &[]);
+    emit(
+        &mut module,
+        parameter,
+        IrOp::NameHintDecoration,
+        None,
+        &[Some(hint)],
+    );
+    emit(&mut module, first, IrOp::Param, int_type, &[]);
+    let call = emit(
+        &mut module,
+        first,
+        IrOp::Call,
+        int_type,
+        &[Some(declaration), Some(parameter), None],
+    );
+    module.set_source_loc(call, included_location).unwrap();
+    emit(
+        &mut module,
+        first,
+        IrOp::Add,
+        Some(qualified),
+        &[Some(parameter), Some(int_literal)],
+    );
+    let branch = emit(
+        &mut module,
+        first,
+        IrOp::UnconditionalBranch,
+        None,
+        &[Some(second)],
+    );
+    module.set_source_loc(branch, included_location).unwrap();
+
+    let asm = emit(&mut module, second, IrOp::SPIRVAsm, int_type, &[]);
+    let opcode = emit(
+        &mut module,
+        asm,
+        IrOp::SPIRVAsmOperandLiteral,
+        int_type,
+        &[Some(int_literal)],
+    );
+    let result = emit(&mut module, asm, IrOp::SPIRVAsmOperandResult, None, &[]);
+    emit(
+        &mut module,
+        asm,
+        IrOp::SPIRVAsmInst,
+        None,
+        &[Some(opcode), Some(result)],
+    );
+    emit(
+        &mut module,
+        second,
+        IrOp::EmbeddedDownstreamIR,
+        None,
+        &[Some(int_literal), Some(blob)],
+    );
+    let return_inst = emit(&mut module, second, IrOp::Return, None, &[Some(call)]);
+    module.set_source_loc(return_inst, main_location).unwrap();
+    emit(
+        &mut module,
+        generic_block,
+        IrOp::Return,
+        None,
+        &[Some(nested)],
+    );
+
+    let inputs = IrDumpInputs {
+        source_manager: Some(&sources),
+        disassemble_spirv: None,
+    };
+    let mut options = IrDumpOptions {
+        mode: IrDumpMode::Simplified,
+        flags: IrDumpOptions::SOURCE_LOCATIONS,
+    };
+    let mut output = b"simplified\n".to_vec();
+    module
+        .print_slang_ir_assembly(&mut output, options, inputs)
+        .unwrap();
+    output.extend_from_slice(b"detailed\n");
+    options.mode = IrDumpMode::Detailed;
+    module
+        .print_slang_ir_assembly(&mut output, options, inputs)
+        .unwrap();
+    module
+        .dump_ir_inst(nested, options, inputs, &mut output)
+        .unwrap();
+    module
+        .dump_ir(
+            options,
+            Some(b"labeled"),
+            IrDumpInputs::default(),
+            &mut output,
+        )
+        .unwrap();
+    output.extend_from_slice(b"literal=");
+    output.extend_from_slice(&module.dump_inst_to_string(int_literal).unwrap());
+    output.push(b'\n');
+    module
+        .dump_inst_to_writer(int_literal, &mut output)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        String::from_utf8_lossy(&native.stdout),
+    );
+    assert_eq!(output, native.stdout);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ir_side_effects_and_movability() {
+    use std::{env, process::Command};
+
+    use crate::{
+        ir::{IrBuilder, SideEffectAnalysisOptions},
+        ir_util::CalleeSideEffectCache,
+        type_system_shared::{AddressSpace, AnnotationKind},
+    };
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe).arg("side-effects").output().unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let float = builder.get_type(IrOp::FloatType, &[]).unwrap();
+    let void = builder.get_type(IrOp::VoidType, &[]).unwrap();
+    let zero = builder.get_default_int_value(0).unwrap();
+    let one = builder.get_default_int_value(1).unwrap();
+    let float_zero = builder.get_float_value(float, 0.0).unwrap();
+    let out_type = builder
+        .get_type(IrOp::OutParamType, &[Some(integer)])
+        .unwrap();
+    let inout_type = builder
+        .get_type(IrOp::RefParamType, &[Some(integer)])
+        .unwrap();
+
+    let make_callee = |builder: &mut IrBuilder<'_>, param: Option<InstId>, decoration| {
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let callee = builder.create_func().unwrap();
+        let signature = builder.get_func_type(void, param.as_slice(), None).unwrap();
+        builder
+            .module_mut()
+            .set_full_type(callee, Some(signature))
+            .unwrap();
+        if decoration != IrOp::Nop {
+            builder.add_decoration(callee, decoration, &[]).unwrap();
+        }
+        callee
+    };
+    let out = make_callee(&mut builder, Some(out_type), IrOp::ReadNoneDecoration);
+    let inout = make_callee(&mut builder, Some(inout_type), IrOp::ReadNoneDecoration);
+    let pure = make_callee(&mut builder, None, IrOp::ReadNoneDecoration);
+    let associated = make_callee(&mut builder, None, IrOp::ReadNoneDecoration);
+    let unknown = make_callee(&mut builder, None, IrOp::Nop);
+    let effect_free = make_callee(&mut builder, None, IrOp::NoSideEffectDecoration);
+    builder
+        .add_annotation(associated, AnnotationKind::ForwardDerivative, unknown)
+        .unwrap();
+    let make_ignored_param = |builder: &mut IrBuilder<'_>, param_type| {
+        let callee = make_callee(builder, Some(param_type), IrOp::ReadNoneDecoration);
+        builder.set_insert_location(InsertLocation::AtEnd(callee));
+        builder.emit_block().unwrap();
+        let param = builder.emit_param(Some(param_type)).unwrap();
+        builder
+            .add_decoration(param, IrOp::IgnoreSideEffectsDecoration, &[])
+            .unwrap();
+        builder.emit_return().unwrap();
+        callee
+    };
+    let ignore_ref = make_ignored_param(&mut builder, inout_type);
+    let ignore_out = make_ignored_param(&mut builder, out_type);
+
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let caller = builder.create_func().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(caller));
+    let entry = builder.emit_block().unwrap();
+    let output_var = builder.emit_var(integer, None).unwrap();
+    builder.emit_store(output_var, one).unwrap();
+    let write_out = builder
+        .emit_call(Some(void), out, &[Some(output_var)])
+        .unwrap();
+    let inout_var = builder.emit_var(integer, None).unwrap();
+    let write_inout = builder
+        .emit_call(Some(void), inout, &[Some(inout_var)])
+        .unwrap();
+    let observed_var = builder.emit_var(integer, None).unwrap();
+    let write_observed = builder
+        .emit_call(Some(void), out, &[Some(observed_var)])
+        .unwrap();
+    let ordinary_load = builder.emit_load(observed_var).unwrap();
+    let call_pure = builder.emit_call(Some(void), pure, &[]).unwrap();
+    let call_associated = builder.emit_call(Some(void), associated, &[]).unwrap();
+    let call_effect_free = builder.emit_call(Some(void), effect_free, &[]).unwrap();
+    let call_ignored = builder.emit_call(Some(void), unknown, &[]).unwrap();
+    builder
+        .add_decoration(call_ignored, IrOp::IgnoreSideEffectsDecoration, &[])
+        .unwrap();
+
+    let divide_zero = builder.emit_div(integer, one, zero).unwrap();
+    let divide_nonzero = builder.emit_div(integer, one, one).unwrap();
+    let divide_runtime = builder.emit_div(integer, one, ordinary_load).unwrap();
+    let divide_float = builder.emit_div(float, float_zero, float_zero).unwrap();
+    let buffer_type = builder
+        .get_type(IrOp::ConstantBufferType, &[Some(integer)])
+        .unwrap();
+    let buffer = builder.create_global_param(Some(buffer_type)).unwrap();
+    let buffer_load = builder.emit_load_as(Some(integer), buffer).unwrap();
+    let layout = builder
+        .get_type(IrOp::DefaultBufferLayoutType, &[])
+        .unwrap();
+    let pointer_type = builder
+        .get_pointer_type(
+            IrOp::PtrType,
+            integer,
+            crate::type_system_shared::AccessQualifier::ReadWrite,
+            AddressSpace::UniformConstant,
+            Some(layout),
+        )
+        .unwrap();
+    let memory = builder.create_global_param(Some(pointer_type)).unwrap();
+    let direct_load = builder.emit_load_as(Some(integer), memory).unwrap();
+    let shared_variable = builder.create_global_var(integer, None).unwrap();
+    let call_ignore_ref = builder
+        .emit_call(Some(void), ignore_ref, &[Some(shared_variable)])
+        .unwrap();
+    let call_ignore_out = builder
+        .emit_call(Some(void), ignore_out, &[Some(shared_variable)])
+        .unwrap();
+    let four = builder.get_default_int_value(4).unwrap();
+    let array = builder
+        .get_type(IrOp::ArrayType, &[Some(integer), Some(four)])
+        .unwrap();
+    let array_pointer = builder
+        .get_pointer_type(
+            IrOp::PtrType,
+            array,
+            crate::type_system_shared::AccessQualifier::ReadWrite,
+            AddressSpace::UniformConstant,
+            Some(layout),
+        )
+        .unwrap();
+    let array_memory = builder.create_global_param(Some(array_pointer)).unwrap();
+    let element = builder
+        .emit_inst(
+            IrOp::GetElementPtr,
+            Some(pointer_type),
+            &[Some(array_memory), Some(zero)],
+        )
+        .unwrap();
+    let element_load = builder.emit_load_as(Some(integer), element).unwrap();
+    let null_call = builder.emit_inst(IrOp::Call, Some(void), &[None]).unwrap();
+    builder.emit_return().unwrap();
+
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let loop_caller = builder.create_func().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(loop_caller));
+    let loop_entry = builder.emit_block().unwrap();
+    let body = builder.emit_block().unwrap();
+    let exit = builder.emit_block().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(loop_entry));
+    let carried_var = builder.emit_var(integer, None).unwrap();
+    builder.emit_loop(body, exit, body, &[]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(body));
+    let carried_call = builder
+        .emit_call(Some(void), inout, &[Some(carried_var)])
+        .unwrap();
+    builder.emit_branch(body, &[]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(exit));
+    builder.emit_return().unwrap();
+
+    let mut output = String::new();
+    for (label, values) in [
+        (
+            "calls",
+            [
+                write_out,
+                write_inout,
+                write_observed,
+                call_pure,
+                call_associated,
+                call_effect_free,
+                call_ignored,
+                carried_call,
+                call_ignore_ref,
+                call_ignore_out,
+            ]
+            .as_slice(),
+        ),
+        (
+            "operations",
+            [
+                divide_zero,
+                divide_nonzero,
+                divide_runtime,
+                divide_float,
+                ordinary_load,
+                buffer_load,
+                direct_load,
+                element_load,
+                entry,
+            ]
+            .as_slice(),
+        ),
+    ] {
+        output.push_str(label);
+        let mut cache = CalleeSideEffectCache::new();
+        for &value in values {
+            let module = builder.module_mut();
+            let direct = module
+                .might_have_side_effects(value, SideEffectAnalysisOptions::None, Some(&mut cache))
+                .unwrap();
+            let precise = module
+                .might_have_side_effects(
+                    value,
+                    SideEffectAnalysisOptions::UseDominanceTree,
+                    Some(&mut cache),
+                )
+                .unwrap();
+            let movable = module.is_movable_inst(value).unwrap();
+            write!(
+                output,
+                "\t{}:{}:{}",
+                u8::from(direct),
+                u8::from(precise),
+                u8::from(movable)
+            )
+            .unwrap();
+        }
+        output.push('\n');
+    }
+    let mut null_cache = CalleeSideEffectCache::new();
+    let null_effect = builder
+        .module_mut()
+        .might_have_side_effects(
+            null_call,
+            SideEffectAnalysisOptions::None,
+            Some(&mut null_cache),
+        )
+        .unwrap();
+    assert_eq!(null_cache.get(&None), Some(&true));
+    writeln!(
+        output,
+        "null\t{}\t{}",
+        u8::from(null_effect),
+        null_cache.len()
+    )
+    .unwrap();
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_target_specific_intrinsic_selection() {
+    use std::{env, process::Command};
+
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        ir::IrBuilder,
+    };
+
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe)
+        .arg("target-intrinsics")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let hlsl_name = CapabilityName::lookup(b"hlsl");
+    let empty = CapabilitySet::default();
+    let hlsl = CapabilitySet::from_capability(hlsl_name);
+    let glsl = CapabilitySet::from_capability(CapabilityName::lookup(b"glsl"));
+    let metal = CapabilitySet::from_capability(CapabilityName::lookup(b"metal"));
+    let mut hlsl_fragment = hlsl.clone();
+    hlsl_fragment.join(&CapabilitySet::from_capability(CapabilityName::lookup(
+        b"fragment",
+    )));
+    let mut mixed = hlsl.clone();
+    mixed.union_with(&glsl);
+
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let mixed_value = builder.get_capability_value(&mixed).unwrap();
+    let decoded = builder.module().capability_value(mixed_value).unwrap();
+    let uint64 = builder.get_type(IrOp::UInt64Type, &[]).unwrap();
+    let wide_atom = builder
+        .get_int_value(uint64, 0x1_0000_0000 + i64::from(hlsl_name.raw()))
+        .unwrap();
+    let set_type = builder.get_type(IrOp::CapabilitySetType, &[]).unwrap();
+    let wide_conjunction = builder
+        .create_inst(
+            IrOp::CapabilityConjunction,
+            Some(set_type),
+            &[Some(wide_atom)],
+            &[],
+        )
+        .unwrap();
+    let narrowed = builder.module().capability_value(wide_conjunction).unwrap();
+    let mut output = String::new();
+    writeln!(
+        output,
+        "caps\t{}\t{}\t{}\t{}\t{}\t{}",
+        u8::from(builder.module().inst(mixed_value).unwrap().op() == IrOp::CapabilityDisjunction),
+        u8::from(decoded.is_incompatible_with(&hlsl)),
+        u8::from(decoded.is_incompatible_with(&glsl)),
+        u8::from(decoded.is_incompatible_with(&metal)),
+        u8::from(narrowed.is_incompatible_with(&hlsl)),
+        u8::from(narrowed.is_incompatible_with(&glsl)),
+    )
+    .unwrap();
+
+    let ranked = builder.create_func().unwrap();
+    builder
+        .add_target_intrinsic_decoration(ranked, &hlsl, b"hlsl", None)
+        .unwrap();
+    builder
+        .add_target_intrinsic_decoration(ranked, &hlsl_fragment, b"fragment-old", None)
+        .unwrap();
+    builder
+        .add_target_intrinsic_decoration(ranked, &hlsl_fragment, b"fragment-new", None)
+        .unwrap();
+    builder
+        .add_target_intrinsic_decoration(ranked, &glsl, b"glsl", None)
+        .unwrap();
+    let prelude = builder.get_string_value(b"include-hlsl").unwrap();
+    let prelude_caps = builder.get_capability_value(&hlsl).unwrap();
+    builder
+        .add_decoration(
+            ranked,
+            IrOp::RequirePreludeDecoration,
+            &[Some(prelude_caps), Some(prelude)],
+        )
+        .unwrap();
+    let graph = builder.module();
+    let any = graph
+        .find_any_target_intrinsic_decoration(ranked)
+        .unwrap()
+        .unwrap();
+    let best_prelude = graph
+        .find_best_target_decoration_for_capability(ranked, hlsl_name, |op| {
+            op.main_op() == IrOp::RequirePreludeDecoration
+        })
+        .unwrap()
+        .unwrap();
+    writeln!(
+        output,
+        "decoration\t{}\t{}",
+        u8::from(graph.target_intrinsic_definition(any).unwrap() == b"glsl"),
+        u8::from(graph.require_prelude_text(best_prelude).unwrap() == b"include-hlsl"),
+    )
+    .unwrap();
+
+    let filter = builder.create_func().unwrap();
+    builder
+        .add_target_intrinsic_decoration(filter, &empty, b"default", None)
+        .unwrap();
+    let boolean = builder.get_type(IrOp::BoolType, &[]).unwrap();
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let wrapped_boolean = builder.get_attributed_type(boolean, &[]).unwrap();
+    let wrapped_integer = builder.get_attributed_type(integer, &[]).unwrap();
+    let packed = builder.get_type(IrOp::BFloat16Type, &[]).unwrap();
+    builder
+        .add_target_intrinsic_decoration(
+            filter,
+            &hlsl,
+            b"wrapped-bool",
+            Some((b"boolean", wrapped_boolean)),
+        )
+        .unwrap();
+    builder
+        .add_target_intrinsic_decoration(
+            filter,
+            &hlsl,
+            b"integral",
+            Some((b"integral", wrapped_integer)),
+        )
+        .unwrap();
+    builder
+        .add_target_intrinsic_decoration(filter, &hlsl, b"packed", Some((b"floating", packed)))
+        .unwrap();
+
+    let boolean_filter = builder.create_func().unwrap();
+    builder
+        .add_target_intrinsic_decoration(
+            boolean_filter,
+            &hlsl,
+            b"plain-bool",
+            Some((b"boolean", boolean)),
+        )
+        .unwrap();
+    let float_filter = builder.create_func().unwrap();
+    let float = builder.get_type(IrOp::FloatType, &[]).unwrap();
+    let wrapped_float = builder.get_attributed_type(float, &[]).unwrap();
+    builder
+        .add_target_intrinsic_decoration(
+            float_filter,
+            &hlsl,
+            b"floating",
+            Some((b"floating", wrapped_float)),
+        )
+        .unwrap();
+
+    let body = builder.create_func().unwrap();
+    builder
+        .add_target_intrinsic_decoration(body, &empty, b"generic-definition", None)
+        .unwrap();
+    builder.add_target_decoration(body, &hlsl).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(body));
+    builder.emit_block().unwrap();
+    builder.emit_return().unwrap();
+    builder.emit_block().unwrap();
+    builder.emit_generic_asm(b"first body").unwrap();
+    builder.emit_block().unwrap();
+    builder.emit_generic_asm(b"second body").unwrap();
+
+    let specialize = |builder: &mut IrBuilder<'_>, returned| {
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let generic = builder.emit_generic().unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(generic));
+        builder.emit_block().unwrap();
+        builder.emit_return_value(Some(returned)).unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let void = builder.get_type(IrOp::VoidType, &[]).unwrap();
+        builder.emit_specialize(Some(void), generic, &[]).unwrap()
+    };
+    let specialized_definition = specialize(&mut builder, ranked);
+    let specialized_marker = specialize(&mut builder, body);
+
+    let graph = builder.module();
+    for (label, callee, caps) in [
+        ("rank-hlsl", ranked, &hlsl),
+        ("rank-fragment", ranked, &hlsl_fragment),
+        ("rank-glsl", ranked, &glsl),
+        ("rank-metal", ranked, &metal),
+        ("predicates", filter, &hlsl),
+        ("default", filter, &glsl),
+        ("boolean", boolean_filter, &hlsl),
+        ("floating", float_filter, &hlsl),
+        ("marker", body, &hlsl),
+        ("unmarked", body, &glsl),
+        (
+            "specialized-definition",
+            specialized_definition,
+            &hlsl_fragment,
+        ),
+        ("specialized-marker", specialized_marker, &hlsl),
+    ] {
+        output.push_str(label);
+        if let Some(definition) = graph
+            .find_target_intrinsic_definition(callee, caps)
+            .unwrap()
+        {
+            write!(
+                output,
+                "\t{}\t{}",
+                graph.inst(definition.inst).unwrap().op().raw(),
+                std::str::from_utf8(definition.definition).unwrap()
+            )
+            .unwrap();
+        }
+        output.push('\n');
+    }
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_generic_migration() {
+    use crate::{
+        ir::IrBuilder,
+        ir_clone::look_up,
+        ir_util::{
+            GenericChildrenMigrationContext, copy_name_hint_and_debug_decorations,
+            move_inst_children,
+        },
+    };
+    use std::{env, process::Command};
+    let probe = env::var_os("RSLANG_IR_MODULE_PROBE").unwrap();
+    let native = Command::new(probe)
+        .arg("generic-migration")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    let mut row = |label: &str, fields: &[bool]| {
+        output.push_str(label);
+        for &field in fields {
+            write!(&mut output, "\t{}", u8::from(field)).unwrap();
+        }
+        output.push('\n');
+        assert!(fields.iter().all(|&value| value), "{output}");
+    };
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let one = builder.get_int_value(integer, 1).unwrap();
+    let src = builder.emit_generic().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(src));
+    let first = builder.emit_block().unwrap();
+    let a = builder.emit_param(Some(integer)).unwrap();
+    let sum = builder.emit_add(integer, a, one).unwrap();
+    let diff = builder.emit_sub(integer, sum, one).unwrap();
+    builder.emit_return_value(Some(diff)).unwrap();
+
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let dst = builder.emit_generic().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(dst));
+    let second = builder.emit_block().unwrap();
+    let b = builder.emit_param(Some(integer)).unwrap();
+    let earlier = builder.emit_add(integer, b, one).unwrap();
+    let duplicate = builder.emit_add(integer, b, one).unwrap();
+    let stop = builder.emit_sub(integer, earlier, one).unwrap();
+    builder.emit_return_value(Some(stop)).unwrap();
+    builder.set_insert_location(InsertLocation::Before(stop));
+
+    let mut migration = GenericChildrenMigrationContext::default();
+    migration
+        .init(builder.module(), Some(src), Some(dst), Some(stop))
+        .unwrap();
+    row(
+        "seed",
+        &[
+            look_up(Some(&migration.clone_env), src) == Some(dst),
+            look_up(Some(&migration.clone_env), first) == Some(second),
+            migration.clone_inst(&mut builder, a).unwrap() == Some(b),
+            migration.clone_inst(&mut builder, one).unwrap() == Some(one),
+        ],
+    );
+    let copied_sum = migration.clone_inst(&mut builder, sum).unwrap().unwrap();
+    let copied_diff = migration.clone_inst(&mut builder, diff).unwrap().unwrap();
+    row(
+        "migrate",
+        &[
+            copied_sum == earlier,
+            look_up(Some(&migration.clone_env), sum) == Some(earlier),
+            copied_diff != stop
+                && builder.module().require(copied_diff).unwrap().next() == Some(stop),
+            builder.module().require(copied_diff).unwrap().operand(0) == Some(earlier),
+            migration.clone_inst(&mut builder, diff).unwrap() == Some(copied_diff),
+        ],
+    );
+    let indirect = builder.emit_sub(integer, duplicate, one).unwrap();
+    let initial = migration.deduplicate(&mut builder, Some(indirect)).unwrap();
+    let repeated = migration.deduplicate(&mut builder, Some(indirect)).unwrap();
+    row(
+        "recursive",
+        &[
+            initial == Some(indirect),
+            builder.module().require(indirect).unwrap().operand(0) == Some(earlier),
+            repeated == Some(copied_diff),
+            migration.deduplicate(&mut builder, None).unwrap().is_none(),
+        ],
+    );
+
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let source = builder
+        .emit_debug_source(b"migration.slang", b"// fixture", false)
+        .unwrap();
+    let original = builder.create_func().unwrap();
+    let target = builder.create_func().unwrap();
+    let name = builder.get_string_value(b"original").unwrap();
+    let later = builder.get_string_value(b"later").unwrap();
+    let symbol = builder.get_string_value(b"_SLoriginal").unwrap();
+    builder
+        .add_decoration(original, IrOp::NameHintDecoration, &[Some(name)])
+        .unwrap();
+    builder
+        .add_decoration(original, IrOp::NameHintDecoration, &[Some(later)])
+        .unwrap();
+    builder
+        .add_decoration(original, IrOp::ImportDecoration, &[Some(symbol)])
+        .unwrap();
+    let uint = builder.get_type(IrOp::UIntType, &[]).unwrap();
+    let line = builder.get_int_value(uint, 7).unwrap();
+    let column = builder.get_int_value(uint, 3).unwrap();
+    let original_debug = builder
+        .add_decoration(
+            original,
+            IrOp::DebugLocationDecoration,
+            &[Some(source), Some(line), Some(column)],
+        )
+        .unwrap();
+    let head = builder
+        .add_decoration(original, IrOp::KeepAliveDecoration, &[])
+        .unwrap();
+    copy_name_hint_and_debug_decorations(builder.module_mut(), target, original).unwrap();
+    let graph = builder.module();
+    let decorations: Vec<_> = graph.decorations(target).unwrap().collect();
+    let debug = graph.require(decorations[0]).unwrap();
+    let linkage = graph.require(decorations[1]).unwrap();
+    let hint = graph.require(decorations[2]).unwrap();
+    row(
+        "decorations",
+        &[
+            debug.op() == IrOp::DebugLocationDecoration && debug.operand(0) == Some(source),
+            linkage.op() == IrOp::ImportDecoration,
+            hint.op() == IrOp::NameHintDecoration && hint.operand(0) == Some(name),
+            decorations.len() == 3 && decorations[0] != original_debug,
+        ],
+    );
+    builder.set_insert_location(InsertLocation::AtEnd(original));
+    let body = builder.emit_block().unwrap();
+    builder.emit_return().unwrap();
+    move_inst_children(&mut module, target, original).unwrap();
+    row(
+        "move",
+        &[
+            module
+                .require(original)
+                .unwrap()
+                .first_decoration_or_child()
+                .is_none(),
+            module.decorations(target).unwrap().next() == Some(head),
+            module.children(target).unwrap().next() == Some(body)
+                && module.require(body).unwrap().parent() == Some(target),
+        ],
+    );
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_dead_code_and_hoisting() {
+    use crate::{
+        ir::IrBuilder,
+        ir_dce::{IrDeadCodeEliminationOptions, eliminate_dead_code, trim_optimizable_types},
+        ir_util::{get_unit_poison_val, hoist_value_from_generic},
+        type_system_shared::AnnotationKind,
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("dead-code")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    let mut row = |label: &str, fields: &[bool]| {
+        output.push_str(label);
+        for &field in fields {
+            write!(&mut output, "\t{}", u8::from(field)).unwrap();
+        }
+        output.push('\n');
+        assert!(fields.iter().all(|&value| value), "{output}");
+    };
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let one = builder.get_int_value(integer, 1).unwrap();
+    let f = builder.create_func().unwrap();
+    builder
+        .add_decoration(f, IrOp::KeepAliveDecoration, &[])
+        .unwrap();
+    let dead = builder.create_func().unwrap();
+    let weak = builder
+        .emit_inst(IrOp::WeakUse, None, &[Some(dead)])
+        .unwrap();
+    builder
+        .add_decoration(weak, IrOp::KeepAliveDecoration, &[])
+        .unwrap();
+    builder
+        .add_annotation(dead, AnnotationKind::ForwardDerivative, f)
+        .unwrap();
+    let exported = builder.create_func().unwrap();
+    let export_name = builder.get_string_value(b"_SLexported").unwrap();
+    builder
+        .add_decoration(exported, IrOp::ExportDecoration, &[Some(export_name)])
+        .unwrap();
+    let imported = builder.create_func().unwrap();
+    let import_name = builder.get_string_value(b"_SLimported").unwrap();
+    builder
+        .add_decoration(imported, IrOp::ImportDecoration, &[Some(import_name)])
+        .unwrap();
+    let global = builder.create_global_param(Some(integer)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(f));
+    let entry = builder.emit_block().unwrap();
+    let merge = builder.emit_block().unwrap();
+    let other = builder.emit_block().unwrap();
+    let unreachable_exit = builder.emit_block().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(other));
+    let carried = builder.emit_add(integer, one, one).unwrap();
+    let unused_address = builder.emit_var(integer, None).unwrap();
+    builder.emit_branch(unreachable_exit, &[]).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(unreachable_exit));
+    builder.emit_return_value(Some(carried)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(entry));
+    let a = builder.emit_param(Some(integer)).unwrap();
+    let unused = builder.emit_add(integer, a, one).unwrap();
+    let checkpoint = builder
+        .emit_report_checkpoint_store(integer, f, unused_address)
+        .unwrap();
+    let branch = builder
+        .emit_branch(merge, &[Some(unused), Some(a)])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(merge));
+    let ignored = builder.emit_param(Some(integer)).unwrap();
+    let kept = builder.emit_param(Some(integer)).unwrap();
+    builder.emit_return_value(Some(kept)).unwrap();
+    module.set_scratch_data(unused, 2).unwrap();
+    module.set_scratch_data(other, 1).unwrap();
+    let options = || IrDeadCodeEliminationOptions {
+        keep_exports_alive: true,
+        keep_global_params_alive: false,
+        ..Default::default()
+    };
+    let changed = eliminate_dead_code(&mut module, options()).unwrap();
+    row(
+        "phi",
+        &[
+            changed,
+            module.inst(unused).is_none() && module.inst(ignored).is_none(),
+            module.branch_arguments(branch).unwrap().eq([Some(a)]),
+            module.block_params(entry).unwrap().next() == Some(a)
+                && module.block_params(merge).unwrap().next() == Some(kept),
+            module.inst(other).is_none()
+                && module.inst(unreachable_exit).is_none()
+                && module.inst(carried).is_none()
+                && module.require(f).unwrap().scratch_data == 2,
+        ],
+    );
+    let detached = module.require(unused_address).unwrap();
+    row(
+        "detached",
+        &[
+            module.require(checkpoint).unwrap().operand(2) == Some(unused_address),
+            detached.parent().is_none() && detached.full_type().is_none(),
+        ],
+    );
+    let annotation = module
+        .children(root)
+        .unwrap()
+        .any(|id| module.require(id).unwrap().op() == IrOp::Annotation);
+    let poison = get_unit_poison_val(&mut IrBuilder::new(&mut module)).unwrap();
+    row(
+        "roots",
+        &[
+            module.require(exported).unwrap().parent() == Some(root)
+                && module.inst(imported).is_none(),
+            module.inst(global).is_none(),
+            module.inst(dead).is_none() && !annotation,
+            module.require(weak).unwrap().operand(0) == Some(poison),
+            !eliminate_dead_code(&mut module, options()).unwrap(),
+        ],
+    );
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let ty = builder.create_struct_type().unwrap();
+    builder
+        .add_decoration(ty, IrOp::OptimizableTypeDecoration, &[])
+        .unwrap();
+    let keys: [InstId; 4] = std::array::from_fn(|_| builder.create_struct_key().unwrap());
+    let [field0, field1, field2, field3] =
+        keys.map(|key| builder.create_struct_field(Some(ty), key, integer).unwrap());
+    let body = builder.create_func().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(body));
+    builder.emit_block().unwrap();
+    let left = builder.emit_param(Some(integer)).unwrap();
+    let right = builder.emit_param(Some(integer)).unwrap();
+    let variable = builder.emit_var(ty, None).unwrap();
+    let write_ptr = builder.emit_field_address(variable, keys[0]).unwrap();
+    let store = builder.emit_store(write_ptr, left).unwrap();
+    let read_ptr = builder.emit_field_address(variable, keys[3]).unwrap();
+    let load = builder.emit_load(read_ptr).unwrap();
+    let initial = builder
+        .emit_make_struct(Some(ty), &[Some(left), Some(right), Some(left), Some(load)])
+        .unwrap();
+    let extract = builder.emit_field_extract(initial, keys[1]).unwrap();
+    builder.emit_return_value(Some(extract)).unwrap();
+    let trimmed = trim_optimizable_types(&mut module).unwrap();
+    let reduced = module
+        .require(extract)
+        .unwrap()
+        .required_operand(0)
+        .unwrap();
+    row(
+        "trim",
+        &[
+            trimmed && !trim_optimizable_types(&mut module).unwrap(),
+            module.inst(field0).is_none()
+                && module.inst(field2).is_none()
+                && module.inst(store).is_none(),
+            module.children(ty).unwrap().eq([field1, field3]),
+            reduced != initial && module.require(reduced).unwrap().operand_count() == 2,
+            module
+                .require(reduced)
+                .unwrap()
+                .operands()
+                .eq([Some(right), Some(load)]),
+        ],
+    );
+
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let generic = builder.emit_generic().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(generic));
+    let block = builder.emit_block().unwrap();
+    let param = builder.emit_param(Some(integer)).unwrap();
+    let literal = builder.get_int_value(integer, 42).unwrap();
+    let before = builder.emit_mul(integer, param, literal).unwrap();
+    let value = builder.emit_add(integer, param, literal).unwrap();
+    let after = builder.emit_sub(integer, value, literal).unwrap();
+    builder.emit_return_value(Some(after)).unwrap();
+    let (hoisted, specialized) = hoist_value_from_generic(&mut builder, value, true).unwrap();
+    let specialized = specialized.unwrap();
+    let kind = builder.get_type(IrOp::TypeKind, &[]).unwrap();
+    let ret = module.generic_return_value(hoisted).unwrap().unwrap();
+    let new_block = module.children(hoisted).unwrap().next().unwrap();
+    let new_param = module.block_params(new_block).unwrap().next().unwrap();
+    row(
+        "hoist",
+        &[
+            module.require(hoisted).unwrap().next() == Some(generic)
+                && module.require(hoisted).unwrap().full_type() == Some(kind),
+            module.require(ret).unwrap().op() == IrOp::Add
+                && module.require(ret).unwrap().operand(0) == Some(new_param)
+                && new_param != param,
+            module.require(new_param).unwrap().next() == Some(ret)
+                && module.require(before).unwrap().parent() == Some(block),
+            module
+                .require(specialized)
+                .unwrap()
+                .operands()
+                .eq([Some(hoisted), Some(param)]),
+            module.require(after).unwrap().operand(0) == Some(specialized)
+                && module.inst(value).is_none(),
+        ],
+    );
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let function_generic = builder.emit_generic().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(function_generic));
+    let generic_entry = builder.emit_block().unwrap();
+    let type_param = builder.emit_param(Some(kind)).unwrap();
+    let signature = builder
+        .get_func_type(type_param, &[type_param], None)
+        .unwrap();
+    let nested = builder.create_func().unwrap();
+    builder
+        .module_mut()
+        .set_full_type(nested, Some(signature))
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(nested));
+    builder.emit_block().unwrap();
+    let argument = builder.emit_param(Some(type_param)).unwrap();
+    builder.emit_return_value(Some(argument)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(generic_entry));
+    builder.emit_return_value(Some(nested)).unwrap();
+    let (lifted, untouched) = hoist_value_from_generic(&mut builder, nested, false).unwrap();
+    let graph = builder.module();
+    let signature_generic = graph.require(lifted).unwrap().full_type().unwrap();
+    let lifted_function = graph.generic_return_value(lifted).unwrap().unwrap();
+    let signature_result = graph
+        .generic_return_value(signature_generic)
+        .unwrap()
+        .unwrap();
+    let lifted_type = graph.require(lifted_function).unwrap().full_type();
+    row(
+        "signature",
+        &[
+            untouched.is_none()
+                && graph.generic_return_value(function_generic).unwrap() == Some(nested),
+            graph.require(signature_result).unwrap().op() == IrOp::FuncType
+                && lifted_type != Some(signature_result),
+            graph.find_outer_generic(lifted_type).unwrap() == Some(lifted)
+                && graph.find_outer_generic(Some(signature_result)).unwrap()
+                    == Some(signature_generic),
+        ],
+    );
+    let copied_entry = graph.children(lifted_function).unwrap().next().unwrap();
+    let copied_arg = graph.block_params(copied_entry).unwrap().next().unwrap();
+    let lifted_entry = graph.children(lifted).unwrap().next().unwrap();
+    let lifted_param = graph.block_params(lifted_entry).unwrap().next().unwrap();
+    let copied_return = graph.block_terminator(copied_entry).unwrap().unwrap();
+    row(
+        "identity",
+        &[
+            copied_arg != argument
+                && graph.require(copied_arg).unwrap().full_type() == Some(lifted_param),
+            graph.require(copied_return).unwrap().operand(0) == Some(copied_arg),
+        ],
+    );
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let untyped_generic = builder.emit_generic().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(untyped_generic));
+    builder.emit_block().unwrap();
+    let untyped = builder.create_func().unwrap();
+    builder.emit_return_value(Some(untyped)).unwrap();
+    let (new_generic, _) = hoist_value_from_generic(&mut builder, untyped, false).unwrap();
+    row(
+        "untyped",
+        &[new_generic != untyped
+            && builder
+                .module()
+                .require(new_generic)
+                .unwrap()
+                .full_type()
+                .is_none()],
+    );
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_thread_groups_and_specialization() {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{
+            IrBuilder, LayoutOffset, LayoutResourceKind, TypeLayoutBuilder, TypeLayoutShape,
+            VarLayoutBuilder,
+        },
+        ir_util::{
+            get_element_type, get_field_type, get_ir_vector_base_type, get_ir_vector_element_size,
+            get_specialization_constant_id, get_unsigned_type_from_signed_type,
+            infer_derivative_group_mode, maybe_add_rate_type,
+            verify_compute_derivative_group_modifiers,
+        },
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("thread-groups")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"groups.slang".to_vec()),
+        b"a\nb\nc\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let location = |index: u32| view.read().unwrap().range().loc_at(index * 2).unwrap();
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let [one, two] = [1, 2].map(|v| builder.get_int_value(integer, v).unwrap());
+    let spec = builder.ensure_spec_const_rate(integer).unwrap();
+    let param = builder.create_global_param(Some(spec)).unwrap();
+    let missing = builder.create_global_param(Some(spec)).unwrap();
+    builder
+        .add_decoration(param, IrOp::DefaultValueDecoration, &[Some(one)])
+        .unwrap();
+    let even = builder.create_global_param(Some(spec)).unwrap();
+    builder
+        .add_decoration(even, IrOp::DefaultValueDecoration, &[Some(two)])
+        .unwrap();
+    let plain = builder.create_func().unwrap();
+    let literal = builder.create_func().unwrap();
+    builder
+        .add_num_threads_decoration(literal, two, one, one)
+        .unwrap();
+    let specialized = builder.create_func().unwrap();
+    let threads = builder
+        .add_num_threads_decoration(specialized, even, param, missing)
+        .unwrap();
+    let valid = builder
+        .add_num_threads_decoration(plain, even, even, missing)
+        .unwrap();
+    let mut output = String::from("modes");
+    for entry in [builder.create_func().unwrap(), literal, specialized] {
+        write!(
+            output,
+            "\t{}",
+            infer_derivative_group_mode(builder.module(), entry).unwrap() as i32
+        )
+        .unwrap();
+    }
+    builder
+        .add_decoration(literal, IrOp::DerivativeGroupQuadDecoration, &[])
+        .unwrap();
+    builder
+        .add_decoration(specialized, IrOp::DerivativeGroupLinearDecoration, &[])
+        .unwrap();
+    for entry in [literal, specialized] {
+        write!(
+            output,
+            "\t{}",
+            infer_derivative_group_mode(builder.module(), entry).unwrap() as i32
+        )
+        .unwrap();
+    }
+    assert_eq!(output, "modes\t0\t1\t0\t0\t1");
+    let rate = builder.get_type(IrOp::ConstExprRate, &[]).unwrap();
+    let const_type = builder.get_rate_qualified_type(rate, integer).unwrap();
+    let runtime = builder.create_global_param(Some(integer)).unwrap();
+    let sum = builder.emit_add(integer, param, two).unwrap();
+    let boolean = builder.get_type(IrOp::BoolType, &[]).unwrap();
+    output.push_str("\nrates");
+    for result in [
+        maybe_add_rate_type(&mut builder, Some(spec), const_type).unwrap() == const_type,
+        maybe_add_rate_type(&mut builder, Some(spec), integer).unwrap() == spec,
+        builder.ensure_spec_const_rate(const_type).unwrap() == spec,
+        builder
+            .module()
+            .should_have_spec_const_rate(IrOp::Add, integer, &[Some(param), Some(runtime)])
+            .unwrap(),
+        builder
+            .module()
+            .should_have_spec_const_rate(IrOp::Add, integer, &[Some(param), Some(two)])
+            .unwrap(),
+        builder
+            .module()
+            .can_operation_be_spec_const(
+                IrOp::Eql,
+                Some(boolean),
+                builder.module().require(sum).unwrap().operands(),
+            )
+            .unwrap(),
+        builder
+            .module()
+            .is_spec_const_rate_type(builder.module().require(sum).unwrap().full_type())
+            .unwrap(),
+    ] {
+        write!(output, "\t{}", u8::from(result)).unwrap();
+    }
+    assert!(output.ends_with("rates\t1\t1\t1\t0\t1\t1\t1"));
+    let scalar = TypeLayoutBuilder::new(TypeLayoutShape::Plain)
+        .build(&mut builder)
+        .unwrap();
+    let mut layout = VarLayoutBuilder::new(scalar);
+    layout
+        .find_or_add_resource_info(LayoutResourceKind::SpecializationConstant)
+        .unwrap()
+        .offset = LayoutOffset::from_raw(17);
+    let layout = layout.build(&mut builder).unwrap();
+    builder.add_layout_decoration(param, Some(layout)).unwrap();
+    writeln!(
+        output,
+        "\nids\t{}\t{}",
+        get_specialization_constant_id(builder.module(), param).unwrap(),
+        get_specialization_constant_id(builder.module(), missing).unwrap()
+    )
+    .unwrap();
+    let vector = builder
+        .get_type(IrOp::VectorType, &[Some(integer), Some(two)])
+        .unwrap();
+    let matrix = builder
+        .get_type(
+            IrOp::MatrixType,
+            &[Some(integer), Some(one), Some(two), Some(one)],
+        )
+        .unwrap();
+    let structure = builder.create_struct_type().unwrap();
+    let key = builder.create_struct_key().unwrap();
+    builder
+        .create_struct_field(Some(structure), key, matrix)
+        .unwrap();
+    let unknown = builder.create_struct_key().unwrap();
+    let unsigned = builder.get_type(IrOp::UIntType, &[]).unwrap();
+    let unsigned_vector = builder
+        .get_type(IrOp::VectorType, &[Some(unsigned), Some(two)])
+        .unwrap();
+    write!(
+        output,
+        "shape\t{}\t{}",
+        get_ir_vector_element_size(builder.module(), vector).unwrap(),
+        get_ir_vector_element_size(builder.module(), matrix).unwrap()
+    )
+    .unwrap();
+    for result in [
+        get_ir_vector_base_type(builder.module(), vector).unwrap() == integer,
+        get_element_type(&mut builder, matrix).unwrap() == Some(vector),
+        get_field_type(builder.module(), structure, key).unwrap() == Some(matrix),
+        get_field_type(builder.module(), structure, unknown)
+            .unwrap()
+            .is_none(),
+        get_unsigned_type_from_signed_type(&mut builder, vector).unwrap() == unsigned_vector,
+    ] {
+        write!(output, "\t{}", u8::from(result)).unwrap();
+    }
+    let mut sink = DiagnosticSink::new(Some(sources), None);
+    for (line, quad, linear, decoration) in [
+        (0, true, true, None),
+        (0, true, false, Some(valid)),
+        (0, false, true, Some(valid)),
+        (1, true, true, Some(threads)),
+        (2, false, true, Some(threads)),
+    ] {
+        verify_compute_derivative_group_modifiers(
+            &mut module,
+            &mut sink,
+            location(line),
+            quad,
+            linear,
+            decoration,
+        )
+        .unwrap();
+    }
+    assert_eq!(sink.error_count(), 3);
+    writeln!(output, "\nerrors\t{}", sink.error_count()).unwrap();
+    let mut bytes = output.into_bytes();
+    bytes.extend_from_slice(sink.output());
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_def_use_legalization() {
+    use crate::{ir::IrBuilder, ir_util::legalize_def_use, type_text_util::compile_target};
+    use std::{env, process::Command};
+
+    fn dump(module: &IrModule, func: InstId, output: &mut String) {
+        let indices = module
+            .children(func)
+            .unwrap()
+            .flat_map(|block| module.children(block).unwrap())
+            .enumerate()
+            .map(|(i, id)| (id, i + 1))
+            .collect::<HashMap<_, _>>();
+        for block in module.children(func).unwrap() {
+            output.push_str("block");
+            for id in module.children(block).unwrap() {
+                let inst = module.require(id).unwrap();
+                write!(output, "\t{}", inst.op().raw()).unwrap();
+                for operand in inst.operands() {
+                    write!(
+                        output,
+                        ",{}",
+                        operand.and_then(|v| indices.get(&v).copied()).unwrap_or(0)
+                    )
+                    .unwrap();
+                }
+            }
+            output.push('\n');
+        }
+    }
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("def-use")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    for target in [compile_target::SPIRV, compile_target::CPP_SOURCE] {
+        let mut module = IrModule::new();
+        let root = module.root();
+        let mut builder = IrBuilder::new(&mut module);
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+        let one = builder.get_int_value(integer, 1).unwrap();
+        let condition = builder.get_bool_value(true).unwrap();
+        let function = builder.create_func().unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(function));
+        let entry = builder.emit_block().unwrap();
+        let (_, _, no, after) = builder.emit_if_else_with_blocks(condition).unwrap();
+        let local = builder.emit_var(integer, None).unwrap();
+        let value = builder.emit_add(integer, one, one).unwrap();
+        let address = builder.emit_get_offset_ptr(local, one).unwrap();
+        let next = builder.emit_get_offset_ptr(address, one).unwrap();
+        builder.emit_store(next, value).unwrap();
+        builder.emit_branch(after, &[]).unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(no));
+        builder.emit_branch(after, &[]).unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(after));
+        let store = builder.emit_store(next, value).unwrap();
+        let second = builder.emit_store(next, one).unwrap();
+        let result = builder.emit_load(local).unwrap();
+        builder.emit_return_value(Some(result)).unwrap();
+        legalize_def_use(&mut module, function, target, false).unwrap();
+        let pointer = module.require(store).unwrap().required_operand(0).unwrap();
+        assert_ne!(module.require(second).unwrap().operand(0), Some(pointer));
+        let pointer = module.require(pointer).unwrap();
+        assert_eq!(pointer.parent(), Some(after));
+        if target == compile_target::SPIRV {
+            assert_eq!(pointer.op(), IrOp::GetOffsetPtr);
+            let base = module
+                .require(pointer.required_operand(0).unwrap())
+                .unwrap();
+            assert_eq!(base.parent(), Some(after));
+            assert_eq!(base.operand(0), Some(local));
+        } else {
+            assert_eq!(pointer.op(), IrOp::Load);
+        }
+        writeln!(
+            output,
+            "local\t{}",
+            u8::from(module.require(local).unwrap().parent() == Some(entry))
+        )
+        .unwrap();
+        dump(&module, function, &mut output);
+
+        let mut builder = IrBuilder::new(&mut module);
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let loop_func = builder.create_func().unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(loop_func));
+        let [header, test, body, exit] = std::array::from_fn(|_| builder.emit_block().unwrap());
+        builder.set_insert_location(InsertLocation::AtEnd(header));
+        builder.emit_loop(test, exit, test, &[]).unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(test));
+        let inside = builder.emit_var(integer, None).unwrap();
+        let escaped = builder.emit_var(integer, None).unwrap();
+        builder.emit_loop_test(condition, body, exit).unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(body));
+        builder.emit_store(inside, one).unwrap();
+        builder.emit_store(escaped, one).unwrap();
+        builder.emit_branch(test, &[]).unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(exit));
+        let result = builder.emit_load(escaped).unwrap();
+        builder.emit_return_value(Some(result)).unwrap();
+        legalize_def_use(&mut module, loop_func, target, false).unwrap();
+        writeln!(
+            output,
+            "loop\t{}\t{}",
+            u8::from(module.require(inside).unwrap().parent() == Some(test)),
+            u8::from(module.require(escaped).unwrap().parent() == Some(header))
+        )
+        .unwrap();
+        dump(&module, loop_func, &mut output);
+    }
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_builtin_names_sampler_splitting_and_pack_replacement() {
+    use crate::{
+        ir::IrBuilder,
+        ir_util::{
+            KnownBuiltinDeclName, emit_pack_like, get_builtin_func_enum, get_builtin_func_name,
+            get_mangled_name, get_sampler_type_from_combined_texture_sampler,
+            get_texture_type_from_combined_texture_sampler,
+        },
+        type_system_shared::TEXTURE_IS_COMBINED_PARAMETER_INDEX,
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("decorated-types")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let [zero, one, two] = [0, 1, 2].map(|v| builder.get_int_value(integer, v).unwrap());
+    for id in 0..=KnownBuiltinDeclName::COUNT.0 + 1 {
+        let generic = builder.emit_generic().unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(generic));
+        builder.emit_block().unwrap();
+        let func = builder.create_func().unwrap();
+        if id != KnownBuiltinDeclName::COUNT.0 {
+            builder
+                .add_known_builtin_decoration(func, KnownBuiltinDeclName(id))
+                .unwrap();
+        }
+        builder.emit_return_value(Some(func)).unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let name = get_builtin_func_name(builder.module(), generic).unwrap();
+        writeln!(
+            output,
+            "builtin\t{}\t{}",
+            get_builtin_func_enum(builder.module(), generic).unwrap().0,
+            std::str::from_utf8(name).unwrap()
+        )
+        .unwrap();
+    }
+    let shape = builder.get_type(IrOp::TextureShape2DType, &[]).unwrap();
+    for shadow in [zero, one] {
+        let mut args = [integer, shape, one, one, two, one, shadow, one, two].map(Some);
+        let combined = builder.get_type(IrOp::TextureType, &args).unwrap();
+        args[TEXTURE_IS_COMBINED_PARAMETER_INDEX as usize] = Some(zero);
+        let texture = builder.get_type(IrOp::TextureType, &args).unwrap();
+        let sampler =
+            get_sampler_type_from_combined_texture_sampler(builder.module_mut(), combined).unwrap();
+        let split =
+            get_texture_type_from_combined_texture_sampler(builder.module_mut(), combined).unwrap();
+        writeln!(
+            output,
+            "split\t{}\t{}",
+            u8::from(split == texture),
+            builder.module().require(sampler).unwrap().op().raw()
+        )
+        .unwrap();
+    }
+    let func = builder.create_func().unwrap();
+    write!(
+        output,
+        "linkage\t{}\t",
+        get_mangled_name(builder.module(), func).unwrap().len()
+    )
+    .unwrap();
+    let name = builder.get_string_value(b"_SLpack").unwrap();
+    builder
+        .add_decoration(func, IrOp::ExportDecoration, &[Some(name)])
+        .unwrap();
+    writeln!(
+        output,
+        "{}",
+        std::str::from_utf8(get_mangled_name(builder.module(), func).unwrap()).unwrap()
+    )
+    .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(func));
+    builder.emit_block().unwrap();
+    let tuple = builder.emit_make_tuple_inferred(&[one, two]).unwrap();
+    let pack = builder.emit_make_value_pack_inferred(&[one, two]).unwrap();
+    let ret = builder.emit_return().unwrap();
+    for old in [tuple, pack] {
+        module.set_source_loc(old, SourceLoc::from_raw(71)).unwrap();
+        let result = emit_pack_like(&mut module, old, &[Some(two), Some(one)])
+            .unwrap()
+            .unwrap();
+        let inst = module.require(result).unwrap();
+        writeln!(
+            output,
+            "pack\t{}\t{}\t{}\t{}\t{}",
+            inst.op().raw(),
+            u8::from(inst.full_type() == module.require(old).unwrap().full_type()),
+            u8::from(inst.next() == Some(old)),
+            inst.source_loc.raw(),
+            u8::from(inst.operand(0) == Some(two) && inst.operand(1) == Some(one))
+        )
+        .unwrap();
+    }
+    writeln!(
+        output,
+        "absent\t{}",
+        u8::from(
+            emit_pack_like(&mut module, ret, &[Some(one), Some(two)])
+                .unwrap()
+                .is_none()
+        )
+    )
+    .unwrap();
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_contained_types_and_legal_layout_chains() {
+    use crate::{
+        ir::{
+            IrBuilder, LayoutOffset, LayoutResourceKind as Kind, LayoutSize, TypeLayoutBuilder,
+            TypeLayoutShape, VarLayoutBuilder,
+        },
+        legalize_types::{
+            LegalVarChain, create_simple_var_layout, create_var_layout,
+            find_best_source_loc_from_uses, get_deref_type_layout, get_field_layout,
+            is_opaque_type, is_pointer_to_resource_type, is_unsized_type,
+        },
+        type_system_shared::{AccessQualifier, AddressSpace},
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("legal-layout")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let two = builder.get_int_value(integer, 2).unwrap();
+    let sampler = builder.get_type(IrOp::SamplerStateType, &[]).unwrap();
+    let array = builder
+        .get_array_type_base(IrOp::ArrayType, sampler, Some(two), None)
+        .unwrap();
+    let runtime = builder
+        .get_array_type_base(IrOp::UnsizedArrayType, integer, None, None)
+        .unwrap();
+    let tuple = builder
+        .get_type(IrOp::TupleType, &[Some(runtime), Some(array)])
+        .unwrap();
+    let recursive = builder.create_struct_type().unwrap();
+    for field in [recursive, tuple] {
+        let key = builder.create_struct_key().unwrap();
+        builder
+            .create_struct_field(Some(recursive), key, field)
+            .unwrap();
+    }
+    let pointers = builder.get_type(IrOp::PtrType, &[Some(tuple)]).unwrap();
+    let [storage, user] = [AddressSpace::StorageBuffer, AddressSpace::UserPointer].map(|space| {
+        builder
+            .get_pointer_type(
+                IrOp::PtrType,
+                integer,
+                AccessQualifier::ReadWrite,
+                space,
+                None,
+            )
+            .unwrap()
+    });
+    let inner = builder.get_type(IrOp::PtrType, &[Some(array)]).unwrap();
+    let resources = builder.get_type(IrOp::PtrType, &[Some(inner)]).unwrap();
+    let nullable = builder.create_struct_type().unwrap();
+    for field in [None, Some(tuple)] {
+        let key = builder.create_struct_key().unwrap();
+        builder
+            .create_struct_field(Some(nullable), key, field)
+            .unwrap();
+    }
+    let null_pointer = builder.get_type(IrOp::PtrType, &[None]).unwrap();
+    let null_array = builder
+        .get_type(IrOp::ArrayType, &[None, Some(two)])
+        .unwrap();
+    for ty in [
+        integer,
+        array,
+        runtime,
+        tuple,
+        recursive,
+        pointers,
+        storage,
+        user,
+        resources,
+        nullable,
+        null_pointer,
+        null_array,
+    ] {
+        let module = builder.module();
+        let leaf = is_opaque_type(module, ty).unwrap();
+        writeln!(
+            output,
+            "type\t{}\t{}\t{}\t{}",
+            u8::from(leaf.is_some()),
+            module.require(leaf.unwrap_or(integer)).unwrap().op().raw(),
+            u8::from(is_unsized_type(module, ty).unwrap()),
+            u8::from(is_pointer_to_resource_type(module, ty).unwrap())
+        )
+        .unwrap();
+    }
+    assert_eq!(is_opaque_type(builder.module(), tuple), Ok(Some(array)));
+    assert_eq!(
+        is_opaque_type(builder.module(), recursive),
+        Ok(Some(recursive))
+    );
+    assert_eq!(is_unsized_type(builder.module(), recursive), Ok(true));
+    assert_eq!(is_unsized_type(builder.module(), pointers), Ok(false));
+    let located = builder.create_global_param(Some(integer)).unwrap();
+    builder
+        .module_mut()
+        .set_source_loc(located, SourceLoc::from_raw(31))
+        .unwrap();
+    let user = builder.emit_add(integer, located, two).unwrap();
+    builder
+        .module_mut()
+        .set_source_loc(user, SourceLoc::from_raw(47))
+        .unwrap();
+    builder.emit_add(integer, located, two).unwrap();
+    writeln!(
+        output,
+        "location\t{}\t{}",
+        find_best_source_loc_from_uses(builder.module(), located)
+            .unwrap()
+            .raw(),
+        find_best_source_loc_from_uses(builder.module(), user)
+            .unwrap()
+            .raw()
+    )
+    .unwrap();
+
+    let mut scalar_builder = TypeLayoutBuilder::new(TypeLayoutShape::Plain);
+    scalar_builder
+        .add_resource_usage(Kind::ShaderResource, LayoutSize::from_raw(1))
+        .unwrap();
+    let scalar = scalar_builder.build(&mut builder).unwrap();
+    let var = |builder: &mut IrBuilder<'_>, ty, index, space, reg, sub| {
+        let mut var = VarLayoutBuilder::new(ty);
+        let info = var.find_or_add_resource_info(Kind::ShaderResource).unwrap();
+        info.offset = LayoutOffset::from_raw(index);
+        info.space = space;
+        var.find_or_add_resource_info(Kind::RegisterSpace)
+            .unwrap()
+            .offset = LayoutOffset::from_raw(reg);
+        var.find_or_add_resource_info(Kind::SubElementRegisterSpace)
+            .unwrap()
+            .offset = LayoutOffset::from_raw(sub);
+        var.build(builder).unwrap()
+    };
+    let outer = var(&mut builder, scalar, 10, 2, 200, 13);
+    let container = var(&mut builder, scalar, 0, 0, 3, 0);
+    let key = builder.create_struct_key().unwrap();
+    let structure = TypeLayoutBuilder::new(TypeLayoutShape::Struct(vec![(key, outer)]))
+        .build(&mut builder)
+        .unwrap();
+    let group = TypeLayoutBuilder::new(TypeLayoutShape::ParameterGroup {
+        container: Some(container),
+        element: Some(outer),
+        offset_element: Some(structure),
+    })
+    .build(&mut builder)
+    .unwrap();
+    let wrapped = TypeLayoutBuilder::new(TypeLayoutShape::Array(group))
+        .build(&mut builder)
+        .unwrap();
+    let inner = var(&mut builder, group, 1, 4, 100, 5);
+    let child = LegalVarChain::default()
+        .with_layout(Some(outer))
+        .with_layout(None)
+        .with_layout(Some(inner));
+    let unknown = builder.create_struct_key().unwrap();
+    output.push_str("fields");
+    for result in [
+        get_deref_type_layout(builder.module(), Some(group)).unwrap() == Some(structure),
+        get_deref_type_layout(builder.module(), Some(wrapped)).unwrap() == Some(wrapped),
+        get_field_layout(builder.module(), Some(wrapped), key).unwrap() == Some(outer),
+        get_field_layout(builder.module(), Some(wrapped), unknown)
+            .unwrap()
+            .is_none(),
+        create_var_layout(&mut builder, &child, None)
+            .unwrap()
+            .is_none(),
+    ] {
+        write!(output, "\t{}", u8::from(result)).unwrap();
+    }
+    output.push('\n');
+    scalar_builder
+        .add_resource_usage(Kind::RegisterSpace, LayoutSize::from_raw(1))
+        .unwrap();
+    for ty in [scalar, scalar_builder.build(&mut builder).unwrap()] {
+        let layout = create_var_layout(&mut builder, &child, Some(ty))
+            .unwrap()
+            .unwrap();
+        let values = |kind| {
+            let module = builder.module();
+            let attr = module
+                .var_layout_find_offset_attr(layout, kind)
+                .unwrap()
+                .unwrap();
+            module.var_offset_attr_values(attr).unwrap()
+        };
+        let (index, space) = values(Kind::ShaderResource);
+        let register = values(Kind::RegisterSpace).0;
+        let same = create_simple_var_layout(&mut builder, child.primary(), Some(ty)).unwrap()
+            == Some(layout);
+        writeln!(
+            output,
+            "chain\t{index}\t{space}\t{register}\t{}",
+            u8::from(same)
+        )
+        .unwrap();
+    }
+    assert!(
+        output.ends_with("chain\t11\t6\t21\t1\nchain\t11\t6\t300\t1\n"),
+        "{output}"
+    );
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+mod legal_type_fixtures {
+    use super::*;
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        legalize_types::{
+            LegalType, TypeLegalizationContext, TypeLegalizationPolicy,
+            create_legal_uniform_buffer_type_for_resources, is_resource_type,
+        },
+        type_text_util::compile_target,
+    };
+
+    struct ResourcePolicy;
+    impl TypeLegalizationPolicy for ResourcePolicy {
+        fn is_special_type(&self, module: &IrModule, ty: Option<InstId>) -> Result<bool, IrError> {
+            Ok(module
+                .match_through_attributed_type(ty, |op| op.main_op() == IrOp::PseudoPtrType)?
+                .is_some()
+                || is_resource_type(module, ty)?)
+        }
+        fn is_simple_type(&self, _: &IrModule, _: InstId) -> Result<bool, IrError> {
+            Ok(false)
+        }
+        fn create_legal_uniform_buffer_type(
+            &self,
+            builder: &mut IrBuilder<'_>,
+            op: IrOp,
+            element: &LegalType,
+            layout: Option<InstId>,
+        ) -> Result<LegalType, IrError> {
+            create_legal_uniform_buffer_type_for_resources(self, builder, op, element, layout)
+        }
+    }
+
+    #[test]
+    fn failed_outer_transaction_discards_nested_legal_types_and_restores_decorations() {
+        let mut module = IrModule::new();
+        let root = module.root();
+        let mut builder = IrBuilder::new(&mut module);
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let mut sink = DiagnosticSink::default();
+        let mut context =
+            TypeLegalizationContext::new(&ResourcePolicy, compile_target::SPIRV, &mut sink);
+        let mixed = builder.create_struct_type().unwrap();
+        let marker = builder
+            .add_decoration(mixed, IrOp::SynthesizedParameterGroupDecoration, &[])
+            .unwrap();
+        let int = builder.get_type(IrOp::IntType, &[]).unwrap();
+        let sampler = builder.get_type(IrOp::SamplerStateType, &[]).unwrap();
+        for ty in [int, sampler] {
+            let key = builder.create_struct_key().unwrap();
+            builder.create_struct_field(Some(mixed), key, ty).unwrap();
+        }
+        let group = builder
+            .get_type(IrOp::ConstantBufferType, &[Some(mixed)])
+            .unwrap();
+        let before = builder.module().children(root).unwrap().collect::<Vec<_>>();
+        let mut prior = None;
+        let result = builder.transact(|builder| {
+            prior = Some(context.legalize_type(builder, Some(group)).unwrap());
+            let transient = builder.create_struct_type()?;
+            context.legalize_type(builder, Some(transient)).unwrap();
+            assert_eq!(builder.insert_location(), InsertLocation::Before(transient));
+            Err::<(), _>(IrError::InvalidInstruction)
+        });
+        assert_eq!(result, Err(IrError::InvalidInstruction));
+        assert_eq!(builder.insert_location(), InsertLocation::AtEnd(root));
+        assert_eq!(
+            builder.module().children(root).unwrap().collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(
+            builder.module().require(marker).unwrap().parent(),
+            Some(mixed)
+        );
+        let Some(LegalType::Pair(old)) = prior else {
+            panic!("expected split before rollback")
+        };
+        let LegalType::Pair(new) = context.legalize_type(&mut builder, Some(group)).unwrap() else {
+            panic!("expected rebuilt pair")
+        };
+        assert!(!std::sync::Arc::ptr_eq(&old, &new));
+        let LegalType::Simple(Some(ordinary)) = &new.ordinary else {
+            panic!("expected rebuilt buffer")
+        };
+        let graph = builder.module();
+        let structure = graph
+            .require(*ordinary)
+            .unwrap()
+            .required_operand(0)
+            .unwrap();
+        assert_eq!(graph.require(marker).unwrap().parent(), Some(structure));
+        assert_ne!(
+            graph
+                .find_decoration(mixed, IrOp::SynthesizedParameterGroupDecoration)
+                .unwrap(),
+            Some(marker)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires pinned native IR module probe"]
+    fn native_and_rust_match_legalized_structs_and_buffer_wrapping() {
+        use crate::{
+            legalize_types::{
+                LegalElementWrapping as Wrap, create_legal_uniform_buffer_type_for_existentials,
+            },
+            type_system_shared::{AccessQualifier, AddressSpace},
+        };
+        use std::{env, process::Command, sync::Arc};
+
+        let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+            .arg("legal-types")
+            .output()
+            .unwrap();
+        assert!(
+            native.status.success(),
+            "{}",
+            String::from_utf8_lossy(&native.stderr)
+        );
+        let mut output = String::new();
+        let sources = SourceManager::default();
+        let file = sources.create_source_file_with_string(
+            PathInfo::from_string(b"resources.slang".to_vec()),
+            b"a\nb\nc\n",
+        );
+        let view = sources.create_source_view(file, None, SourceLoc::default());
+        let loc = |line: u32| view.read().unwrap().range().loc_at(line * 2).unwrap();
+        let mut sink = DiagnosticSink::new(Some(sources), None);
+        let mut module = IrModule::new();
+        let root = module.root();
+        let mut builder = IrBuilder::new(&mut module);
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let mut context =
+            TypeLegalizationContext::new(&ResourcePolicy, compile_target::SPIRV, &mut sink);
+        let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+        let sampler = builder.get_type(IrOp::SamplerStateType, &[]).unwrap();
+        let empty = builder.create_struct_type().unwrap();
+        let [data, resource, absent] =
+            std::array::from_fn(|_| builder.create_struct_key().unwrap());
+        builder
+            .module_mut()
+            .set_source_loc(resource, loc(2))
+            .unwrap();
+        let original = builder.create_struct_type().unwrap();
+        builder
+            .module_mut()
+            .set_source_loc(original, loc(0))
+            .unwrap();
+        let name = builder.get_string_value(b"Payload").unwrap();
+        builder
+            .add_decoration(original, IrOp::NameHintDecoration, &[Some(name)])
+            .unwrap();
+        let original_field = builder
+            .create_struct_field(Some(original), data, integer)
+            .unwrap();
+        builder
+            .add_decoration(original_field, IrOp::KeepAliveDecoration, &[])
+            .unwrap();
+        builder
+            .create_struct_field(Some(original), resource, sampler)
+            .unwrap();
+        builder
+            .create_struct_field(Some(original), absent, empty)
+            .unwrap();
+        let group = builder
+            .get_type(IrOp::ConstantBufferType, &[Some(original)])
+            .unwrap();
+        let param = builder.create_global_param(Some(group)).unwrap();
+        builder.module_mut().set_source_loc(param, loc(1)).unwrap();
+        let LegalType::Pair(pair) = context.legalize_type(&mut builder, Some(group)).unwrap()
+        else {
+            panic!("expected split buffer")
+        };
+        let LegalType::Simple(Some(buffer)) = &pair.ordinary else {
+            panic!("expected ordinary buffer")
+        };
+        let LegalType::ImplicitDeref(special) = &pair.special else {
+            panic!("expected lifted resource")
+        };
+        let LegalType::Tuple(elements) = special.as_ref() else {
+            panic!("expected resource tuple")
+        };
+        let module = builder.module();
+        let buffer = module.require(*buffer).unwrap();
+        let ordinary = buffer.required_operand(0).unwrap();
+        let field = |structure, key| module.find_struct_field(structure, key).unwrap().unwrap();
+        let data_field = field(ordinary, data);
+        let void_field = |key| {
+            let ty = module
+                .require(field(ordinary, key))
+                .unwrap()
+                .required_operand(1)
+                .unwrap();
+            module.require(ty).unwrap().op() == IrOp::VoidType
+        };
+        output.push_str("ordinary");
+        for flag in [
+            buffer.op() == IrOp::ConstantBufferType,
+            module.require(original).unwrap().next() == Some(ordinary),
+            module.require(ordinary).unwrap().source_loc == loc(0),
+            module
+                .find_decoration(ordinary, IrOp::NameHintDecoration)
+                .unwrap()
+                .is_some(),
+            module
+                .find_decoration(original, IrOp::NameHintDecoration)
+                .unwrap()
+                .is_some(),
+            module.require(data_field).unwrap().operand(1) == Some(integer),
+            module
+                .find_decoration(data_field, IrOp::KeepAliveDecoration)
+                .unwrap()
+                .is_some(),
+            module
+                .find_decoration(original_field, IrOp::KeepAliveDecoration)
+                .unwrap()
+                .is_none(),
+            void_field(resource),
+            void_field(absent),
+        ] {
+            write!(output, "\t{}", u8::from(flag)).unwrap();
+        }
+        write!(
+            output,
+            "\nspecial\t{}\t{}\t{}",
+            elements.len(),
+            u8::from(elements[0].0 == resource),
+            u8::from(matches!(&elements[0].1,LegalType::Simple(Some(ty)) if *ty==sampler))
+        )
+        .unwrap();
+        for key in [data, resource, absent] {
+            write!(
+                output,
+                "\t{}",
+                pair.info.as_ref().unwrap().find_element(key).unwrap().flags
+            )
+            .unwrap();
+        }
+        let LegalType::Pair(again) = context.legalize_type(&mut builder, Some(group)).unwrap()
+        else {
+            panic!("expected cached pair")
+        };
+        writeln!(output, "\t{}", u8::from(Arc::ptr_eq(&again, &pair))).unwrap();
+        let structure = context.legalize_type(&mut builder, Some(original)).unwrap();
+        let LegalType::WrappedBuffer {
+            simple_type,
+            element_info,
+        } = create_legal_uniform_buffer_type_for_existentials(
+            &mut builder,
+            IrOp::ConstantBufferType,
+            &structure,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("expected wrapped buffer")
+        };
+        let graph = builder.module();
+        let hoisted = graph
+            .require(simple_type)
+            .unwrap()
+            .required_operand(0)
+            .unwrap();
+        let Wrap::Pair {
+            ordinary: first,
+            special: second,
+            ..
+        } = element_info.as_ref()
+        else {
+            panic!("expected pair mapping")
+        };
+        let Wrap::Simple {
+            key: first_key,
+            ty: first_ty,
+        } = first.as_ref()
+        else {
+            panic!("expected ordinary mapping")
+        };
+        let Wrap::Tuple(moved) = second.as_ref() else {
+            panic!("expected tuple mapping")
+        };
+        let Wrap::Simple {
+            key: second_key,
+            ty: second_ty,
+        } = &moved[0].1
+        else {
+            panic!("expected resource mapping")
+        };
+        let moved_field = graph
+            .find_struct_field(hoisted, *second_key)
+            .unwrap()
+            .unwrap();
+        output.push_str("wrapped");
+        for result in [
+            *first_ty == Some(ordinary),
+            moved[0].0 == resource,
+            *second_ty == Some(sampler),
+            *first_key != data && *second_key != resource,
+            graph.require(moved_field).unwrap().operand(1) == Some(sampler),
+        ] {
+            write!(output, "\t{}", u8::from(result)).unwrap();
+        }
+        let LegalType::WrappedBuffer {
+            simple_type,
+            element_info,
+        } = create_legal_uniform_buffer_type_for_existentials(
+            &mut builder,
+            IrOp::ConstantBufferType,
+            &LegalType::Simple(None),
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("expected wrapped null field")
+        };
+        let Wrap::Simple { key, ty } = element_info.as_ref() else {
+            panic!("expected null field mapping")
+        };
+        let graph = builder.module();
+        let wrapper = graph
+            .require(simple_type)
+            .unwrap()
+            .required_operand(0)
+            .unwrap();
+        let field = graph.find_struct_field(wrapper, *key).unwrap().unwrap();
+        write!(
+            output,
+            "\nnull-field\t{}\t{}",
+            u8::from(ty.is_none()),
+            u8::from(graph.require(field).unwrap().operands().nth(1) == Some(None))
+        )
+        .unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let layout = builder
+            .get_type(IrOp::DefaultBufferLayoutType, &[])
+            .unwrap();
+        let address = builder
+            .get_pointer_type(
+                IrOp::PtrType,
+                empty,
+                AccessQualifier::ReadWrite,
+                AddressSpace::UserPointer,
+                Some(layout),
+            )
+            .unwrap();
+        let LegalType::Simple(Some(ptr)) =
+            context.legalize_type(&mut builder, Some(address)).unwrap()
+        else {
+            panic!("expected physical pointer")
+        };
+        let simple = builder.get_type(IrOp::PtrType, &[Some(empty)]).unwrap();
+        let structured = builder
+            .get_type(IrOp::HLSLStructuredBufferType, &[Some(empty)])
+            .unwrap();
+        let LegalType::Simple(Some(replacement)) = context
+            .legalize_type(&mut builder, Some(structured))
+            .unwrap()
+        else {
+            panic!("expected structured buffer")
+        };
+        let removed = matches!(
+            context.legalize_type(&mut builder, Some(simple)).unwrap(),
+            LegalType::None
+        );
+        let graph = builder.module();
+        let ptr = graph.require(ptr).unwrap();
+        let void = graph.require(ptr.required_operand(0).unwrap()).unwrap();
+        writeln!(
+            output,
+            "\nempty\t{}\t{}\t{}\t{}",
+            u8::from(
+                graph.pointer_type_address_and_layout(ptr).unwrap().0
+                    == AddressSpace::UserPointer as u64
+            ),
+            u8::from(void.op() == IrOp::VoidType),
+            u8::from(removed),
+            u8::from(graph.require(replacement).unwrap().operand(0) == Some(integer))
+        )
+        .unwrap();
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let node = builder.create_struct_type().unwrap();
+        let link = builder.get_type(IrOp::PtrType, &[Some(node)]).unwrap();
+        let key = builder.create_struct_key().unwrap();
+        builder.create_struct_field(Some(node), key, link).unwrap();
+        let null_buffer = builder
+            .get_type(IrOp::HLSLStructuredBufferType, &[None])
+            .unwrap();
+        let pseudo = builder.get_type(IrOp::PseudoPtrType, &[None]).unwrap();
+        let pointer_to_pseudo = builder.get_type(IrOp::PtrType, &[Some(pseudo)]).unwrap();
+        let physical = builder
+            .get_pointer_type(
+                IrOp::PtrType,
+                pseudo,
+                AccessQualifier::ReadWrite,
+                AddressSpace::UserPointer,
+                Some(layout),
+            )
+            .unwrap();
+        let expected = builder.get_type(IrOp::PtrType, &[None]).unwrap();
+        output.push_str("recursive");
+        for (original, expected) in [
+            (node, node),
+            (link, link),
+            (null_buffer, null_buffer),
+            (pointer_to_pseudo, expected),
+        ] {
+            let result = context.legalize_type(&mut builder, Some(original)).unwrap();
+            write!(
+                output,
+                "\t{}",
+                u8::from(matches!(result,LegalType::Simple(Some(id)) if id==expected))
+            )
+            .unwrap();
+        }
+        let LegalType::Simple(Some(physical)) =
+            context.legalize_type(&mut builder, Some(physical)).unwrap()
+        else {
+            panic!("expected physical pointer")
+        };
+        writeln!(
+            output,
+            "\t{}",
+            u8::from(
+                builder
+                    .module()
+                    .require(physical)
+                    .unwrap()
+                    .operands()
+                    .next()
+                    == Some(None)
+            )
+        )
+        .unwrap();
+        assert!(output.ends_with("recursive\t1\t1\t1\t1\t1\n"), "{output}");
+        assert!(
+            output.contains("special\t1\t1\t1\t1\t2\t0\t1\n"),
+            "{output}"
+        );
+        builder.set_insert_location(InsertLocation::AtEnd(root));
+        let aggregate = builder.create_struct_type().unwrap();
+        let key = builder.create_struct_key().unwrap();
+        builder
+            .create_struct_field(Some(aggregate), key, pseudo)
+            .unwrap();
+        let count = builder.get_int_value(integer, 5).unwrap();
+        let array = builder
+            .get_array_type_base(IrOp::ArrayType, aggregate, Some(count), None)
+            .unwrap();
+        let LegalType::Tuple(tuple) = context.legalize_type(&mut builder, Some(array)).unwrap()
+        else {
+            panic!("expected lifted tuple")
+        };
+        let [(actual_key, LegalType::Simple(Some(nested)))] = tuple.as_ref() else {
+            panic!("expected a single array")
+        };
+        let mut operands = builder.module().require(*nested).unwrap().operands();
+        writeln!(
+            output,
+            "nested-null\t{}\t{}\t{}",
+            u8::from(*actual_key == key),
+            u8::from(operands.next() == Some(None)),
+            u8::from(operands.next() == Some(Some(count)))
+        )
+        .unwrap();
+        assert!(output.ends_with("nested-null\t1\t1\t1\n"), "{output}");
+        output.push_str(std::str::from_utf8(sink.output()).unwrap());
+        assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_set_order_and_lazy_id_assignment() {
+    use crate::ir::IrBuilder;
+    use std::{env, process::Command};
+
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-sets")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    for count in [0usize, 1, 2, 3, 16, 17, 18, 33, 65] {
+        for seeded in [false, true] {
+            if seeded && count < 2 {
+                continue;
+            }
+            let mut module = IrModule::new();
+            let root = module.root();
+            let mut builder = IrBuilder::new(&mut module);
+            builder.set_insert_location(InsertLocation::AtEnd(root));
+            let values: Vec<_> = (0..count)
+                .map(|_| builder.create_struct_type().unwrap())
+                .collect();
+            if seeded && count < 16 {
+                builder.module_mut().unique_id(values[count - 1]).unwrap();
+            } else if seeded {
+                for index in [count - 1, 0, count / 2, 4] {
+                    builder.module_mut().unique_id(values[index]).unwrap();
+                }
+            }
+            let set = builder
+                .module_mut()
+                .get_set(IrOp::TypeSet, values.iter().copied())
+                .unwrap();
+            let ordered: Vec<_> = builder
+                .module()
+                .require(set)
+                .unwrap()
+                .operands()
+                .map(Option::unwrap)
+                .collect();
+            write!(
+                output,
+                "{count}\t{}\t{}",
+                u8::from(seeded),
+                u8::from(builder.module().is_singleton_set(set).unwrap())
+            )
+            .unwrap();
+            for value in &ordered {
+                write!(
+                    output,
+                    "\t{}",
+                    values.iter().position(|v| v == value).unwrap()
+                )
+                .unwrap();
+            }
+            let again = builder
+                .module_mut()
+                .get_set_from_sorted_elements(IrOp::TypeSet, &ordered)
+                .unwrap();
+            let reordered = builder
+                .module_mut()
+                .get_set(IrOp::TypeSet, values.iter().rev().copied())
+                .unwrap();
+            let independent = builder.create_struct_type().unwrap();
+            let next = builder.module_mut().unique_id(independent).unwrap();
+            assert_eq!(next as usize, if count < 2 { 1 } else { count + 1 });
+            writeln!(
+                output,
+                "\t{}\t{}\t{next}",
+                u8::from(set == reordered),
+                u8::from(set == again)
+            )
+            .unwrap();
+        }
+    }
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    for op in [IrOp::UnboundedTypeElement, IrOp::UninitializedTypeElement] {
+        let element = builder.get_type(op, &[Some(integer)]).unwrap();
+        let set = builder
+            .module_mut()
+            .get_singleton_set(IrOp::TypeSet, element)
+            .unwrap();
+        let m = builder.module();
+        writeln!(
+            output,
+            "element\t{}\t{}\t{}",
+            u8::from(m.is_singleton_set(set).unwrap()),
+            u8::from(m.try_get_unbounded_element(set).unwrap() == Some(element)),
+            u8::from(m.try_get_uninitialized_element(set).unwrap() == Some(element))
+        )
+        .unwrap();
+    }
+    let float = builder.get_type(IrOp::FloatType, &[]).unwrap();
+    let mut ordered = vec![integer];
+    for op in [IrOp::UnboundedTypeElement, IrOp::UninitializedTypeElement] {
+        for ty in [float, integer] {
+            ordered.push(builder.get_type(op, &[Some(ty)]).unwrap());
+        }
+    }
+    for &value in &ordered {
+        builder.module_mut().unique_id(value).unwrap();
+    }
+    let mixed = builder
+        .module_mut()
+        .get_set_from_sorted_elements(IrOp::TypeSet, &ordered)
+        .unwrap();
+    let tag = builder.get_type(IrOp::SetTagType, &[Some(mixed)]).unwrap();
+    let m = builder.module();
+    assert!(m.is_singleton_set(integer).is_err());
+    writeln!(
+        output,
+        "mixed\t{}\t{}\t{}\t{}\t{}\t{}",
+        u8::from(m.is_unbounded_set(mixed).unwrap()),
+        u8::from(m.contains_uninitialized_element(mixed).unwrap()),
+        u8::from(m.try_get_unbounded_element(mixed).unwrap() == Some(ordered[1])),
+        u8::from(m.try_get_uninitialized_element(mixed).unwrap() == Some(ordered[3])),
+        u8::from(m.set_for_type(tag).unwrap() == Some(mixed)),
+        u8::from(m.is_singleton_set_type(tag).unwrap())
+    )
+    .unwrap();
+    let witness = builder
+        .get_type(IrOp::UninitializedWitnessTableElement, &[Some(integer)])
+        .unwrap();
+    let tables = builder
+        .module_mut()
+        .get_singleton_set(IrOp::WitnessTableSet, witness)
+        .unwrap();
+    let types = builder
+        .module_mut()
+        .get_singleton_set(IrOp::TypeSet, integer)
+        .unwrap();
+    let single = builder
+        .get_type(IrOp::TaggedUnionType, &[Some(tables), Some(types)])
+        .unwrap();
+    let many = builder
+        .get_type(IrOp::TaggedUnionType, &[Some(tables), Some(mixed)])
+        .unwrap();
+    let m = builder.module();
+    writeln!(
+        output,
+        "union\t{}\t{}",
+        u8::from(m.is_singleton_set_type(single).unwrap()),
+        u8::from(m.is_singleton_set_type(many).unwrap())
+    )
+    .unwrap();
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_signature_repair_pack_expansion_and_literal_queries() {
+    use crate::ir::IrBuilder;
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-signatures")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let floating = builder.get_type(IrOp::FloatType, &[]).unwrap();
+    let zero = builder.get_int_value(integer, 0).unwrap();
+    let one = builder.get_int_value(integer, 1).unwrap();
+    let plain = builder.get_func_type(integer, &[], None).unwrap();
+    let func = builder.create_func().unwrap();
+    builder
+        .module_mut()
+        .set_full_type(func, Some(plain))
+        .unwrap();
+    builder.fix_up_debug_func_type(func).unwrap();
+    let name = builder.get_string_value(b"signature").unwrap();
+    let source = builder
+        .emit_debug_source(b"func.slang", b"// fixture", false)
+        .unwrap();
+    let parent = builder.emit_debug_compilation_unit(source).unwrap();
+    let old = builder
+        .emit_debug_function(name, one, zero, source, plain, Some(parent))
+        .unwrap();
+    builder
+        .add_decoration(old, IrOp::KeepAliveDecoration, &[])
+        .unwrap();
+    builder
+        .add_decoration(func, IrOp::DebugFuncDecoration, &[Some(old)])
+        .unwrap();
+    let debug = |m: &IrModule| {
+        let id = m
+            .find_decoration(func, IrOp::DebugFuncDecoration)
+            .unwrap()
+            .unwrap();
+        m.require(id).unwrap().required_operand(0).unwrap()
+    };
+    builder.fix_up_debug_func_type(func).unwrap();
+    write!(
+        output,
+        "signature\t{}",
+        u8::from(debug(builder.module()) == old)
+    )
+    .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(func));
+    builder.emit_block().unwrap();
+    builder.emit_param(Some(integer)).unwrap();
+    let qualified = builder.ensure_spec_const_rate(floating).unwrap();
+    builder.emit_param(Some(qualified)).unwrap();
+    builder.fix_up_func_type(func).unwrap();
+    let m = builder.module();
+    let params = m.function_params(func).unwrap().collect::<Vec<_>>();
+    write!(
+        output,
+        "\t{}\t{}\t{}\t{}",
+        u8::from(m.function_result_type(func).unwrap() == Some(integer)),
+        params.len(),
+        u8::from(params[0] == Some(integer)),
+        u8::from(params[1] == Some(qualified))
+    )
+    .unwrap();
+    builder
+        .fix_up_func_type_with_result(func, Some(floating))
+        .unwrap();
+    builder.fix_up_debug_func_type(func).unwrap();
+    let current = debug(builder.module());
+    builder.fix_up_debug_func_type(func).unwrap();
+    let m = builder.module();
+    let inst = m.require(current).unwrap();
+    for check in [
+        current != old,
+        debug(m) == current,
+        inst.operand(4) == m.data_type(func).unwrap(),
+        m.function_result_type(func).unwrap() == Some(floating),
+        inst.operand(5) == Some(parent),
+        inst.operand(3) == Some(source),
+        m.find_decoration(current, IrOp::KeepAliveDecoration)
+            .unwrap()
+            .is_some(),
+        m.find_decoration(old, IrOp::KeepAliveDecoration)
+            .unwrap()
+            .is_some(),
+    ] {
+        write!(output, "\t{}", u8::from(check)).unwrap();
+    }
+    output.push('\n');
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let pack = builder
+        .get_type(IrOp::TypePack, &[Some(integer), Some(floating)])
+        .unwrap();
+    let empty = builder.get_type(IrOp::TypePack, &[]).unwrap();
+    let nested = builder.get_type(IrOp::TypePack, &[Some(pack)]).unwrap();
+    let attr = builder.get_attr(IrOp::NoDiffAttr, &[]).unwrap();
+    let packed = builder
+        .get_func_type(integer, &[empty, pack, nested, integer], Some(attr))
+        .unwrap();
+    let value = builder.create_func().unwrap();
+    builder
+        .module_mut()
+        .set_full_type(value, Some(packed))
+        .unwrap();
+    let expanded = builder
+        .maybe_expand_concrete_func_type_packs(Some(value), packed)
+        .unwrap();
+    let m = builder.module();
+    let params = m
+        .function_type_params(expanded)
+        .unwrap()
+        .collect::<Vec<_>>();
+    write!(
+        output,
+        "packs\t{}\t{}\t{}",
+        u8::from(m.require(value).unwrap().full_type() == Some(expanded)),
+        u8::from(m.function_type_attribute(expanded).unwrap() == Some(attr)),
+        params.len()
+    )
+    .unwrap();
+    for (actual, expected) in params.into_iter().zip([integer, floating, pack, integer]) {
+        write!(output, "\t{}", u8::from(actual == Some(expected))).unwrap();
+    }
+    writeln!(
+        output,
+        "\t{}",
+        u8::from(
+            builder
+                .maybe_expand_concrete_func_type_packs(None, plain)
+                .unwrap()
+                == plain
+        )
+    )
+    .unwrap();
+    let nullable = builder.get_func_type(None, &[pack], None).unwrap();
+    let expanded = builder
+        .maybe_expand_concrete_func_type_packs(None, nullable)
+        .unwrap();
+    builder.fix_up_func_type_with_result(func, None).unwrap();
+    builder.fix_up_func_type(func).unwrap();
+    let m = builder.module();
+    assert!(
+        !m.require(func)
+            .unwrap()
+            .is_value_equal(m.require(value).unwrap())
+    );
+    writeln!(
+        output,
+        "nullable\t{}\t{}\t{}",
+        u8::from(m.function_result_type(func).unwrap().is_none()),
+        m.function_type_params(expanded).unwrap().len(),
+        u8::from(m.require(expanded).unwrap().operand(0).is_none())
+    )
+    .unwrap();
+    builder.module_mut().set_full_type(func, None).unwrap();
+    builder.fix_up_debug_func_type(func).unwrap();
+    let no_type = debug(builder.module());
+    builder.fix_up_debug_func_type(func).unwrap();
+    let m = builder.module();
+    writeln!(
+        output,
+        "untyped\t{}\t{}",
+        u8::from(m.require(no_type).unwrap().operands().nth(4) == Some(None)),
+        u8::from(no_type == debug(m))
+    )
+    .unwrap();
+    let qualified = builder.ensure_spec_const_rate(integer).unwrap();
+    let size = builder.create_global_param(Some(qualified)).unwrap();
+    let array = builder
+        .get_array_type_base(IrOp::ArrayType, integer, Some(size), None)
+        .unwrap();
+    let dynamic = builder
+        .get_array_type_base(IrOp::UnsizedArrayType, integer, None, None)
+        .unwrap();
+    let m = builder.module();
+    writeln!(
+        output,
+        "sizes\t{}\t{}\t{}",
+        m.array_size_value(m.array_element_count(array).unwrap().unwrap())
+            .unwrap(),
+        m.array_size_value(one).unwrap(),
+        u8::from(m.array_element_count(dynamic).unwrap().is_none())
+    )
+    .unwrap();
+    let double = builder.get_type(IrOp::DoubleType, &[]).unwrap();
+    for bits in [
+        0,
+        0x8000000000000000,
+        0x7ff0000000000000,
+        0xfff0000000000000,
+        0x7ff8000000000001,
+    ] {
+        let literal = builder
+            .get_float_value(double, f64::from_bits(bits))
+            .unwrap();
+        let positive_zero = builder.get_float_value(double, 0.0).unwrap();
+        let m = builder.module();
+        let literal = m.require(literal).unwrap();
+        writeln!(
+            output,
+            "kind\t{}\t{}\t{}",
+            literal.float_kind().unwrap() as u8,
+            u8::from(literal.is_finite().unwrap()),
+            u8::from(literal.is_value_equal(m.require(positive_zero).unwrap()))
+        )
+        .unwrap();
+    }
+    let unsigned = builder.get_type(IrOp::UIntType, &[]).unwrap();
+    let other = builder.get_int_value(unsigned, 1).unwrap();
+    let null = builder.get_null_pointer_value(Some(integer)).unwrap();
+    let pointer = builder.get_ptr_value(integer, 0).unwrap();
+    let m = builder.module();
+    let one = m.require(one).unwrap();
+    let other = m.require(other).unwrap();
+    writeln!(
+        output,
+        "values\t{}\t{}\t{}",
+        u8::from(one.is_value_equal(other)),
+        u8::from(one.constant_equal(other)),
+        u8::from(null == pointer)
+    )
+    .unwrap();
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}

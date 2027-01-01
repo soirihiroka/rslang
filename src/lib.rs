@@ -93,11 +93,29 @@ pub mod hlsl_to_vulkan_layout_options;
 #[path = "../source/core/slang-implicit-directory-collector.rs"]
 pub mod implicit_directory_collector;
 
+#[path = "../source/slang/ir/slang-ir.rs"]
+pub mod ir;
+
+#[path = "../source/slang/ir/slang-ir-clone.rs"]
+pub mod ir_clone;
+
+#[path = "../source/slang/ir-passes/slang-ir-dce.rs"]
+pub mod ir_dce;
+
+#[path = "../source/slang/ir/slang-ir-deduplicate.rs"]
+pub mod ir_deduplicate;
+
+#[path = "../source/slang/ir-passes/slang-ir-dominators.rs"]
+pub mod ir_dominators;
+
 #[path = "../source/slang/ir/slang-ir-insts-info.rs"]
 pub mod ir_insts_info;
 
 #[path = "../source/slang/ir/slang-ir-insts-stable-names.rs"]
 pub mod ir_insts_stable_names;
+
+#[path = "../source/slang/ir/slang-ir-util.rs"]
+pub mod ir_util;
 
 #[path = "../source/compiler-core/slang-include-system.rs"]
 pub mod include_system;
@@ -125,6 +143,9 @@ pub mod json_value;
 
 #[path = "../source/compiler-core/slang-lexer.rs"]
 pub mod lexer;
+
+#[path = "../source/slang/ir-passes/slang-legalize-types.rs"]
+pub mod legalize_types;
 
 #[path = "../source/slang/slang-lookup-tables/slang-lookup-GLSLstd450.rs"]
 pub mod lookup_glsl_std_450;
@@ -194,6 +215,9 @@ pub mod serialize;
 
 #[path = "../source/slang/serialization/slang-serialize-fossil.rs"]
 pub mod serialize_fossil;
+
+#[path = "../source/slang/serialization/slang-serialize-ir.rs"]
+pub mod serialize_ir;
 
 #[path = "../source/slang/serialization/slang-serialize-ir-types.rs"]
 pub mod serialize_ir_types;

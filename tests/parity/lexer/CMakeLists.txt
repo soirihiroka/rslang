@@ -183,3 +183,17 @@ set_target_properties(
     rslang-com-abi-probe rslang-platform-sample
     PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
 )
+
+# The IR builder, legalization and serializer probes call internal compiler APIs.
+# Link the pinned static compiler so both generated and ordinary definitions match.
+add_executable(rslang-ir-module-probe ../ir/ir-module-probe.cpp)
+target_compile_features(rslang-ir-module-probe PRIVATE cxx_std_20)
+target_include_directories(
+    rslang-ir-module-probe
+    PRIVATE ${slang_SOURCE_DIR}/tools ${slang_BINARY_DIR}/source/slang/slang-version-header
+)
+target_link_libraries(
+    rslang-ir-module-probe
+    PRIVATE slang-without-embedded-core-module compiler-core core slang-fiddle-output
+            slang-capability-defs slang-lookup-tables SPIRV-Headers::SPIRV-Headers
+)
