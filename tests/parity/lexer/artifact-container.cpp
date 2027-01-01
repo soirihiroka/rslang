@@ -2,6 +2,7 @@
 #include "compiler-core/slang-artifact-container-util.h"
 #include "compiler-core/slang-artifact-util.h"
 #include "core/slang-blob.h"
+#include "core/slang-castable.h"
 #include "core/slang-zip-file-system.h"
 
 #include <iostream>
