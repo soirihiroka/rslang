@@ -12782,6 +12782,7 @@ static int exerciseLiveness()
     sources.initialize(nullptr, nullptr);
     for (int mode = 0; mode < 34; mode++)
     {
+        std::cerr << "liveness " << mode << " build\n";
         auto m = IRModule::create(session);
         IRBuilder b(m);
         b.setInsertInto(m->getModuleInst());
@@ -12949,13 +12950,16 @@ static int exerciseLiveness()
             }
             b.emitReturn(result);
         }
+        std::cerr << "liveness " << mode << " starts\n";
         LivenessUtil::addVariableRangeStarts(
             m,
             mode == 0 ? LivenessMode::Disabled : LivenessMode::Enabled);
         if (mode == 26)
             LivenessUtil::addVariableRangeStarts(m, LivenessMode::Enabled);
+        std::cerr << "liveness " << mode << " ends\n";
         LivenessUtil::addRangeEnds(m, mode <= 1 ? LivenessMode::Disabled : LivenessMode::Enabled);
         std::cout << "case " << mode << "\n";
+        std::cerr << "liveness " << mode << " dump\n";
         showFunction(f, sources);
     }
     return 0;
