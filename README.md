@@ -16,7 +16,7 @@ The Unix process port also keeps pipe descriptors above the standard descriptors
 
 | Area | Implemented components |
 | --- | --- |
-| Front end | Lexer and literal readers, include resolution, preprocessing, source maps and locations, diagnostic catalogs, sinks, renderers and warning overrides |
+| Front end | Lexer and literal readers, documentation comment extraction, include resolution, preprocessing, source maps and locations, diagnostic catalogs, sinks, renderers and warning overrides |
 | Intermediate representation | Opcode metadata and stable names, graph and builder, validation, address checks, cloning, deduplication, dominance, reachability, call graphs, type layouts, hashed string tables and dumps |
 | IR passes | Texture format resolution, Metal buffer element wrapping, direct calls to shader and CUDA entry points, matrix swizzle stores, array returns via out parameters, local and output parameter initialization, Vulkan position conversion, entry-point traversal and raw-pointer conversion, varying input resolution, mesh output legalization, generic child deduplication, target switch specialization, dead code elimination, matrix layout specialization, uniform-buffer loads, type hints, default constructor cleanup, metadata and debug stripping |
 | IR diagnostics | HLSL barrier flags and groupshared parameter restrictions, nonliteral string hashes, recursion, invalid indexing, missing returns, optional values, shift overflow, push-constant conflicts, Metal parameter restrictions and mesh output reads. The specialization check marks existential arguments for later diagnostics. |

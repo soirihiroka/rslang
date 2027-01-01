@@ -17,6 +17,7 @@ add_executable(
     json-rpc.cpp
     rpc-connection.cpp
     language-server-protocol.cpp
+    doc-extractor.cpp
     name-convention.cpp
     numeric.cpp
     offset-container.cpp

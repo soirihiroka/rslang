@@ -78,6 +78,9 @@ pub mod deflate_compression_system;
 #[path = "../source/compiler-core/slang-diagnostic-sink.rs"]
 pub mod diagnostic_sink;
 
+#[path = "../source/compiler-core/slang-doc-extractor.rs"]
+pub mod doc_extractor;
+
 #[path = "../source/slang/slang-diagnostics.rs"]
 pub mod diagnostics;
 
