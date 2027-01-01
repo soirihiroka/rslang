@@ -3,6 +3,7 @@
 #include "compiler-core/slang-rich-diagnostics-render.h"
 #include "core/slang-blob.h"
 #include "core/slang-exception.h"
+#include "core/slang-signal.h"
 
 #include <iostream>
 #include <limits>
@@ -231,4 +232,60 @@ void writeDiagnosticCases()
     fatalSink.setDiagnosticFormat(SLANG_DIAGNOSTIC_FORMAT_VISUAL_STUDIO);
     abort([&] { fatalSink.diagnose(SourceLoc(), fatal, "visual studio"); });
     sinkRow("all aborts", fatalSink);
+}
+
+void writeSignalCases()
+{
+    using namespace Slang;
+    auto emit = [](const char* kind, const char* message)
+    {
+        std::cout << kind << '\t';
+        writeHex(UnownedStringSlice(message));
+        std::cout << '\t';
+        writeHex(UnownedStringSlice(getLastSignalMessage()));
+        std::cout << '\n';
+    };
+    auto run = [&](auto f)
+    {
+        try
+        {
+            f();
+            emit("return", "");
+        }
+        catch (const InternalError& e)
+        {
+            emit("internal", e.Message.getBuffer());
+        }
+        catch (const InvalidOperationException& e)
+        {
+            emit("invalid", e.Message.getBuffer());
+        }
+        catch (const AbortCompilationException& e)
+        {
+            emit("abort", e.Message.getBuffer());
+        }
+    };
+    emit("start", "");
+    for (auto type :
+         {SignalType::Unexpected,
+          SignalType::Unimplemented,
+          SignalType::AssertFailure,
+          SignalType::Unreachable,
+          SignalType::InvalidOperation,
+          SignalType::AbortCompilation,
+          SignalType(1234)})
+    {
+        run([&] { handleSignal(type, nullptr); });
+        run([&] { handleSignal(type, ""); });
+        run([&] { handleSignal(type, "text\xff\0tail"); });
+    }
+    run([&] { handleAssert("guard", "a\\b/c\\source.cpp", 45, false); });
+    run([&] { handleAssert("guard", "a\\b/c\\source.cpp", -25, true); });
+    run([&] { handleAssert(nullptr, nullptr, 0, true); });
+    std::string longMessage(1200, 'M');
+    run([&] { handleAssert(longMessage.c_str(), "source.cpp", 123, true); });
+    std::string longPath(1030, 'x');
+    run([&] { handleAssert("guard", longPath.c_str(), 7, true); });
+    DiagnosticSink sink;
+    run([&] { sink.diagnoseRaw(Severity::Fatal, "raw cause"); });
 }

@@ -21,6 +21,7 @@ use crate::{
         DiagnosticFormat, DiagnosticRenderOptions, DiagnosticSpan, GenericDiagnostic,
         render_diagnostic, render_diagnostic_machine_readable,
     },
+    signal::{SignalType, record_signal},
     source_loc::{
         HumaneSourceLoc, PathKind, SourceLoc, SourceLocType, SourceManager, SourceRange,
         SourceViewRef, c_string_prefix,
@@ -146,9 +147,9 @@ pub struct AbortCompilation {
 
 impl AbortCompilation {
     fn from_signal(message: &[u8]) -> Self {
-        let mut text = b"abort compilation: ".to_vec();
-        text.extend_from_slice(c_string_prefix(message));
-        Self { message: text }
+        Self {
+            message: record_signal(SignalType::ABORT_COMPILATION, Some(message)),
+        }
     }
 }
 

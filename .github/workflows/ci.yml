@@ -138,12 +138,31 @@ jobs:
               --test preprocessor --test string_escape --test json --test core_values --test numeric --test capability_profiles \
               --test primitive_types --test command_line --test perfect_hash --test compiler_options \
               --test command_options --test string_util --test artifact_descriptors --test markdown \
-              --test com_blob --test test_tools --test platform --test io --test file_system --test artifact \
+              --test com_blob --test test_tools --test signals --test platform --test io --test file_system --test artifact \
               --test source_embed --test offset_container --test stream --test riff \
               --test compression --test archive_file_system --test builtin_module_cache \
               --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts \
               --test serialization_types --test serialization_source_loc --test blob_builder \
               --test fossil --test fossil_codec -- --ignored
+      - name: Compare non-unwinding signal termination with the native breakpoint
+        shell: bash
+        run: |
+          ulimit -c 0
+          cd "$GITHUB_WORKSPACE"
+          c++ -std=c++20 -I upstream-slang/include tests/parity/lexer/signal-abort.cpp \
+            -o "$RUNNER_TEMP/native-breakpoint"
+          cargo +stable rustc --locked --lib -- -C panic=abort
+          rustc +stable --edition=2024 -C panic=abort tests/parity/lexer/signal-abort.rs \
+            --extern rslang=target/debug/librslang.rlib -L dependency=target/debug/deps \
+            -o "$RUNNER_TEMP/rust-breakpoint"
+          python3 - <<'PY'
+          import os, subprocess
+          def status(name):
+              return subprocess.run([os.path.join(os.environ["RUNNER_TEMP"], name)]).returncode
+          native = status("native-breakpoint")
+          rust = status("rust-breakpoint")
+          assert native < 0 and rust == native, (native, rust)
+          PY
 
   build-other-hosts:
     strategy:
@@ -157,6 +176,6 @@ jobs:
           submodules: true
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
-      - run: cargo +stable test --locked --test writers --test test_tools --test allocators --test performance_profiler --test core_values --test numeric --test compression --test file_system --test archive_file_system --test builtin_module_cache --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts --test serialization_types --test serialization_source_loc --test blob_builder --test fossil --test fossil_codec
+      - run: cargo +stable test --locked --test writers --test test_tools --test signals --test allocators --test performance_profiler --test core_values --test numeric --test compression --test file_system --test archive_file_system --test builtin_module_cache --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts --test serialization_types --test serialization_source_loc --test blob_builder --test fossil --test fossil_codec
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --test io --test stream

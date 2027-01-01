@@ -15,6 +15,7 @@ void writeTextUtilityCases();
 void writeIntegerCases();
 void writeRandomCases();
 void writeDiagnosticCases();
+void writeSignalCases();
 void writeIncludeCases();
 void writeJsonCases();
 void writeNameConventionCases();
@@ -187,6 +188,11 @@ void printPlatformCases(const char* executable, const char* regular, const char*
 int main(int argc, char** argv)
 {
     using namespace Slang;
+    if (argc == 2 && std::string_view(argv[1]) == "signals")
+    {
+        writeSignalCases();
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "io")
     {
         printIoCases(argv[0], argv[2]);

@@ -363,6 +363,9 @@ pub mod serialize_source_loc;
 #[path = "../source/slang/serialization/slang-serialize-types.rs"]
 pub mod serialize_types;
 
+#[path = "../source/core/slang-signal.rs"]
+pub mod signal;
+
 #[path = "../source/compiler-core/slang-slice-allocator.rs"]
 pub mod slice_allocator;
 
