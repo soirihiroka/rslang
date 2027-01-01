@@ -22,6 +22,7 @@ void writeRpcCases();
 void writeConnectionCases();
 void writeLspCases();
 void writeDocCases();
+void writeArtifactContainerCases();
 void writeHttp();
 void writeProcessCases(const char* path);
 void writeIncludeCases();
@@ -199,6 +200,11 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "http")
     {
         writeHttp();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "artifact-container")
+    {
+        writeArtifactContainerCases();
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "doc-extractor")

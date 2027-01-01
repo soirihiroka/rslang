@@ -856,6 +856,11 @@ pub(crate) fn child_snapshot(artifact: &Artifact) -> Option<Vec<Rc<Artifact>>> {
     Some(object.contents.borrow().children.snapshot())
 }
 
+pub(crate) fn associated_snapshot(artifact: &Artifact) -> Option<Vec<Rc<Artifact>>> {
+    let object = as_rust_artifact(artifact)?;
+    Some(object.contents.borrow().associated.snapshot())
+}
+
 pub type Artifact = ComPtr<ArtifactInterface>;
 
 impl ComPtr<ArtifactInterface> {

@@ -18,6 +18,7 @@ add_executable(
     rpc-connection.cpp
     language-server-protocol.cpp
     doc-extractor.cpp
+    artifact-container.cpp
     name-convention.cpp
     numeric.cpp
     offset-container.cpp

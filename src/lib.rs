@@ -15,6 +15,9 @@ pub mod artifact_helper;
 #[path = "../source/compiler-core/slang-artifact-impl.rs"]
 pub mod artifact_impl;
 
+#[path = "../source/compiler-core/slang-artifact-container-util.rs"]
+pub mod artifact_container_util;
+
 #[path = "../source/compiler-core/slang-artifact-representation-impl.rs"]
 pub mod artifact_representation_impl;
 

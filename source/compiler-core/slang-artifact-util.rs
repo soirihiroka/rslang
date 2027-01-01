@@ -14,8 +14,8 @@ use std::{
 use crate::{
     artifact_desc_util::{ArtifactDesc, ArtifactKind, ArtifactPayload},
     artifact_impl::{
-        Artifact, ArtifactInterface, ArtifactSlice, MemberResult, child_snapshot,
-        representation_snapshot,
+        Artifact, ArtifactInterface, ArtifactSlice, MemberResult, associated_snapshot,
+        child_snapshot, representation_snapshot,
     },
     artifact_representation_impl::{
         ExtFileArtifactRepresentationInterface, PathArtifactRepresentationInterface,
@@ -88,11 +88,10 @@ pub(crate) fn representations(artifact: &Artifact) -> Vec<Rc<ComPtr<SlangCastabl
     unsafe { retain_slice(slice) }
 }
 
-fn children(artifact: &Artifact) -> Vec<Rc<Artifact>> {
+pub fn children(artifact: &Artifact) -> Vec<Rc<Artifact>> {
     let raw = artifact.get();
     assert!(!raw.is_null());
     let vtable = unsafe { &*(*raw).vtable };
-    unsafe { (vtable.expand_children)(raw.cast()) };
     if let Some(children) = child_snapshot(artifact) {
         return children;
     }
@@ -100,7 +99,17 @@ fn children(artifact: &Artifact) -> Vec<Rc<Artifact>> {
     unsafe { retain_slice(slice) }
 }
 
-fn name(artifact: &Artifact) -> Option<Vec<u8>> {
+pub fn associated(artifact: &Artifact) -> Vec<Rc<Artifact>> {
+    if let Some(items) = associated_snapshot(artifact) {
+        return items;
+    }
+    let raw = artifact.get();
+    assert!(!raw.is_null());
+    let slice = unsafe { member_result(raw.cast(), (*(*raw).vtable).get_associated) };
+    unsafe { retain_slice(slice) }
+}
+
+pub fn name(artifact: &Artifact) -> Option<Vec<u8>> {
     let raw = artifact.get();
     assert!(!raw.is_null());
     let pointer = unsafe { ((*(*raw).vtable).get_name)(raw.cast()) };
@@ -264,6 +273,9 @@ fn find(
         return None;
     }
 
+    let raw = artifact.get();
+    assert!(!raw.is_null());
+    unsafe { ((*(*raw).vtable).expand_children)(raw.cast()) };
     let children = children(artifact);
     if let Some(matching) = children.iter().find(|child| predicate(child)) {
         return Some(matching.as_ref().clone());
