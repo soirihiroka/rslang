@@ -5733,16 +5733,25 @@ impl IrBuilder<'_> {
         Ok(())
     }
 
+    /// Preserve the distinction between a cached empty result and a cache miss.
+    pub(crate) fn remove_cached_dominator_tree(
+        &mut self,
+        code: InstId,
+    ) -> Option<Option<Arc<DominatorTree>>> {
+        let tree = self.module.dominator_trees.remove(&code)?;
+        if self.transaction_depth != 0 {
+            self.undo
+                .push(GraphUndo::RemovedDominatorTree(code, tree.clone()));
+        }
+        Some(tree)
+    }
+
     /// Consume the current tree before rewriting a function's control flow.
-    /// Only a preexisting cached tree needs to be restored on rollback.
     pub(crate) fn take_dominator_tree(
         &mut self,
         code: InstId,
     ) -> Result<Option<Arc<DominatorTree>>, IrError> {
-        if let Some(tree) = self.module.dominator_trees.remove(&code) {
-            if self.transaction_depth != 0 {
-                self.undo.push(GraphUndo::RemovedDominatorTree(code, tree.clone()));
-            }
+        if let Some(tree) = self.remove_cached_dominator_tree(code) {
             return Ok(tree);
         }
         Ok(compute_dominator_tree(self.module(), code)?.map(Arc::new))
@@ -6566,9 +6575,9 @@ impl IrBuilder<'_> {
 
     pub fn emit_field_extract_as(
         &mut self,
-        ty: InstId,
+        ty: impl Into<Option<InstId>>,
         base: InstId,
-        key: InstId,
+        key: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
         if self
             .module
@@ -6579,7 +6588,7 @@ impl IrBuilder<'_> {
         {
             return Err(IrError::InvalidPayload);
         }
-        self.emit_inst(IrOp::FieldExtract, Some(ty), &[Some(base), Some(key)])
+        self.emit_inst(IrOp::FieldExtract, ty.into(), &[Some(base), key.into()])
     }
 
     pub fn maybe_propagate_address_space(

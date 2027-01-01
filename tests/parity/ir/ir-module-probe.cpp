@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-expand-autodiff-parameter-contexts.h"
 #include "slang/ir-passes/slang-ir-glsl-liveness.h"
 #include "slang/ir-passes/slang-ir-lower-defer.h"
 #include "slang/ir-passes/slang-ir-autodiff-region.h"
@@ -6485,6 +6486,102 @@ static int exerciseLifetime()
     return 0;
 }
 
+static int exerciseAutodiffParameters()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("ctx.slang"),
+        String("ctx\ncall\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    for (int mode = 0; mode < 8; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto saved = b.createStructType();
+        b.createStructField(saved, b.createStructKey(), i);
+        auto context = b.createStructType();
+        b.addDecoration(context, kIROp_AutodiffParameterContextTypeDecoration);
+        if (mode != 5)
+        {
+            b.createStructField(context, b.createStructKey(), saved);
+            b.createStructField(context, b.createStructKey(), i);
+        }
+        auto full = b.createStructType();
+        b.createStructField(full, b.createStructKey(), saved);
+        b.createStructField(full, b.createStructKey(), context);
+        IRType* arg = full;
+        if (mode == 4)
+            arg = b.getType(kIROp_PtrType, full);
+        if (mode == 5)
+            arg = context;
+        auto f = b.createFunc();
+        auto caller = b.createFunc();
+        IRType* types[] = {arg, i};
+        auto sig = b.getFuncType(2, types, i);
+        f->setFullType(sig);
+        caller->setFullType(sig);
+        b.addDecoration(caller, kIROp_PublicDecoration);
+        if (mode == 1)
+            b.addDecoration(f, kIROp_PublicDecoration);
+        if (mode == 6)
+            b.addDecoration(caller, kIROp_DependsOnDecoration, f);
+        auto source = b.emitDebugSource(toSlice("ctx.slang"), toSlice("ctx"), false);
+        auto scope = b.emitDebugFunction(b.getStringValue(toSlice("ctx")), one, zero, source, sig);
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto a = b.emitParam(arg);
+        a->sourceLoc = view->getRange().begin;
+        auto x = b.emitParam(i);
+        auto var = b.emitDebugVar(arg, source, one, zero, scope, zero);
+        b.addNameHintDecoration(var, toSlice("context"));
+        var->sourceLoc = a->sourceLoc;
+        b.emitDebugValue(var, a);
+        auto scalar = b.emitDebugVar(i, source, one, zero, scope, one);
+        b.emitDebugValue(scalar, x);
+        if (mode == 7)
+        {
+            IRInst* actuals[] = {a, x};
+            b.emitCallInst(i, f, 2, actuals);
+        }
+        if (mode == 3)
+            b.emitGenericAsm(toSlice("asm"));
+        else
+            b.emitReturn(x);
+        b.setInsertInto(caller);
+        b.emitBlock();
+        IRInst* args[] = {b.emitParam(arg), b.emitParam(i)};
+        if (mode == 5)
+            args[0] = nullptr;
+        if (mode == 2)
+        {
+            auto helper = b.createFunc();
+            IRType* params[] = {sig};
+            helper->setFullType(b.getFuncType(1, params, i));
+            IRInst* values[] = {f};
+            b.emitCallInst(i, helper, 1, values);
+        }
+        if (mode == 6)
+            b.emitCallInst(i, f, 2, args);
+        auto call = b.emitCallInst(i, f, 2, args);
+        b.addNameHintDecoration(call, toSlice("invoke"));
+        call->sourceLoc = SourceLoc::fromRaw(view->getRange().begin.getRaw() + 4);
+        b.emitReturn(call);
+        m->findOrCreateDominatorTree(f);
+        expandAutodiffParameterContexts(m);
+        std::cout << (m->findDominatorTree(f) == nullptr) << '\n';
+        showFunction(f, sources);
+        showFunction(caller, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -6521,6 +6618,8 @@ int main(int argc, char** argv)
         return exerciseRegionResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-lifetimes") == 0)
         return exerciseLifetime();
+    if (argc == 2 && std::strcmp(argv[1], "ir-autodiff-parameters") == 0)
+        return exerciseAutodiffParameters();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

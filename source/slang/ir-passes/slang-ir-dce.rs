@@ -201,7 +201,7 @@ fn eliminate_dead_insts(
                                 )
                             })?
                 {
-                    builder.module_mut().invalidate_analysis_for_inst(code);
+                    builder.remove_cached_dominator_tree(code);
                 }
                 continue;
             }

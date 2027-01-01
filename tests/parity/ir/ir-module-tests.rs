@@ -10869,3 +10869,177 @@ fn malformed_defer_restores_blocks_and_cached_dominators() -> Result<(), crate::
     assert!(std::sync::Arc::ptr_eq(&tree, &m.find_dominator_tree(f).unwrap()));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_autodiff_parameter_expansion() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder, ir_expand_autodiff_parameter_contexts::expand_autodiff_parameter_contexts,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"ctx.slang".to_vec()),
+        b"ctx\ncall\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    let mut output = Vec::new();
+    for mode in 0..8 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let saved = b.create_struct_type()?;
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(saved), key, i)?;
+        let context = b.create_struct_type()?;
+        b.add_decoration(context, IrOp::AutodiffParameterContextTypeDecoration, &[])?;
+        if mode != 5 {
+            for ty in [saved, i] {
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(context), key, ty)?;
+            }
+        }
+        let full = b.create_struct_type()?;
+        for ty in [saved, context] {
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(full), key, ty)?;
+        }
+        let arg = match mode {
+            4 => b.get_type(IrOp::PtrType, &[Some(full)])?,
+            5 => context,
+            _ => full,
+        };
+        let f = b.create_func()?;
+        let caller = b.create_func()?;
+        let sig = b.get_func_type(i, &[arg, i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_full_type(caller, sig)?;
+        b.add_decoration(caller, IrOp::PublicDecoration, &[])?;
+        if mode == 1 {
+            b.add_decoration(f, IrOp::PublicDecoration, &[])?;
+        }
+        if mode == 6 {
+            b.add_decoration(caller, IrOp::DependsOnDecoration, &[Some(f)])?;
+        }
+        let source = b.emit_debug_source(b"ctx.slang", b"ctx", false)?;
+        let name = b.get_string_value(b"ctx")?;
+        let scope = b.emit_debug_function(name, one, zero, source, sig, None)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let a = b.emit_param(Some(arg))?;
+        b.set_inst_source_loc(a, loc(0))?;
+        let x = b.emit_param(Some(i))?;
+        let var = b.emit_debug_var(arg, source, one, zero, scope, Some(zero))?;
+        let context_name = b.get_string_value(b"context")?;
+        b.add_decoration(var, IrOp::NameHintDecoration, &[Some(context_name)])?;
+        b.set_inst_source_loc(var, loc(0))?;
+        b.emit_debug_value(var, a)?;
+        let scalar = b.emit_debug_var(i, source, one, zero, scope, Some(one))?;
+        b.emit_debug_value(scalar, x)?;
+        if mode == 7 {
+            b.emit_call(Some(i), f, &[Some(a), Some(x)])?;
+        }
+        if mode == 3 {
+            b.emit_generic_asm(b"asm")?;
+        } else {
+            b.emit_return_value(Some(x))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(caller));
+        b.emit_block()?;
+        let mut args = [Some(b.emit_param(Some(arg))?), Some(b.emit_param(Some(i))?)];
+        if mode == 5 {
+            args[0] = None;
+        }
+        if mode == 2 {
+            let helper = b.create_func()?;
+            let helper_ty = b.get_func_type(i, &[sig], None)?;
+            b.set_full_type(helper, helper_ty)?;
+            b.emit_call(Some(i), helper, &[Some(f)])?;
+        }
+        if mode == 6 {
+            b.emit_call(Some(i), f, &args)?;
+        }
+        let call = b.emit_call(Some(i), f, &args)?;
+        let name = b.get_string_value(b"invoke")?;
+        b.add_decoration(call, IrOp::NameHintDecoration, &[Some(name)])?;
+        b.set_inst_source_loc(call, loc(4))?;
+        b.emit_return_value(Some(call))?;
+        m.find_or_create_dominator_tree(f)?;
+        expand_autodiff_parameter_contexts(&mut m)?;
+        writeln!(output, "{}", u8::from(m.find_dominator_tree(f).is_none())).unwrap();
+        let count = match mode {
+            0 | 6 | 7 => 4,
+            5 => 1,
+            _ => 2,
+        };
+        assert_eq!(m.entry_params(f)?.count(), count);
+        assert_eq!(m.function_params(f)?.len(), count);
+        show_function(&m, f, &sources, &mut output);
+        show_function(&m, caller, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-autodiff-parameters")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_context_expansion_restores_earlier_functions() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_expand_autodiff_parameter_contexts::expand_autodiff_parameter_contexts,
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let void = b.get_type(IrOp::VoidType, &[])?;
+    let empty = b.create_struct_type()?;
+    b.add_decoration(empty, IrOp::AutodiffParameterContextTypeDecoration, &[])?;
+    let cycle = b.create_struct_type()?;
+    let key = b.create_struct_key()?;
+    b.create_struct_field(Some(cycle), key, cycle)?;
+    let mut original = Vec::new();
+    for ty in [empty, cycle] {
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let func = b.create_func()?;
+        let sig = b.get_func_type(void, &[ty], None)?;
+        b.set_full_type(func, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block()?;
+        let param = b.emit_param(Some(ty))?;
+        b.emit_return()?;
+        original.push((func, sig, param));
+    }
+    let first = original[0].0;
+    let tree = m.find_or_create_dominator_tree(first)?.unwrap();
+    assert_eq!(
+        expand_autodiff_parameter_contexts(&mut m),
+        Err(IrError::CyclicDependency)
+    );
+    for (func, sig, param) in original {
+        assert_eq!(m.data_type(func)?, Some(sig));
+        assert_eq!(m.entry_params(func)?.collect::<Vec<_>>(), [param]);
+    }
+    assert!(std::sync::Arc::ptr_eq(
+        &tree,
+        &m.find_dominator_tree(first).unwrap()
+    ));
+    Ok(())
+}

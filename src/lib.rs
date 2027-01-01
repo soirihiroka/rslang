@@ -240,6 +240,9 @@ pub mod ir_glsl_liveness;
 #[path = "../source/slang/ir-passes/slang-ir-lower-defer.rs"]
 pub mod ir_lower_defer;
 
+#[path = "../source/slang/ir-passes/slang-ir-expand-autodiff-parameter-contexts.rs"]
+pub mod ir_expand_autodiff_parameter_contexts;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 
