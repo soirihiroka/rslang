@@ -6156,3 +6156,231 @@ fn native_and_rust_match_ir_bounds_optional_and_missing_return_diagnostics() {
     }
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ir_validation_and_address_rewriting() {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrDiagnosticError},
+        ir_validate::*,
+        type_system_shared::AddressSpace,
+        type_text_util::compile_target as target,
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-validate")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"validate.slang".to_vec()),
+        b"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |line: u32| view.read().unwrap().range().loc_at(2 * line).unwrap();
+    let sink = || DiagnosticSink::new(Some(sources.clone()), None);
+    let mut output = String::new();
+    let mut report = |sink: &DiagnosticSink, valid: bool| {
+        writeln!(
+            output,
+            "result\t{}\t{}",
+            u8::from(valid),
+            sink.error_count()
+        )
+        .unwrap();
+        output.push_str(std::str::from_utf8(sink.output()).unwrap());
+    };
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut b = IrBuilder::new(&mut module);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[]).unwrap();
+    let sampler = b.get_type(IrOp::SamplerStateType, &[]).unwrap();
+    let one = b.get_int_value(i, 1).unwrap();
+    let two = b.get_int_value(i, 2).unwrap();
+    let short = b.get_type(IrOp::Int16Type, &[]).unwrap();
+    let boolean = b.get_type(IrOp::BoolType, &[]).unwrap();
+    for (line, (ty, count)) in [(i, 0), (short, 2), (boolean, 4), (sampler, 5), (i, -1)]
+        .into_iter()
+        .enumerate()
+    {
+        let vector = b.get_vector_type(ty, count).unwrap();
+        b.module_mut()
+            .set_source_loc(vector, loc(line as u32))
+            .unwrap();
+    }
+    let float = b.get_type(IrOp::FloatType, &[]).unwrap();
+    let nullable_vector = b.get_type(IrOp::VectorType, &[None, Some(two)]).unwrap();
+    b.module_mut()
+        .set_source_loc(nullable_vector, loc(6))
+        .unwrap();
+    let nullable_ptr = b.get_type(IrOp::PtrType, &[None]).unwrap();
+    for ty in [None, Some(nullable_ptr)] {
+        let nullable_buffer = b.get_type(IrOp::HLSLStructuredBufferType, &[ty]).unwrap();
+        b.create_global_param(Some(nullable_buffer)).unwrap();
+    }
+    let matrix = b
+        .get_type(IrOp::MatrixType, &[float, one, two, one].map(Some))
+        .unwrap();
+    b.module_mut().set_source_loc(matrix, loc(5)).unwrap();
+    let node = b.create_struct_type().unwrap();
+    let link = b.get_type(IrOp::PtrType, &[Some(node)]).unwrap();
+    for ty in [link, sampler] {
+        let key = b.create_struct_key().unwrap();
+        b.create_struct_field(Some(node), key, ty).unwrap();
+    }
+    let buffer = b
+        .get_type(IrOp::HLSLStructuredBufferType, &[Some(node)])
+        .unwrap();
+    let array = b
+        .get_array_type_base(IrOp::ArrayType, buffer, Some(two), None)
+        .unwrap();
+    let pointer = b.get_type(IrOp::PtrType, &[Some(array)]).unwrap();
+    let param = b.create_global_param(Some(pointer)).unwrap();
+    b.module_mut().set_source_loc(param, loc(0)).unwrap();
+    let container = b.create_struct_type().unwrap();
+    let key = b.create_struct_key().unwrap();
+    let field = b.create_struct_field(Some(container), key, buffer).unwrap();
+    b.module_mut().set_source_loc(field, loc(1)).unwrap();
+    let dynamic = b
+        .get_array_type_base(IrOp::UnsizedArrayType, i, None, None)
+        .unwrap();
+    for (ty, line) in [(dynamic, 3), (sampler, 4), (node, 5), (dynamic, 6)] {
+        let var = b.create_global_var(ty, None).unwrap();
+        b.module_mut().set_source_loc(var, loc(line)).unwrap();
+        if line != 6 {
+            b.add_decoration(var, IrOp::FileOrNamespaceScopeMutableVarDecoration, &[])
+                .unwrap();
+        }
+    }
+    let ptr = b.get_type(IrOp::PtrType, &[Some(i)]).unwrap();
+    let out = b.get_type(IrOp::OutParamType, &[Some(i)]).unwrap();
+    let func = b.create_func().unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(func));
+    b.emit_block().unwrap();
+    let scalar = b.emit_param(Some(i)).unwrap();
+    let resource = b.emit_param(Some(buffer)).unwrap();
+    b.module_mut().set_source_loc(resource, loc(2)).unwrap();
+    let arg = b.emit_param(Some(out)).unwrap();
+    let local = b.emit_var(i, None).unwrap();
+    let device = b.emit_var(i, Some(AddressSpace::StorageBuffer)).unwrap();
+    let handle = b.emit_var(buffer, None).unwrap();
+    let op = |b: &mut IrBuilder<'_>, opcode, ty, args: &[InstId], line| {
+        let args = args.iter().copied().map(Some).collect::<Vec<_>>();
+        let id = b.emit_inst(opcode, ty, &args).unwrap();
+        b.module_mut().set_source_loc(id, loc(line)).unwrap();
+        id
+    };
+    let offset = op(&mut b, IrOp::GetOffsetPtr, Some(ptr), &[device, one], 0);
+    op(&mut b, IrOp::AtomicLoad, Some(i), &[offset], 0);
+    op(&mut b, IrOp::AtomicAdd, Some(i), &[local, one], 1);
+    op(&mut b, IrOp::AtomicLoad, Some(i), &[arg], 2);
+    let assume = op(&mut b, IrOp::AssumeAddress, Some(ptr), &[local], 3);
+    let load = op(&mut b, IrOp::Load, Some(i), &[assume], 4);
+    let second = op(&mut b, IrOp::Load, Some(i), &[assume], 4);
+    for (arg, line) in [(scalar, 5), (arg, 6), (resource, 7), (handle, 8)] {
+        op(&mut b, IrOp::AssumeAddress, Some(ptr), &[arg], line);
+    }
+    let ret = b.emit_return_value(Some(load)).unwrap();
+    for target in [
+        target::HLSL,
+        target::SPIRV,
+        target::WGSL,
+        target::WGSL_SPIRV_ASM,
+        target::CPP_SOURCE,
+        target::METAL,
+        target::PTX,
+    ] {
+        let mut vectors = sink();
+        validate_vectors_and_matrices(&module, &mut vectors, target, 8).unwrap();
+        assert_eq!(
+            vectors.error_count(),
+            match target {
+                target::HLSL => 4,
+                target::WGSL | target::WGSL_SPIRV_ASM => 6,
+                _ => 5,
+            }
+        );
+        report(&vectors, true);
+        let mut buffers = sink();
+        let valid =
+            validate_structured_buffer_resource_types(&module, &mut buffers, Some(target)).unwrap();
+        assert_eq!(
+            buffers.error_count(),
+            if matches!(target, target::CPP_SOURCE | target::METAL | target::PTX) {
+                0
+            } else {
+                3
+            }
+        );
+        report(&buffers, valid);
+    }
+    let mut unbound = sink();
+    let valid = validate_structured_buffer_resource_types(&module, &mut unbound, None).unwrap();
+    report(&unbound, valid);
+    let mut globals = sink();
+    let valid = validate_mutable_global_variable_types(&module, &mut globals).unwrap();
+    assert_eq!(globals.error_count(), 2);
+    report(&globals, valid);
+    for skip in [false, true] {
+        let mut atomics = sink();
+        validate_atomic_operations(&module, skip, &mut atomics).unwrap();
+        assert_eq!(atomics.error_count(), if skip { 1 } else { 2 });
+        report(&atomics, true);
+    }
+    let mut addresses = sink();
+    validate_and_remove_assume_address(&mut module, true, &mut addresses).unwrap();
+    assert_eq!(addresses.error_count(), 2);
+    assert!(module.inst(assume).is_none());
+    let replaced = [load, second]
+        .into_iter()
+        .all(|id| module.require(id).unwrap().operand(0) == Some(local));
+    assert!(replaced);
+    report(&addresses, replaced);
+    let mut b = IrBuilder::new(&mut module);
+    b.set_insert_location(InsertLocation::Before(load));
+    let unchecked = op(&mut b, IrOp::AssumeAddress, Some(ptr), &[local], 9);
+    module.set_operand(load, 0, Some(unchecked)).unwrap();
+    let mut quiet = sink();
+    validate_and_remove_assume_address(&mut module, false, &mut quiet).unwrap();
+    assert!(module.inst(unchecked).is_none());
+    report(
+        &quiet,
+        module.require(load).unwrap().operand(0) == Some(local),
+    );
+    let mut validate = |m: &IrModule, expected: bool| {
+        let mut diagnostics = sink();
+        let valid = match validate_ir_module(m, &mut diagnostics) {
+            Ok(()) => true,
+            Err(IrDiagnosticError::Emission(_)) => false,
+            Err(error) => panic!("{error:?}"),
+        };
+        assert_eq!(
+            valid,
+            expected,
+            "{}",
+            String::from_utf8_lossy(diagnostics.output())
+        );
+        report(&diagnostics, valid);
+    };
+    validate(&module, true);
+    module.insert(load, InsertLocation::Before(local)).unwrap();
+    validate(&module, false);
+    module.insert(load, InsertLocation::Before(ret)).unwrap();
+    let mut b = IrBuilder::new(&mut module);
+    b.set_insert_location(InsertLocation::Before(load));
+    let scope = op(&mut b, IrOp::DebugScope, None, &[i], 9);
+    validate(&module, false);
+    module.retire_subtree(scope).unwrap();
+    module.set_source_loc(scalar, loc(6)).unwrap();
+    module.insert(scalar, InsertLocation::Before(load)).unwrap();
+    validate(&module, false);
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}

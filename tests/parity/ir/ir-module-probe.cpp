@@ -15,6 +15,7 @@
 #include "slang/ir/slang-ir-clone.h"
 #include "slang/ir/slang-ir-insts.h"
 #include "slang/ir/slang-ir-util.h"
+#include "slang/ir/slang-ir-validate.h"
 #include "slang/serialization/slang-serialize-ir.h"
 #include "slang/serialization/slang-serialize-source-loc.h"
 #include "slang/slang-global-session.h"
@@ -3024,8 +3025,159 @@ static int exerciseChecks()
     return 0;
 }
 
+static int exerciseValidate()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto* linkage = session->getBuiltinLinkage();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("validate.slang"),
+        String("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"));
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int line)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + 2 * line); };
+    auto report = [&](DiagnosticSink& sink, bool valid)
+    {
+        std::cout << "result\t" << valid << '\t' << sink.getErrorCount() << '\n';
+        auto text = sink.outputBuffer.getUnownedSlice();
+        std::cout.write(text.begin(), std::streamsize(text.getLength()));
+    };
+    auto module = IRModule::create(session);
+    IRBuilder b(module);
+    auto* root = module->getModuleInst();
+    b.setInsertInto(root);
+    auto* i = b.getIntType();
+    auto* sampler = b.getType(kIROp_SamplerStateType);
+    auto* one = b.getIntValue(i, 1);
+    auto* two = b.getIntValue(i, 2);
+    b.getVectorType(i, 0)->sourceLoc = loc(0);
+    b.getVectorType(b.getType(kIROp_Int16Type), 2)->sourceLoc = loc(1);
+    b.getVectorType(b.getType(kIROp_BoolType), 4)->sourceLoc = loc(2);
+    b.getVectorType(sampler, 5)->sourceLoc = loc(3);
+    b.getVectorType(i, -1)->sourceLoc = loc(4);
+    IRInst* nullable[] = {nullptr, two};
+    b.getType(kIROp_VectorType, 2, nullable)->sourceLoc = loc(6);
+    auto* nullablePtr = b.getType(kIROp_PtrType, 1, nullable);
+    b.createGlobalParam(b.getType(kIROp_HLSLStructuredBufferType, 1, nullable));
+    b.createGlobalParam(b.getType(kIROp_HLSLStructuredBufferType, nullablePtr));
+    IRInst* shape[] = {b.getFloatType(), one, two, one};
+    b.getType(kIROp_MatrixType, 4, shape)->sourceLoc = loc(5);
+    auto* node = b.createStructType();
+    b.createStructField(node, b.createStructKey(), b.getPtrType(node));
+    b.createStructField(node, b.createStructKey(), sampler);
+    auto* buffer = b.getType(kIROp_HLSLStructuredBufferType, node);
+    auto* array = b.getArrayTypeBase(kIROp_ArrayType, buffer, two);
+    b.createGlobalParam(b.getPtrType(array))->sourceLoc = loc(0);
+    b.createStructField(b.createStructType(), b.createStructKey(), buffer)->sourceLoc = loc(1);
+    auto* dynamic = b.getArrayTypeBase(kIROp_UnsizedArrayType, i, nullptr);
+    auto mark = [&](IRType* ty, int line)
+    {
+        auto* var = b.createGlobalVar(ty);
+        var->sourceLoc = loc(line);
+        b.addDecoration(var, kIROp_FileOrNamespaceScopeMutableVarDecoration);
+    };
+    mark(dynamic, 3);
+    mark(sampler, 4);
+    mark(node, 5);
+    b.createGlobalVar(dynamic)->sourceLoc = loc(6);
+    auto* ptr = b.getPtrType(i);
+    auto* out = b.getType(kIROp_OutParamType, i);
+    auto* func = b.createFunc();
+    b.setInsertInto(func);
+    auto* entry = b.emitBlock();
+    auto* scalar = b.emitParam(i);
+    auto* resource = b.emitParam(buffer);
+    resource->sourceLoc = loc(2);
+    auto* arg = b.emitParam(out);
+    auto* local = b.emitVar(i);
+    auto* device = b.emitVar(i, AddressSpace::StorageBuffer);
+    auto* handle = b.emitVar(buffer);
+    auto op = [&](IROp opcode, IRType* type, std::initializer_list<IRInst*> args, int line)
+    {
+        auto* inst = b.emitIntrinsicInst(type, opcode, UInt(args.size()), args.begin());
+        inst->sourceLoc = loc(line);
+        return inst;
+    };
+    auto* offset = op(kIROp_GetOffsetPtr, ptr, {device, one}, 0);
+    op(kIROp_AtomicLoad, i, {offset}, 0);
+    op(kIROp_AtomicAdd, i, {local, one}, 1);
+    op(kIROp_AtomicLoad, i, {arg}, 2);
+    auto* assume = op(kIROp_AssumeAddress, ptr, {local}, 3);
+    auto* load = op(kIROp_Load, i, {assume}, 4);
+    auto* second = op(kIROp_Load, i, {assume}, 4);
+    op(kIROp_AssumeAddress, ptr, {scalar}, 5);
+    op(kIROp_AssumeAddress, ptr, {arg}, 6);
+    op(kIROp_AssumeAddress, ptr, {resource}, 7);
+    op(kIROp_AssumeAddress, ptr, {handle}, 8);
+    b.emitReturn(load);
+    for (auto target :
+         {CodeGenTarget::HLSL,
+          CodeGenTarget::SPIRV,
+          CodeGenTarget::WGSL,
+          CodeGenTarget::WGSLSPIRVAssembly,
+          CodeGenTarget::CPPSource,
+          CodeGenTarget::Metal,
+          CodeGenTarget::PTX})
+    {
+        TargetRequest req(linkage, target);
+        DiagnosticSink vectors(&sources, nullptr);
+        validateVectorsAndMatrices(module, &vectors, &req);
+        report(vectors, true);
+        DiagnosticSink buffers(&sources, nullptr);
+        report(buffers, validateStructuredBufferResourceTypes(module, &buffers, &req));
+    }
+    DiagnosticSink unbound(&sources, nullptr);
+    report(unbound, validateStructuredBufferResourceTypes(module, &unbound, nullptr));
+    DiagnosticSink globals(&sources, nullptr);
+    report(globals, validateMutableGlobalVariableTypes(module, &globals));
+    for (bool skip : {false, true})
+    {
+        DiagnosticSink atomics(&sources, nullptr);
+        validateAtomicOperations(module, skip, &atomics);
+        report(atomics, true);
+    }
+    DiagnosticSink addresses(&sources, nullptr);
+    validateAndRemoveAssumeAddress(module, true, &addresses);
+    report(addresses, load->getOperand(0) == local && second->getOperand(0) == local);
+    b.setInsertBefore(load);
+    auto* unchecked = op(kIROp_AssumeAddress, ptr, {local}, 9);
+    load->setOperand(0, unchecked);
+    DiagnosticSink quiet(&sources, nullptr);
+    validateAndRemoveAssumeAddress(module, false, &quiet);
+    report(quiet, load->getOperand(0) == local);
+    auto validate = [&]()
+    {
+        DiagnosticSink sink(&sources, nullptr);
+        try
+        {
+            validateIRModule(module, &sink);
+            report(sink, true);
+        }
+        catch (const AbortCompilationException&)
+        {
+            report(sink, false);
+        }
+    };
+    validate();
+    load->insertBefore(local);
+    validate();
+    load->insertBefore(entry->getTerminator());
+    b.setInsertBefore(load);
+    auto* scope = op(kIROp_DebugScope, nullptr, {i}, 9);
+    validate();
+    scope->removeAndDeallocate();
+    scalar->sourceLoc = loc(6);
+    scalar->insertBefore(load);
+    validate();
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-validate") == 0)
+        return exerciseValidate();
     if (argc == 2 && std::strcmp(argv[1], "ir-checks") == 0)
         return exerciseChecks();
     if (argc == 2 && std::strcmp(argv[1], "ir-strip") == 0)

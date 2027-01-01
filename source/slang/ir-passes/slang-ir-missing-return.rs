@@ -10,6 +10,14 @@ use crate::{
     type_text_util::{LANGUAGE_VERSION_202C, compile_target as target, compile_target_name},
 };
 
+// Shared target predicate from layout-and-binding/slang-type-layout.cpp.
+pub(crate) fn is_wgpu_target(target: i32) -> bool {
+    matches!(
+        target,
+        target::WGSL | target::WGSL_SPIRV | target::WGSL_SPIRV_ASM
+    )
+}
+
 pub fn check_for_missing_returns(
     module: &IrModule,
     sink: &mut DiagnosticSink,
@@ -17,16 +25,8 @@ pub fn check_for_missing_returns(
     target: i32,
     diagnose_warning: bool,
 ) -> Result<(), IrDiagnosticError> {
-    // isKhronosTarget and isWGPUTarget in layout-and-binding/slang-type-layout.cpp.
-    let requires_return = matches!(
-        target,
-        target::GLSL
-            | target::SPIRV
-            | target::SPIRV_ASM
-            | target::WGSL
-            | target::WGSL_SPIRV
-            | target::WGSL_SPIRV_ASM
-    );
+    let requires_return = matches!(target, target::GLSL | target::SPIRV | target::SPIRV_ASM)
+        || is_wgpu_target(target);
     let mut pending = vec![module.root()];
     while let Some(id) = pending.pop() {
         if let Some(code) = module.match_id_through_attributed_type(Some(id), |op| {

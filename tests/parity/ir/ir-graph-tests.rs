@@ -3536,3 +3536,120 @@ fn bounds_check_rejects_missing_index_slots() {
         assert_eq!(sink.error_count(), 0);
     }
 }
+
+#[test]
+fn validation_checks_dominance_before_and_after_rewriting_a_diamond() {
+    use crate::{
+        compiler_options::{CompilerOptionName, CompilerOptionSet},
+        ir_validate::*,
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let ty = create(&mut m, root, IrOp::IntType, None, &[]);
+    let func = create(&mut m, root, IrOp::Func, None, &[]);
+    let [entry, left, right, merge] =
+        std::array::from_fn(|_| create(&mut m, func, IrOp::Block, None, &[]));
+    let condition = create(&mut m, entry, IrOp::Param, Some(ty), &[]);
+    create(
+        &mut m,
+        entry,
+        IrOp::ConditionalBranch,
+        None,
+        &[condition, left, right],
+    );
+    let value = create(&mut m, left, IrOp::Neg, Some(ty), &[condition]);
+    create(&mut m, left, IrOp::UnconditionalBranch, None, &[merge]);
+    let branch = create(&mut m, right, IrOp::UnconditionalBranch, None, &[merge]);
+    let ret = create(&mut m, merge, IrOp::Return, None, &[value]);
+    let mut options = CompilerOptionSet::default();
+    let mut sink = DiagnosticSink::default();
+    validate_ir_module_for_request(&options, &m, &mut sink).unwrap();
+    assert_eq!(sink.error_count(), 0);
+    options.set(CompilerOptionName::ValidateIr, true);
+    assert!(matches!(
+        validate_ir_module_for_request(&options, &m, &mut sink),
+        Err(IrDiagnosticError::Emission(_))
+    ));
+    assert_eq!(sink.error_count(), 1);
+    m.set_operand(ret, 0, Some(condition)).unwrap();
+    validate_ir_module_for_request(&options, &m, &mut sink).unwrap();
+    validate_ir_inst(&m, func).unwrap();
+    let other = create(&mut m, root, IrOp::Func, None, &[]);
+    let foreign = create(&mut m, other, IrOp::Block, None, &[]);
+    create(&mut m, foreign, IrOp::Return, None, &[]);
+    m.set_operand(branch, 0, Some(foreign)).unwrap();
+    assert!(matches!(
+        validate_ir_module(&m, &mut sink),
+        Err(IrDiagnosticError::Emission(_))
+    ));
+    assert_eq!(sink.error_count(), 2);
+}
+
+#[test]
+fn ir_validation_distinguishes_null_from_uninitialized_and_rejects_lexical_cycles() {
+    use crate::ir_validate::validate_ir_module;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let raw = m.allocate_inst(IrOp::GlobalConstant, 1).unwrap();
+    m.insert(raw, InsertLocation::AtEnd(root)).unwrap();
+    let mut sink = DiagnosticSink::default();
+    assert!(matches!(
+        validate_ir_module(&m, &mut sink),
+        Err(IrDiagnosticError::Emission(_))
+    ));
+    m.init_use(
+        UseId {
+            user: raw,
+            slot: UseSlot::Operand(0),
+        },
+        None,
+    )
+    .unwrap();
+    validate_ir_module(&m, &mut sink).unwrap();
+    let source = create(&mut m, root, IrOp::DebugSource, None, &[]);
+    let line = create(&mut m, root, IrOp::IntLit, None, &[]);
+    let scope = create(&mut m, root, IrOp::DebugFunction, None, &[]);
+    let first = create(
+        &mut m,
+        root,
+        IrOp::DebugLexicalBlock,
+        None,
+        &[source, line, line, scope],
+    );
+    let nested = create(
+        &mut m,
+        root,
+        IrOp::DebugLexicalBlock,
+        None,
+        &[source, line, line, first],
+    );
+    create(&mut m, root, IrOp::DebugScope, None, &[nested]);
+    validate_ir_module(&m, &mut sink).unwrap();
+    m.set_operand(first, 3, Some(nested)).unwrap();
+    assert!(matches!(
+        validate_ir_module(&m, &mut sink),
+        Err(IrDiagnosticError::Emission(_))
+    ));
+    assert_eq!(sink.error_count(), 2);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn insertion_validation_restores_the_outer_policy_after_unwinding() {
+    use crate::ir_validate::{disable_ir_validation_scope, enable_ir_validation_scope};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut m = IrModule::new();
+    let root = m.root();
+    let raw = m.allocate_inst(IrOp::GlobalConstant, 1).unwrap();
+    let insert = |module: &mut IrModule| module.insert(raw, InsertLocation::AtEnd(root)).unwrap();
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        let _enabled = enable_ir_validation_scope();
+        {
+            let _disabled = disable_ir_validation_scope();
+            insert(&mut m);
+        }
+        insert(&mut m);
+    }));
+    assert!(failed.is_err());
+    insert(&mut m);
+}

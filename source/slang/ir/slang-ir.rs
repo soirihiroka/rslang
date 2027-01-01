@@ -305,6 +305,10 @@ impl IrInst {
         self.operands[index as usize].value
     }
 
+    pub(crate) fn operand_is_initialized(&self, index: usize) -> bool {
+        self.operands[index].initialized
+    }
+
     pub fn operands(
         &self,
     ) -> impl ExactSizeIterator<Item = Option<InstId>> + DoubleEndedIterator + Clone + '_ {
@@ -819,7 +823,10 @@ impl IrModule {
             .is_some())
     }
 
-    fn structured_buffer_type(&self, id: Option<InstId>) -> Result<Option<&IrInst>, IrError> {
+    pub(crate) fn structured_buffer_type(
+        &self,
+        id: Option<InstId>,
+    ) -> Result<Option<&IrInst>, IrError> {
         self.match_through_attributed_type(id, |op| {
             op.is_in(
                 IrOp::FirstHLSLStructuredBufferTypeBase,
@@ -1574,6 +1581,8 @@ impl IrModule {
         placed.parent = Some(parent);
         placed.prev = prev;
         placed.next = next;
+        #[cfg(debug_assertions)]
+        crate::ir_validate::validate_ir_inst_operands(self, id);
         Ok(())
     }
 

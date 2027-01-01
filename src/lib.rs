@@ -132,6 +132,9 @@ pub mod ir_check_optional_none_usage;
 #[path = "../source/slang/ir-passes/slang-ir-missing-return.rs"]
 pub mod ir_missing_return;
 
+#[path = "../source/slang/ir/slang-ir-validate.rs"]
+pub mod ir_validate;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 
