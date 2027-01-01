@@ -1101,17 +1101,18 @@ static int exerciseTargetIntrinsics()
     IRBuilder builder(module);
     builder.setInsertInto(root);
     const CapabilitySet empty;
-    const CapabilitySet hlsl(CapabilityName::hlsl);
-    const CapabilitySet glsl(CapabilityName::glsl);
-    const CapabilitySet metal(CapabilityName::metal);
+    const CapabilitySet hlsl(Slang::CapabilityName::hlsl);
+    const CapabilitySet glsl(Slang::CapabilityName::glsl);
+    const CapabilitySet metal(Slang::CapabilityName::metal);
     auto hlslFragment = hlsl;
-    hlslFragment.join(CapabilitySet(CapabilityName::fragment));
+    hlslFragment.join(CapabilitySet(Slang::CapabilityName::fragment));
     auto mixed = hlsl;
     mixed.unionWith(glsl);
     auto* mixedValue = cast<IRCapabilitySet>(builder.getCapabilityValue(mixed));
     auto decoded = mixedValue->getCaps();
-    auto* wideAtom =
-        builder.getIntValue(builder.getUInt64Type(), 0x100000000ll + int(CapabilityName::hlsl));
+    auto* wideAtom = builder.getIntValue(
+        builder.getUInt64Type(),
+        0x100000000ll + int(Slang::CapabilityName::hlsl));
     auto* wideConjunction = cast<IRCapabilitySet>(builder.createIntrinsicInst(
         builder.getCapabilitySetType(),
         kIROp_CapabilityConjunction,
@@ -1150,7 +1151,7 @@ static int exerciseTargetIntrinsics()
         prelude);
     auto* any = findAnyTargetIntrinsicDecoration(ranked);
     auto* bestPrelude = as<IRRequirePreludeDecoration>(
-        findBestTargetDecoration<IRRequirePreludeDecoration>(ranked, CapabilityName::hlsl));
+        findBestTargetDecoration<IRRequirePreludeDecoration>(ranked, Slang::CapabilityName::hlsl));
     std::cout << "decoration\t" << (any && any->getDefinition() == toSlice("glsl")) << '\t'
               << (bestPrelude && bestPrelude->getPrelude() == toSlice("include-hlsl")) << '\n';
     printDefinition("rank-hlsl", ranked, hlsl);
@@ -1334,7 +1335,7 @@ static int exerciseIrDiagnostics()
         builder.emitReturn();
     }
     std::cout << "position\t" << (getDiagnosticPos(start) == location(0)) << '\t'
-              << getDiagnosticPos(nullptr).isValid() << '\n';
+              << getDiagnosticPos(static_cast<IRInst*>(nullptr)).isValid() << '\n';
     DiagnosticSink sink(&sources, nullptr);
     diagnoseCallStack(start, &sink);
     auto notes = sink.outputBuffer.getUnownedSlice();
