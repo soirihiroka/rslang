@@ -357,6 +357,9 @@ pub mod ir_specialize_arrays;
 #[path = "../source/slang/ir-passes/slang-ir-specialize-buffer-load-arg.rs"]
 pub mod ir_specialize_buffer_load_arg;
 
+#[path = "../source/slang/ir-passes/slang-ir-eliminate-undefined-opaque-handles.rs"]
+pub mod ir_eliminate_undefined_opaque_handles;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

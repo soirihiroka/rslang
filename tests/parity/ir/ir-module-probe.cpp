@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-eliminate-undefined-opaque-handles.h"
 #include "slang/ir-passes/slang-ir-specialize-function-call.h"
 #include "slang/ir-passes/slang-ir-defunctionalization.h"
 #include "slang/ir-passes/slang-ir-specialize-arrays.h"
@@ -11547,6 +11548,166 @@ static int exerciseCallSpecialization()
     return 0;
 }
 
+static int exerciseUndefinedHandles()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("handles.slang"),
+        String("image\nsample\n"));
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    DiagnosticSink diagnostics(&sources, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest request(linkage, CodeGenTarget::SPIRV);
+    TargetProgram target(program, &request);
+    CodeGenContext::Shared shared(&target, {}, &diagnostics, nullptr);
+    CodeGenContext context(&shared);
+    for (int mode = 0; mode < 24; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto emit = [&](IROp op, IRType* ty, std::initializer_list<IRInst*> args)
+        { return b.emitIntrinsicInst(ty, op, UInt(args.size()), args.begin()); };
+        auto i = b.getIntType();
+        auto shape = b.getType(kIROp_TextureShape2DType);
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto flag = b.getIntValue(b.getUIntType(), 1);
+        IRInst* args[] = {i, shape, zero, zero, zero, one, zero, flag, zero};
+        auto combined = b.getType(kIROp_TextureType, 9, args);
+        args[7] = b.getIntValue(b.getUIntType(), 0);
+        auto plain = b.getType(kIROp_TextureType, 9, args);
+        auto sampler = b.getType(kIROp_SamplerStateType);
+        auto global = b.createGlobalParam(plain);
+        auto other = b.createGlobalParam(sampler);
+        bool pair = mode == 5 || mode == 6 || mode == 7 || mode == 14 || mode == 15;
+        bool call = mode >= 13 && mode <= 16;
+        IRFunc* helper = nullptr;
+        if (call)
+        {
+            helper = b.createFunc();
+            auto param = pair ? combined : plain;
+            helper->setFullType(b.getFuncType(1, &param, i));
+            if (mode != 16)
+            {
+                b.setInsertInto(helper);
+                b.emitBlock();
+                auto p = b.emitParam(param);
+                b.emitReturn(emit(kIROp_ImageLoad, i, {p, zero, zero, zero}));
+            }
+            b.setInsertInto(m->getModuleInst());
+        }
+        auto f = b.createFunc();
+        IRType* formal = plain;
+        f->setFullType(b.getFuncType(1, &formal, i));
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        auto local = b.emitParam(plain);
+        IRInst* resource = global;
+        if (mode == 2 || mode == 3 || mode == 5 || mode == 7 || mode == 9 || mode == 11 ||
+            mode == 13 || mode == 16 || mode == 20)
+            resource = b.getPoison(plain);
+        else if (mode == 4)
+        {
+            IRInst* subargs[] = {i, zero};
+            resource =
+                b.emitLoadFromUninitializedMemory(b.getType(kIROp_SubpassInputType, 2, subargs));
+        }
+        else if (mode == 18)
+            resource = b.getPoison(b.getType(kIROp_RaytracingAccelerationStructureType));
+        else if (mode == 19)
+            resource = b.getPoison(i);
+        else if (mode == 17)
+            resource = b.emitLoadFromUninitializedMemory(sampler);
+        else if (mode != 0 && !pair)
+            resource = b.emitLoadFromUninitializedMemory(plain);
+        if (pair)
+        {
+            IRInst* state = other;
+            if (mode != 5)
+                state = b.emitLoadFromUninitializedMemory(sampler);
+            if (mode == 15)
+                resource = local;
+            resource = emit(kIROp_MakeCombinedTextureSampler, combined, {resource, state});
+        }
+        IRInst* result = one;
+        if (call)
+            result = b.emitCallInst(i, helper, 1, &resource);
+        else if (mode == 3)
+            emit(kIROp_ImageStore, b.getVoidType(), {resource, zero, one});
+        else if (mode == 4)
+            result = emit(kIROp_SubpassLoad, i, {resource, zero});
+        else if (pair)
+            result = emit(kIROp_ImageGatherOffset, i, {resource, zero, zero, one});
+        else if (mode == 8 || mode == 9 || mode == 23)
+        {
+            auto address =
+                emit(kIROp_ImageSubscript, b.getType(kIROp_PtrType, i), {resource, zero, zero});
+            if (mode == 23)
+                result = b.emitLoad(i, address);
+            else if (mode == 8)
+                result = emit(kIROp_AtomicAdd, i, {address, one});
+            else
+                result = emit(kIROp_AtomicLoad, i, {address});
+        }
+        else if ((mode >= 10 && mode <= 12) || mode == 18 || mode == 19)
+        {
+            if (mode == 19)
+                b.getPoison(sampler);
+            auto block = b.emitSPIRVAsm(i);
+            if (mode != 11)
+                b.addDecoration(block, kIROp_AssumeValidResourceOperandsDecoration);
+            b.setInsertInto(block);
+            if (mode == 12)
+                b.emitSPIRVAsmOperandLiteral(resource);
+            else
+                b.emitSPIRVAsmOperandInst(resource);
+            if (mode == 10)
+                b.emitSPIRVAsmOperandInst(resource);
+            b.setInsertInto(entry);
+            result = block;
+        }
+        else if (mode == 17 || mode == 20)
+        {
+            result = emit(kIROp_BitCast, i, {resource});
+            result->sourceLoc = loc;
+        }
+        else
+        {
+            auto load = emit(kIROp_ImageLoad, i, {resource, zero, zero, zero});
+            if (mode == 22)
+                emit(kIROp_ImageStore, b.getVoidType(), {resource, zero, load});
+            else if (mode != 21)
+                result = load;
+        }
+        b.emitReturn(result);
+        eliminateUndefinedOpaqueHandles(m, &context);
+        bool aborted = false;
+        DiagnosticSink sink(&sources, nullptr);
+        if (mode == 0 || mode == 17 || mode == 18 || mode == 20)
+        {
+            try
+            {
+                diagnoseUndefinedOpaqueHandles(m, &sink);
+            }
+            catch (const AbortCompilationException&)
+            {
+                aborted = true;
+            }
+        }
+        std::cout << "case " << mode << " " << aborted << " " << sink.getErrorCount() << "\n";
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        for (auto inst : m->getGlobalInsts())
+            if (auto func = as<IRFunc>(inst))
+                showFunction(func, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -11653,6 +11814,8 @@ int main(int argc, char** argv)
         return exerciseMultiLevelBreak();
     if (argc == 2 && std::strcmp(argv[1], "ir-call-specialization") == 0)
         return exerciseCallSpecialization();
+    if (argc == 2 && std::strcmp(argv[1], "ir-undefined-handles") == 0)
+        return exerciseUndefinedHandles();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

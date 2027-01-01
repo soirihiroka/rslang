@@ -17451,3 +17451,214 @@ fn native_and_rust_match_call_specialization() -> Result<(), crate::ir::IrDiagno
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_undefined_handles() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrDiagnosticError},
+        ir_eliminate_undefined_opaque_handles::*,
+        ir_layout::LayoutTarget,
+        ir_peephole::PeepholeTarget,
+        ir_specialize_function_call::SpecializationTarget,
+        type_text_util::compile_target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"handles.slang".to_vec()),
+        b"image\nsample\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    let options = CompilerOptionSet::default();
+    let caps = CapabilitySet::from_capability(CapabilityName::lookup(b"spirv"));
+    let target = SpecializationTarget {
+        program: PeepholeTarget {
+            layout: LayoutTarget::new(compile_target::SPIRV, &options),
+            emit_spirv_directly: true,
+            minimum_optimizations: false,
+        },
+        capabilities: &caps,
+        options: &options,
+    };
+    for mode in 0..24 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let uint = b.get_type(IrOp::UIntType, &[])?;
+        let flag = b.get_int_value(uint, 1)?;
+        let mut args = [i, shape, zero, zero, zero, one, zero, flag, zero].map(Some);
+        let combined = b.get_type(IrOp::TextureType, &args)?;
+        args[7] = Some(b.get_int_value(uint, 0)?);
+        let plain = b.get_type(IrOp::TextureType, &args)?;
+        let sampler = b.get_type(IrOp::SamplerStateType, &[])?;
+        let global = b.create_global_param(Some(plain))?;
+        let other = b.create_global_param(Some(sampler))?;
+        let pair = matches!(mode, 5 | 6 | 7 | 14 | 15);
+        let helper = if (13..=16).contains(&mode) {
+            let func = b.create_func()?;
+            let param = if pair { combined } else { plain };
+            let sig = b.get_func_type(i, &[param], None)?;
+            b.set_full_type(func, sig)?;
+            if mode != 16 {
+                b.set_insert_location(InsertLocation::AtEnd(func));
+                b.emit_block()?;
+                let p = b.emit_param(Some(param))?;
+                let load = b.emit_image_load(Some(i), &[p, zero, zero, zero].map(Some))?;
+                b.emit_return_value(Some(load))?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            Some(func)
+        } else {
+            None
+        };
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[plain], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let local = b.emit_param(Some(plain))?;
+        let mut resource = match mode {
+            2 | 3 | 5 | 7 | 9 | 11 | 13 | 16 | 20 => b.get_poison(plain)?,
+            4 => {
+                let sub = b.get_type(IrOp::SubpassInputType, &[Some(i), Some(zero)])?;
+                b.emit_load_from_uninitialized_memory(sub)?
+            }
+            18 => {
+                let accel = b.get_type(IrOp::RaytracingAccelerationStructureType, &[])?;
+                b.get_poison(accel)?
+            }
+            19 => b.get_poison(i)?,
+            17 => b.emit_load_from_uninitialized_memory(sampler)?,
+            _ if mode != 0 && !pair => b.emit_load_from_uninitialized_memory(plain)?,
+            _ => global,
+        };
+        if pair {
+            let state = if mode == 5 {
+                other
+            } else {
+                b.emit_load_from_uninitialized_memory(sampler)?
+            };
+            if mode == 15 {
+                resource = local;
+            }
+            resource = b.emit_inst(
+                IrOp::MakeCombinedTextureSampler,
+                Some(combined),
+                &[Some(resource), Some(state)],
+            )?;
+        }
+        let result = if let Some(func) = helper {
+            b.emit_call(Some(i), func, &[Some(resource)])?
+        } else if mode == 3 {
+            let void = b.get_type(IrOp::VoidType, &[])?;
+            b.emit_image_store(Some(void), &[resource, zero, one].map(Some))?;
+            one
+        } else if mode == 4 {
+            b.emit_inst(IrOp::SubpassLoad, Some(i), &[resource, zero].map(Some))?
+        } else if pair {
+            b.emit_inst(
+                IrOp::ImageGatherOffset,
+                Some(i),
+                &[resource, zero, zero, one].map(Some),
+            )?
+        } else if matches!(mode, 8 | 9 | 23) {
+            let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+            let address = b.emit_inst(
+                IrOp::ImageSubscript,
+                Some(ptr),
+                &[resource, zero, zero].map(Some),
+            )?;
+            match mode {
+                23 => b.emit_load_as(Some(i), address)?,
+                8 => b.emit_inst(IrOp::AtomicAdd, Some(i), &[address, one].map(Some))?,
+                _ => b.emit_inst(IrOp::AtomicLoad, Some(i), &[Some(address)])?,
+            }
+        } else if matches!(mode, 10..=12 | 18 | 19) {
+            if mode == 19 {
+                b.get_poison(sampler)?;
+            }
+            let block = b.emit_spirv_asm(Some(i))?;
+            if mode != 11 {
+                b.add_decoration(block, IrOp::AssumeValidResourceOperandsDecoration, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(block));
+            if mode == 12 {
+                b.emit_spirv_asm_operand_literal(resource)?;
+            } else {
+                b.emit_spirv_asm_operand_inst(resource)?;
+                if mode == 10 {
+                    b.emit_spirv_asm_operand_inst(resource)?;
+                }
+            }
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            block
+        } else if matches!(mode, 17 | 20) {
+            let value = b.emit_inst(IrOp::BitCast, Some(i), &[Some(resource)])?;
+            b.set_inst_source_loc(value, loc)?;
+            value
+        } else {
+            let load = b.emit_image_load(Some(i), &[resource, zero, zero, zero].map(Some))?;
+            if mode == 22 {
+                let void = b.get_type(IrOp::VoidType, &[])?;
+                b.emit_image_store(Some(void), &[resource, zero, load].map(Some))?;
+                one
+            } else if mode != 21 {
+                load
+            } else {
+                one
+            }
+        };
+        b.emit_return_value(Some(result))?;
+        eliminate_undefined_opaque_handles(&mut m, target)?;
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let aborted = if matches!(mode, 0 | 17 | 18 | 20) {
+            match diagnose_undefined_opaque_handles(&mut m, &mut sink) {
+                Ok(()) => false,
+                Err(IrDiagnosticError::Emission(_)) => true,
+                Err(e) => return Err(e),
+            }
+        } else {
+            false
+        };
+        writeln!(
+            output,
+            "case {mode} {} {}",
+            u8::from(aborted),
+            sink.error_count()
+        )
+        .unwrap();
+        output.extend_from_slice(sink.output());
+        for id in m.children(root)? {
+            if m.require(id)?.op() == IrOp::Func {
+                show_function(&m, id, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-undefined-handles")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
