@@ -159,6 +159,8 @@ pub struct CompilerOptionSet {
 pub const EMIT_SPIRV_DEFAULT: i32 = 0;
 pub const EMIT_SPIRV_VIA_GLSL: i32 = 1;
 pub const EMIT_SPIRV_DIRECTLY: i32 = 2;
+pub const EMIT_CPU_VIA_CPP: i32 = 1;
+pub const EMIT_CPU_VIA_LLVM: i32 = 2;
 pub const MATRIX_LAYOUT_UNKNOWN: i32 = 0;
 pub const MATRIX_LAYOUT_ROW_MAJOR: i32 = 1;
 pub const MATRIX_LAYOUT_COLUMN_MAJOR: i32 = 2;
@@ -1008,8 +1010,8 @@ impl CompilerOptionSet {
                         _ => {}
                     },
                     Name::EmitCPUMethod => match integer {
-                        1 => out.extend_from_slice(b" -emit-cpu-via-cpp"),
-                        2 => out.extend_from_slice(b" -emit-cpu-via-llvm"),
+                        EMIT_CPU_VIA_CPP => out.extend_from_slice(b" -emit-cpu-via-cpp"),
+                        EMIT_CPU_VIA_LLVM => out.extend_from_slice(b" -emit-cpu-via-llvm"),
                         _ => {}
                     },
                     Name::TraceCoverageCounterByteWidth => {

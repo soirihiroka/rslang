@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-buffer-element-type.h"
 #include "slang/ir-passes/slang-ir-byte-address-legalize.h"
 #include "slang/ir-passes/slang-ir-legalize-resource-globals.h"
 #include "slang/ir-passes/slang-ir-use-uninitialized-values.h"
@@ -17067,6 +17068,287 @@ static int exerciseByteAddress()
     return 0;
 }
 
+static int exerciseBufferElements()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    using P = BufferElementTypeLoweringPolicyKind;
+    for (auto policy :
+         {P::Default,
+          P::KhronosTarget,
+          P::MetalParameterBlock,
+          P::MetalPointerLowering,
+          P::WGSL,
+          P::LLVM,
+          P::Metal})
+        for (int mode = 0; mode < 52; mode++)
+        {
+            std::cout << "case " << int(policy) << " " << mode << "\n" << std::flush;
+            auto format = mode == 46 || mode == 47 ? CodeGenTarget::ShaderObjectCode
+                          : policy == P::Default   ? CodeGenTarget::HLSL
+                          : policy == P::KhronosTarget
+                              ? (mode == 38 ? CodeGenTarget::GLSL : CodeGenTarget::SPIRV)
+                          : policy == P::WGSL ? CodeGenTarget::WGSL
+                          : policy == P::LLVM ? CodeGenTarget::HostLLVMIR
+                                              : CodeGenTarget::Metal;
+            TargetRequest request(linkage, format);
+            if (mode == 46 || mode == 47)
+            {
+                request.getOptionSet().set(
+                    CompilerOptionName::EmitCPUMethod,
+                    int(mode == 46 ? SLANG_EMIT_CPU_VIA_LLVM : SLANG_EMIT_CPU_VIA_CPP));
+                request.getOptionSet().set(CompilerOptionName::EmitCPUViaLLVM, mode == 47);
+            }
+            if (mode == 29)
+                request.getOptionSet().set(CompilerOptionName::ForceDXLayout, true);
+            if (mode == 30)
+                request.getOptionSet().set(CompilerOptionName::GLSLForceScalarLayout, true);
+            if (mode == 31)
+                request.getOptionSet().set(CompilerOptionName::ForceCLayout, true);
+            TargetProgram target(program, &request);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType* u = b.getUIntType();
+            IRType* f = b.getFloatType();
+            IRType* flag = b.getBoolType();
+            IRType* v = b.getVoidType();
+            auto zero = b.getIntValue(0);
+            auto one = b.getIntValue(1);
+            auto two = b.getIntValue(2);
+            auto three = b.getIntValue(3);
+            bool col = mode != 6 && mode != 14 && mode != 16 && mode != 22;
+            IRInst* dimensions[] = {
+                mode == 8 || mode == 17 || mode == 34 ? flag : f,
+                three,
+                two,
+                b.getIntValue(
+                    col ? SLANG_MATRIX_LAYOUT_COLUMN_MAJOR : SLANG_MATRIX_LAYOUT_ROW_MAJOR)};
+            auto matrix = b.getType(kIROp_MatrixType, 4, dimensions);
+            auto vector = b.getVectorType(f, 3);
+            IRType* element = matrix;
+            IRStructKey* key = nullptr;
+            switch (mode)
+            {
+            case 50:
+            case 39:
+                {
+                    auto record = b.createStructType();
+                    b.createStructField(record, b.createStructKey(), matrix);
+                    key = b.createStructKey();
+                    b.createStructField(
+                        record,
+                        key,
+                        b.getArrayTypeBase(kIROp_UnsizedArrayType, f, nullptr));
+                    element = record;
+                    break;
+                }
+            case 40:
+            case 41:
+            case 42:
+                element = b.getArrayType(b.getVectorType(f, mode == 40 ? 2 : 4), three);
+                break;
+            case 43:
+            case 44:
+                element = b.getArrayType(f, b.getIntValue(mode == 43 ? 32 : 33));
+                break;
+            case 45:
+            case 0:
+                element = u;
+                break;
+            case 1:
+            case 32:
+                element = flag;
+                break;
+            case 2:
+                element = vector;
+                break;
+            case 3:
+            case 12:
+                element = b.getArrayType(f, three);
+                break;
+            case 4:
+            case 13:
+                element = b.getArrayType(matrix, two);
+                break;
+            case 5:
+                element = b.getArrayType(flag, b.getIntValue(33));
+                break;
+            case 9:
+            case 10:
+            case 11:
+            case 18:
+            case 19:
+            case 20:
+            case 23:
+            case 24:
+            case 25:
+            case 26:
+            case 27:
+            case 28:
+            case 29:
+            case 30:
+            case 31:
+            case 33:
+            case 35:
+            case 36:
+            case 37:
+            case 38:
+            case 51:
+            case 49:
+            case 48:
+                {
+                    auto record = b.createStructType();
+                    b.addNameHintDecoration(record, toSlice("Record"));
+                    key = b.createStructKey();
+                    b.addNameHintDecoration(key, toSlice("first"));
+                    b.createStructField(
+                        record,
+                        key,
+                        mode == 51   ? static_cast<IRType*>(b.getAttributedType(v, 0, nullptr))
+                        : mode == 49 ? b.getType(kIROp_PtrType, (IRInst*)nullptr)
+                        : mode == 48 ? v
+                        : mode == 10 ? static_cast<IRType*>(vector)
+                        : mode == 24 ? b.getType(kIROp_SamplerStateType)
+                        : mode == 25 || mode == 26 ? b.getType(kIROp_PtrType, u)
+                        : mode == 27 ? b.getType(kIROp_PtrType, b.getType(kIROp_PtrType, u))
+                                     : flag);
+                    b.createStructField(
+                        record,
+                        b.createStructKey(),
+                        mode == 11   ? static_cast<IRType*>(b.getArrayType(f, two))
+                        : mode == 33 ? static_cast<IRType*>(b.getVectorType(flag, 3))
+                                     : matrix);
+                    if (mode == 28)
+                        b.addDecoration(record, kIROp_PhysicalTypeDecoration);
+                    element = record;
+                    break;
+                }
+            }
+            auto layout = b.getType(
+                mode == 20   ? kIROp_Std140BufferLayoutType
+                : mode == 23 ? kIROp_DefaultPushConstantBufferLayoutType
+                : mode == 33 ? kIROp_CBufferLayoutType
+                : mode == 37 ? kIROp_ScalarBufferLayoutType
+                             : kIROp_DefaultBufferLayoutType);
+            bool ptr = mode == 21 || mode == 22 || mode == 26 || mode == 27 || mode == 34 ||
+                       mode == 39 || mode == 50;
+            bool uniform = mode == 3 || mode == 11 || mode == 23 || mode == 24 || mode == 29 ||
+                           mode == 31 || (mode >= 40 && mode <= 44) || mode == 49;
+            bool ssbo = mode == 30;
+            auto space = mode == 21   ? AddressSpace::Input
+                         : mode == 22 ? AddressSpace::Output
+                                      : AddressSpace::UserPointer;
+            IRInst* operands[] = {element, layout};
+            IRType* buffer =
+                ptr ? static_cast<IRType*>(
+                          b.getPtrType(element, AccessQualifier::ReadWrite, space, layout))
+                    : b.getType(
+                          ssbo ? kIROp_GLSLShaderStorageBufferType
+                          : uniform
+                              ? (mode == 24 ? kIROp_ParameterBlockType : kIROp_ConstantBufferType)
+                              : kIROp_HLSLRWStructuredBufferType,
+                          2,
+                          operands);
+            std::cout << int(getTypeLayoutRuleNameForBuffer(&target, buffer)) << "\n";
+            auto global = b.createGlobalParam(buffer);
+            b.addNameHintDecoration(global, toSlice("input"));
+            IRFunc* helper = nullptr;
+            if (mode == 35 || mode == 36)
+            {
+                auto paramType = mode == 35 ? buffer : element;
+                helper = b.createFunc();
+                helper->setFullType(b.getFuncType(1, &paramType, v));
+                b.addExportDecoration(helper, toSlice("helper"));
+                b.setInsertInto(helper);
+                b.emitBlock();
+                auto p = b.emitParam(paramType);
+                if (mode == 35)
+                    b.emitRWStructuredBufferGetElementPtr(p, one);
+                else
+                    b.emitFieldExtract(p, key);
+                b.emitReturn();
+                b.setInsertInto(root);
+            }
+            auto func = b.createFunc();
+            func->setFullType(b.getFuncType(0, nullptr, v));
+            b.addNameHintDecoration(func, toSlice("main"));
+            b.setInsertInto(func);
+            b.emitBlock();
+            if (mode == 45)
+            {
+                b.emitRWStructuredBufferGetElementPtr(
+                    b.getType(kIROp_PtrType, (IRInst*)nullptr),
+                    global,
+                    one);
+            }
+            else if (mode == 35)
+            {
+                IRInst* arg = global;
+                b.emitCallInst(v, helper, 1, &arg);
+                b.emitCallInst(v, helper, 1, &arg);
+            }
+            else if (
+                mode == 0 || mode == 1 || mode == 4 || mode == 5 || mode == 9 || mode == 19 ||
+                mode == 32 || mode == 36)
+            {
+                IRInst* align = b.getIntValue(8);
+                IRInst* args[] = {global, zero, b.getAttr(kIROp_AlignedAttr, 1, &align)};
+                auto val = b.emitIntrinsicInst(
+                    element,
+                    mode == 19 ? kIROp_StructuredBufferLoad : kIROp_RWStructuredBufferLoad,
+                    mode == 32 ? 3 : 2,
+                    args);
+                if (mode == 36)
+                    b.emitCallInst(v, helper, 1, &val);
+                else if (mode == 19)
+                    b.emitFieldExtract(val, key);
+                else
+                {
+                    IRInst* store[] = {global, one, val, args[2]};
+                    b.emitIntrinsicInst(
+                        v,
+                        kIROp_RWStructuredBufferStore,
+                        mode == 32 ? 4 : 3,
+                        store);
+                }
+            }
+            else if (!ssbo)
+            {
+                IRInst* addr = global;
+                if (!ptr && !uniform)
+                    addr = b.emitRWStructuredBufferGetElementPtr(global, one);
+                if (mode == 39 || mode == 50)
+                    addr = b.emitFieldAddress(addr, key);
+                if (mode == 50)
+                    addr = b.emitElementAddress(addr, (IRInst*)nullptr);
+                if (mode == 39 || mode == 40 || mode == 42 || mode == 12 || mode == 13 ||
+                    mode == 14 || mode == 15 || mode == 16 || mode == 17 || mode == 34)
+                    addr = b.emitElementAddress(addr, one);
+                if (mode == 16 || mode == 17 || mode == 34)
+                    addr = b.emitElementAddress(addr, zero);
+                if (mode == 18 || mode == 24 || mode == 25 || mode == 26 || mode == 27)
+                    addr = b.emitFieldAddress(addr, key);
+                auto value = b.emitLoad(addr);
+                if (!uniform && mode != 21)
+                    b.emitStore(addr, value);
+            }
+            b.emitReturn();
+            BufferElementTypeLoweringOptions opt;
+            opt.loweringPolicyKind = policy;
+            lowerBufferElementTypeToStorageType(m, &target, opt);
+            for (auto inst : m->getGlobalInsts())
+                if (as<IRFunc>(inst) || as<IRGlobalParam>(inst) || as<IRStructType>(inst))
+                    showFunction(inst, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -17227,6 +17509,8 @@ int main(int argc, char** argv)
         return exerciseResourceGlobals();
     if (argc == 2 && std::strcmp(argv[1], "ir-byte-address") == 0)
         return exerciseByteAddress();
+    if (argc == 2 && std::strcmp(argv[1], "ir-buffer-elements") == 0)
+        return exerciseBufferElements();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

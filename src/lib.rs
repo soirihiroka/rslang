@@ -441,6 +441,9 @@ pub mod ir_legalize_resource_globals;
 #[path = "../source/slang/ir-passes/slang-ir-byte-address-legalize.rs"]
 pub mod ir_byte_address_legalize;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-buffer-element-type.rs"]
+pub mod ir_lower_buffer_element_type;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

@@ -24844,3 +24844,403 @@ fn native_and_rust_match_byte_address_legalization() -> Result<(), crate::ir::Ir
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[test]
+fn append_buffer_uses_packed_matrix_element() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        compiler_options::{CompilerOptionSet, MATRIX_LAYOUT_COLUMN_MAJOR},
+        ir::IrBuilder,
+        ir_layout::LayoutTarget,
+        ir_lower_buffer_element_type::{
+            BufferElementTypeLoweringOptions, BufferTarget,
+            lower_buffer_element_type_to_storage_type,
+        },
+        type_text_util::compile_target as t,
+    };
+    let options = CompilerOptionSet::default();
+    let target = BufferTarget {
+        layout: LayoutTarget::new(t::HLSL, &options),
+        options: &options,
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let scalar = b.get_type(IrOp::FloatType, &[])?;
+    let two = b.get_default_int_value(2)?;
+    let three = b.get_default_int_value(3)?;
+    let major = b.get_default_int_value(i64::from(MATRIX_LAYOUT_COLUMN_MAJOR))?;
+    let matrix = b.get_type(IrOp::MatrixType, &[scalar, two, three, major].map(Some))?;
+    let layout = b.get_type(IrOp::DefaultBufferLayoutType, &[])?;
+    let ty = b.get_type(
+        IrOp::HLSLAppendStructuredBufferType,
+        &[matrix, layout].map(Some),
+    )?;
+    let global = b.create_global_param(Some(ty))?;
+    let void = b.get_type(IrOp::VoidType, &[])?;
+    let func = b.create_func()?;
+    let sig = b.get_func_type(void, &[matrix], None)?;
+    b.set_full_type(func, sig)?;
+    b.set_insert_location(InsertLocation::AtEnd(func));
+    let block = b.emit_block()?;
+    let param = b.emit_param(Some(matrix))?;
+    let append = b.emit_inst(
+        IrOp::StructuredBufferAppend,
+        Some(void),
+        &[global, param].map(Some),
+    )?;
+    b.emit_return()?;
+    lower_buffer_element_type_to_storage_type(
+        &mut m,
+        target,
+        BufferElementTypeLoweringOptions::default(),
+    )?;
+    let buffer = m.data_type(global)?.unwrap();
+    let storage = m.require(buffer)?.required_operand(0)?;
+    assert_eq!(m.require(storage)?.op(), IrOp::StructType);
+    assert_eq!(m.require(append)?.required_operand(0)?, global);
+    let packed = m.require(append)?.required_operand(1)?;
+    assert_eq!(m.data_type(packed)?, Some(storage));
+    let addr = m.require(packed)?.required_operand(0)?;
+    assert!(m.children(block)?.any(|id| {
+        let node = m.inst(id).unwrap();
+        node.op() == IrOp::Call && node.operand(1) == Some(addr) && node.operand(2) == Some(param)
+    }));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_buffer_element_lowering() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        compiler_options::{
+            CompilerOptionName as Name, CompilerOptionSet, MATRIX_LAYOUT_COLUMN_MAJOR,
+            MATRIX_LAYOUT_ROW_MAJOR,
+        },
+        ir::IrBuilder,
+        ir_layout::LayoutTarget,
+        ir_lower_buffer_element_type::{
+            BufferElementTypeLoweringOptions, BufferElementTypeLoweringPolicyKind as P,
+            BufferTarget, get_type_layout_rule_name_for_buffer,
+            lower_buffer_element_type_to_storage_type,
+        },
+        type_system_shared::{AccessQualifier, AddressSpace},
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for policy in [
+        P::Default,
+        P::KhronosTarget,
+        P::MetalParameterBlock,
+        P::MetalPointerLowering,
+        P::WGSL,
+        P::LLVM,
+        P::Metal,
+    ] {
+        for mode in 0..52 {
+            writeln!(output, "case {} {mode}", policy as i32).unwrap();
+            let format = if matches!(mode, 46 | 47) {
+                t::OBJECT_CODE
+            } else {
+                match policy {
+                    P::Default => t::HLSL,
+                    P::KhronosTarget => {
+                        if mode == 38 {
+                            t::GLSL
+                        } else {
+                            t::SPIRV
+                        }
+                    }
+                    P::WGSL => t::WGSL,
+                    P::LLVM => t::HOST_LLVM_IR,
+                    _ => t::METAL,
+                }
+            };
+            let mut options = CompilerOptionSet::default();
+            match mode {
+                46 | 47 => {
+                    options.set(
+                        Name::EmitCPUMethod,
+                        if mode == 46 {
+                            crate::compiler_options::EMIT_CPU_VIA_LLVM
+                        } else {
+                            crate::compiler_options::EMIT_CPU_VIA_CPP
+                        },
+                    );
+                    options.set(Name::EmitCPUViaLLVM, mode == 47);
+                }
+                29 => options.set(Name::ForceDXLayout, true),
+                30 => options.set(Name::GLSLForceScalarLayout, true),
+                31 => options.set(Name::ForceCLayout, true),
+                _ => (),
+            }
+            let target = BufferTarget {
+                layout: LayoutTarget::new(format, &options),
+                options: &options,
+            };
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let u = b.get_type(IrOp::UIntType, &[])?;
+            let f = b.get_type(IrOp::FloatType, &[])?;
+            let flag = b.get_type(IrOp::BoolType, &[])?;
+            let v = b.get_type(IrOp::VoidType, &[])?;
+            let zero = b.get_default_int_value(0)?;
+            let one = b.get_default_int_value(1)?;
+            let two = b.get_default_int_value(2)?;
+            let three = b.get_default_int_value(3)?;
+            let col = !matches!(mode, 6 | 14 | 16 | 22);
+            let major = b.get_default_int_value(i64::from(if col {
+                MATRIX_LAYOUT_COLUMN_MAJOR
+            } else {
+                MATRIX_LAYOUT_ROW_MAJOR
+            }))?;
+            let matrix = b.get_type(
+                IrOp::MatrixType,
+                &[
+                    if matches!(mode, 8 | 17 | 34) { flag } else { f },
+                    three,
+                    two,
+                    major,
+                ]
+                .map(Some),
+            )?;
+            let vector = b.get_vector_type(f, 3)?;
+            let mut key = None;
+            let element = match mode {
+                39 | 50 => {
+                    let record = b.create_struct_type()?;
+                    let first = b.create_struct_key()?;
+                    b.create_struct_field(Some(record), first, matrix)?;
+                    let last = b.create_struct_key()?;
+                    key = Some(last);
+                    let tail = b.get_array_type_base(IrOp::UnsizedArrayType, f, None, None)?;
+                    b.create_struct_field(Some(record), last, tail)?;
+                    record
+                }
+                40..=42 => {
+                    let vector = b.get_vector_type(f, if mode == 40 { 2 } else { 4 })?;
+                    b.get_array_type(vector, Some(three), None)?
+                }
+                43 | 44 => {
+                    let n = b.get_default_int_value(if mode == 43 { 32 } else { 33 })?;
+                    b.get_array_type(f, Some(n), None)?
+                }
+                0 | 45 => u,
+                1 | 32 => flag,
+                2 => vector,
+                3 | 12 => b.get_array_type(f, Some(three), None)?,
+                4 | 13 => b.get_array_type(matrix, Some(two), None)?,
+                5 => {
+                    let n = b.get_default_int_value(33)?;
+                    b.get_array_type(flag, Some(n), None)?
+                }
+                9..=11 | 18..=20 | 23..=31 | 33 | 35..=38 | 48 | 49 | 51 => {
+                    let record = b.create_struct_type()?;
+                    b.add_name_hint_decoration(record, b"Record")?;
+                    let first = b.create_struct_key()?;
+                    key = Some(first);
+                    b.add_name_hint_decoration(first, b"first")?;
+                    let first_ty = match mode {
+                        51 => b.get_attributed_type(v, &[])?,
+                        49 => b.get_type(IrOp::PtrType, &[None])?,
+                        48 => v,
+                        10 => vector,
+                        24 => b.get_type(IrOp::SamplerStateType, &[])?,
+                        25 | 26 => b.get_type(IrOp::PtrType, &[Some(u)])?,
+                        27 => {
+                            let ptr = b.get_type(IrOp::PtrType, &[Some(u)])?;
+                            b.get_type(IrOp::PtrType, &[Some(ptr)])?
+                        }
+                        _ => flag,
+                    };
+                    b.create_struct_field(Some(record), first, first_ty)?;
+                    let second = b.create_struct_key()?;
+                    let second_ty = match mode {
+                        11 => b.get_array_type(f, Some(two), None)?,
+                        33 => b.get_vector_type(flag, 3)?,
+                        _ => matrix,
+                    };
+                    b.create_struct_field(Some(record), second, second_ty)?;
+                    if mode == 28 {
+                        b.add_decoration(record, IrOp::PhysicalTypeDecoration, &[])?;
+                    }
+                    record
+                }
+                _ => matrix,
+            };
+            let layout = b.get_type(
+                match mode {
+                    20 => IrOp::Std140BufferLayoutType,
+                    23 => IrOp::DefaultPushConstantBufferLayoutType,
+                    33 => IrOp::CBufferLayoutType,
+                    37 => IrOp::ScalarBufferLayoutType,
+                    _ => IrOp::DefaultBufferLayoutType,
+                },
+                &[],
+            )?;
+            let ptr = matches!(mode, 21 | 22 | 26 | 27 | 34 | 39 | 50);
+            let uniform = matches!(mode, 3 | 11 | 23 | 24 | 29 | 31 | 40..=44 | 49);
+            let ssbo = mode == 30;
+            let space = match mode {
+                21 => AddressSpace::Input,
+                22 => AddressSpace::Output,
+                _ => AddressSpace::UserPointer,
+            };
+            let buffer = if ptr {
+                b.get_pointer_type(
+                    IrOp::PtrType,
+                    element,
+                    AccessQualifier::ReadWrite,
+                    space,
+                    Some(layout),
+                )?
+            } else {
+                b.get_type(
+                    if ssbo {
+                        IrOp::GLSLShaderStorageBufferType
+                    } else if mode == 24 {
+                        IrOp::ParameterBlockType
+                    } else if uniform {
+                        IrOp::ConstantBufferType
+                    } else {
+                        IrOp::HLSLRWStructuredBufferType
+                    },
+                    &[element, layout].map(Some),
+                )?
+            };
+            writeln!(
+                output,
+                "{}",
+                get_type_layout_rule_name_for_buffer(b.module(), target, buffer)? as i32
+            )
+            .unwrap();
+            let global = b.create_global_param(Some(buffer))?;
+            b.add_name_hint_decoration(global, b"input")?;
+            let helper = if matches!(mode, 35 | 36) {
+                let param_type = if mode == 35 { buffer } else { element };
+                let helper = b.create_func()?;
+                let sig = b.get_func_type(v, &[param_type], None)?;
+                b.set_full_type(helper, sig)?;
+                let name = b.get_string_value(b"helper")?;
+                b.add_decoration(helper, IrOp::ExportDecoration, &[Some(name)])?;
+                b.set_insert_location(InsertLocation::AtEnd(helper));
+                b.emit_block()?;
+                let p = b.emit_param(Some(param_type))?;
+                if mode == 35 {
+                    b.emit_rw_structured_buffer_get_element_ptr(p, one)?;
+                } else {
+                    b.emit_field_extract(p, key.unwrap())?;
+                }
+                b.emit_return()?;
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                Some(helper)
+            } else {
+                None
+            };
+            let func = b.create_func()?;
+            let sig = b.get_func_type(v, &[], None)?;
+            b.set_full_type(func, sig)?;
+            b.add_name_hint_decoration(func, b"main")?;
+            b.set_insert_location(InsertLocation::AtEnd(func));
+            b.emit_block()?;
+            if mode == 45 {
+                let ptr = b.get_type(IrOp::PtrType, &[None])?;
+                b.emit_rw_structured_buffer_get_element_ptr_as(ptr, global, one)?;
+            } else if mode == 35 {
+                for _ in 0..2 {
+                    b.emit_call(Some(v), helper.unwrap(), &[Some(global)])?;
+                }
+            } else if matches!(mode, 0 | 1 | 4 | 5 | 9 | 19 | 32 | 36) {
+                let align = b.get_default_int_value(8)?;
+                let attr = b.get_attr(IrOp::AlignedAttr, &[Some(align)])?;
+                let args = [global, zero, attr].map(Some);
+                let val = b.emit_inst(
+                    if mode == 19 {
+                        IrOp::StructuredBufferLoad
+                    } else {
+                        IrOp::RWStructuredBufferLoad
+                    },
+                    Some(element),
+                    &args[..if mode == 32 { 3 } else { 2 }],
+                )?;
+                if mode == 36 {
+                    b.emit_call(Some(v), helper.unwrap(), &[Some(val)])?;
+                } else if mode == 19 {
+                    b.emit_field_extract(val, key.unwrap())?;
+                } else {
+                    let store = [global, one, val, attr].map(Some);
+                    b.emit_inst(
+                        IrOp::RWStructuredBufferStore,
+                        Some(v),
+                        &store[..if mode == 32 { 4 } else { 3 }],
+                    )?;
+                }
+            } else if !ssbo {
+                let mut addr = global;
+                if !ptr && !uniform {
+                    addr = b.emit_rw_structured_buffer_get_element_ptr(global, one)?;
+                }
+                if matches!(mode, 39 | 50) {
+                    addr = b.emit_field_address(addr, key.unwrap())?;
+                }
+                if mode == 50 {
+                    addr = b.emit_element_address(addr, None)?;
+                }
+                if matches!(mode, 12..=17 | 34 | 39 | 40 | 42) {
+                    addr = b.emit_element_address(addr, one)?;
+                }
+                if matches!(mode, 16 | 17 | 34) {
+                    addr = b.emit_element_address(addr, zero)?;
+                }
+                if matches!(mode, 18 | 24..=27) {
+                    addr = b.emit_field_address(addr, key.unwrap())?;
+                }
+                let value = b.emit_load(addr)?;
+                if !uniform && mode != 21 {
+                    b.emit_store(addr, value)?;
+                }
+            }
+            b.emit_return()?;
+            lower_buffer_element_type_to_storage_type(
+                &mut m,
+                target,
+                BufferElementTypeLoweringOptions {
+                    lowering_policy_kind: policy,
+                },
+            )
+            .unwrap_or_else(|e| panic!("policy {policy:?} mode {mode} {e:?}"));
+            for inst in m.children(root)? {
+                if matches!(
+                    m.require(inst)?.op(),
+                    IrOp::Func | IrOp::GlobalParam | IrOp::StructType
+                ) {
+                    show_function(&m, inst, &sources, &mut output);
+                }
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-buffer-elements")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

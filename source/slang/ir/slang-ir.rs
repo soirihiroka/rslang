@@ -7594,9 +7594,13 @@ impl IrBuilder<'_> {
         self.emit_inst(IrOp::UpdateElement, ty, &args)
     }
 
-    pub fn emit_get_offset_ptr(&mut self, base: InstId, offset: InstId) -> Result<InstId, IrError> {
+    pub fn emit_get_offset_ptr(
+        &mut self,
+        base: InstId,
+        offset: impl Into<Option<InstId>>,
+    ) -> Result<InstId, IrError> {
         let ty = self.module.data_type(base)?;
-        self.emit_inst(IrOp::GetOffsetPtr, ty, &[Some(base), Some(offset)])
+        self.emit_inst(IrOp::GetOffsetPtr, ty, &[Some(base), offset.into()])
     }
 
     pub fn emit_get_address(
