@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-loop-unroll.h"
 #include "slang/ir-passes/slang-ir-ssa-simplification.h"
 #include "slang/ir-passes/slang-ir-peephole.h"
 #include "slang/ir-passes/slang-ir-sccp.h"
@@ -11030,6 +11031,139 @@ static int exerciseSimplification()
     return 0;
 }
 
+static int exerciseLoopUnroll()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("unroll.slang"),
+        String("for\n"));
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    for (int mode = 0; mode < 23; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        IRInst* zero = b.getIntValue(0);
+        IRInst* one = b.getIntValue(1);
+        IRInst* two = b.getIntValue(2);
+        IRType* param = i;
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(1, &param, i));
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        IRInst* input = b.emitParam(i);
+        auto header = b.emitBlock();
+        auto body = b.emitBlock();
+        auto cont = mode >= 11 && mode <= 13 ? b.emitBlock() : header;
+        auto end = b.emitBlock();
+        b.setInsertInto(entry);
+        auto loop = b.emitLoop(header, end, cont, 1, &zero);
+        loop->sourceLoc = loc;
+        if (mode == 17)
+            b.addDecoration(loop, kIROp_ForceUnrollDecoration, input);
+        else if (mode != 0 && mode != 14)
+            b.addLoopForceUnrollDecoration(
+                loop,
+                mode == 3    ? 0
+                : mode == 4  ? 1
+                : mode == 5  ? -1
+                : mode == 18 ? 10000
+                             : 2);
+        if (cont != header)
+            b.addLoopMaxItersDecoration(loop, two);
+        b.setInsertInto(header);
+        IRInst* p = b.emitParam(i);
+        if (mode == 8)
+            b.addNameHintDecoration(p, toSlice("counter"));
+        IRInst* vector = nullptr;
+        if (mode >= 21)
+        {
+            IRInst* typeArgs[] = {i, two};
+            auto coop = b.getType(kIROp_CoopVectorType, 2, typeArgs);
+            IRInst* elements[] = {one, two};
+            auto pack = b.emitMakeValuePack(2, elements);
+            vector = b.emitIntrinsicInst(coop, kIROp_MakeCoopVectorFromValuePack, 1, &pack);
+            if (vector->getParent() != header)
+                return 2;
+        }
+        IRInst* bound = mode == 2 || mode == 20 ? zero : mode == 6 || mode == 15 ? input : two;
+        auto value = mode == 19 ? b.emitAdd(i, p, input) : p;
+        if (mode == 9)
+        {
+            IRInst* cases[] = {zero, body, one, body, two, end};
+            b.emitSwitch(p, end, end, 6, cases);
+        }
+        else
+            b.emitIfElse(
+                mode == 22 ? b.getBoolValue(false) : b.emitLess(p, bound),
+                body,
+                end,
+                body);
+        b.setInsertInto(body);
+        IRInst* address = mode == 20 ? b.emitVar(i) : mode == 22 ? vector : nullptr;
+        if (mode == 16)
+        {
+            auto inner = b.emitBlock();
+            auto again = b.emitBlock();
+            auto done = b.emitBlock();
+            b.setInsertInto(body);
+            auto nested = b.emitLoop(inner, done, inner, 1, &zero);
+            b.addLoopForceUnrollDecoration(nested, 2);
+            b.setInsertInto(inner);
+            auto j = b.emitParam(i);
+            b.emitIfElse(b.emitLess(j, p), again, done, again);
+            b.setInsertInto(again);
+            auto step = b.emitAdd(i, j, one);
+            b.emitBranch(inner, 1, &step);
+            b.setInsertInto(done);
+        }
+        if (mode == 12 || mode == 13)
+        {
+            b.emitBranch(cont);
+            b.setInsertInto(cont);
+        }
+        auto next = b.emitAdd(i, p, one);
+        b.emitBranch(header, 1, &next);
+        if (mode == 11)
+        {
+            b.setInsertInto(cont);
+            address = b.emitVar(i);
+            b.emitUnreachable();
+        }
+        b.setInsertInto(end);
+        auto checkpoint = address ? b.emitReportCheckpointStore(i, f, address) : nullptr;
+        b.emitReturn(mode == 7 ? input : mode == 8 ? b.emitAdd(i, p, p) : value);
+        DiagnosticSink sink(&sources, nullptr);
+        bool changed = mode == 14;
+        bool ok = true;
+        auto calls = profileCalls("unrollLoopsInModule");
+        if (mode == 10 || mode == 11)
+            eliminateContinueBlocks(m, (IRLoop*)loop);
+        else if (mode == 12)
+            eliminateContinueBlocksInFunc(m, f);
+        else if (mode % 2 == 0)
+            ok = unrollLoopsInModule(m, nullptr, &sink, mode == 18 ? nullptr : &changed);
+        else
+            ok = unrollLoopsInFunc(nullptr, m, f, mode == 15 ? nullptr : &sink, &changed);
+        std::cout << "case " << mode << " " << ok << " " << changed << " " << sink.getErrorCount()
+                  << " " << (profileCalls("unrollLoopsInModule") - calls) << "\n";
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        if (checkpoint)
+        {
+            auto observed = checkpoint->getOperand(2);
+            std::cout << (observed == address) << (!observed->getParent())
+                      << (!observed->getFullType()) << "\n";
+        }
+        else
+            showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -11130,6 +11264,8 @@ int main(int argc, char** argv)
         return exercisePeephole();
     if (argc == 2 && std::strcmp(argv[1], "ir-simplification") == 0)
         return exerciseSimplification();
+    if (argc == 2 && std::strcmp(argv[1], "ir-loop-unroll") == 0)
+        return exerciseLoopUnroll();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

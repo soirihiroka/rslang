@@ -981,7 +981,8 @@ fn type_predicate(b: &mut IrBuilder<'_>, id: InstId) -> Fold {
     b.get_bool_value(test).map(Some)
 }
 
-struct Context {
+struct Context<'a> {
+    deferred: Option<&'a mut Vec<InstId>>,
     target: Option<PeepholeTarget>,
     fast_analysis: bool,
     fast_math: bool,
@@ -991,10 +992,11 @@ struct Context {
     changed: bool,
 }
 
-impl Context {
+impl Context<'_> {
     fn new(target: Option<PeepholeTarget>) -> Self {
         Self {
             target,
+            deferred: None,
             fast_analysis: true,
             fast_math: false,
             remove: true,
@@ -1251,7 +1253,11 @@ impl Context {
                 IrOp::MakeCoopVectorFromValuePack | IrOp::LookupWitnessMethod
             );
             if op != IrOp::Param && (force || self.remove) {
-                b.retire_siblings(&[id])?;
+                if let Some(deferred) = self.deferred.as_deref_mut() {
+                    b.detach_mapped_subtree(id, deferred)?;
+                } else {
+                    b.retire_siblings(&[id])?;
+                }
             }
             // Neither of these rewrites requests another traversal upstream.
             self.changed |= !scalar && op != IrOp::MakeCoopVectorFromValuePack;
@@ -1339,13 +1345,21 @@ pub fn try_replace_inst_uses_with_simplified_value(
     target: Option<PeepholeTarget>,
     inst: InstId,
 ) -> Result<bool, IrError> {
-    IrBuilder::new(module).transact(|b| {
-        if fold_in_builder(b, target.map(|t| t.layout), inst)? != inst {
-            return Ok(true);
-        }
-        let mut context = Context::new(target);
-        context.remove = false;
-        context.process(b, inst)?;
-        Ok(context.changed)
-    })
+    IrBuilder::new(module).transact(|b| simplify_uses_in_builder(b, target, inst, None))
+}
+
+pub(crate) fn simplify_uses_in_builder(
+    b: &mut IrBuilder<'_>,
+    target: Option<PeepholeTarget>,
+    inst: InstId,
+    deferred: Option<&mut Vec<InstId>>,
+) -> Result<bool, IrError> {
+    if fold_in_builder(b, target.map(|t| t.layout), inst)? != inst {
+        return Ok(true);
+    }
+    let mut context = Context::new(target);
+    context.remove = false;
+    context.deferred = deferred;
+    context.process(b, inst)?;
+    Ok(context.changed)
 }

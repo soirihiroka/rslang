@@ -1833,21 +1833,7 @@ impl IrModule {
             disjoint.push(id);
         }
         self.with_graph_undo(|module, undo| {
-            module.detach_forest(&disjoint, undo, Some(&mut Vec::new()))
-        })
-    }
-
-    pub(crate) fn move_insts(
-        &mut self,
-        moves: impl IntoIterator<Item = (InstId, InsertLocation)>,
-    ) -> Result<(), IrError> {
-        self.with_graph_undo(|module, undo| {
-            for (id, location) in moves {
-                let previous = module.require(id)?.insertion_location();
-                module.insert(id, location)?;
-                undo.push(GraphUndo::Placement(id, previous));
-            }
-            Ok(())
+            module.detach_forest(&disjoint, undo, Some(&mut Vec::new()), false)
         })
     }
 
@@ -1870,7 +1856,7 @@ impl IrModule {
         roots: &[InstId],
         undo: &mut Vec<GraphUndo>,
     ) -> Result<(), IrError> {
-        self.detach_forest(roots, undo, None)
+        self.detach_forest(roots, undo, None, false)
     }
 
     fn detach_forest(
@@ -1878,6 +1864,7 @@ impl IrModule {
         roots: &[InstId],
         undo: &mut Vec<GraphUndo>,
         mut deferred: Option<&mut Vec<InstId>>,
+        preserve_ids: bool,
     ) -> Result<(), IrError> {
         if self.root.is_some_and(|root| roots.contains(&root)) {
             return Err(IrError::InvalidModuleRoot);
@@ -1952,7 +1939,7 @@ impl IrModule {
             // A different dead block can still refer to an instruction in this block.
             // Keep its slot addressable until the sweep releases the remaining edges.
             if let Some(pending) = &mut deferred
-                && self.require(inst)?.first_use.is_some()
+                && (preserve_ids || self.require(inst)?.first_use.is_some())
             {
                 pending.push(inst);
                 continue;
@@ -5839,7 +5826,17 @@ impl IrBuilder<'_> {
         deferred: &mut Vec<InstId>,
     ) -> Result<(), IrError> {
         self.module
-            .detach_forest(&[id], &mut self.undo, Some(deferred))
+            .detach_forest(&[id], &mut self.undo, Some(deferred), false)
+    }
+
+    // A clone map can redirect uses to a detached copy after folding.
+    pub(crate) fn detach_mapped_subtree(
+        &mut self,
+        id: InstId,
+        deferred: &mut Vec<InstId>,
+    ) -> Result<(), IrError> {
+        self.module
+            .detach_forest(&[id], &mut self.undo, Some(deferred), true)
     }
 
     // A surviving edge can still reference a detached node in the native arena.

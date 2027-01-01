@@ -1974,12 +1974,17 @@ pub fn emit_loop_blocks(
 }
 
 pub fn sort_blocks_in_func(module: &mut IrModule, function: InstId) -> Result<(), IrError> {
-    let order = get_reverse_mirrored_postorder(module, function)?;
-    module.move_insts(
-        order
-            .into_iter()
-            .map(|id| (id, InsertLocation::AtEnd(function))),
-    )
+    IrBuilder::new(module).transact(|b| sort_blocks_in_builder(b, function))
+}
+
+pub(crate) fn sort_blocks_in_builder(
+    b: &mut IrBuilder<'_>,
+    function: InstId,
+) -> Result<(), IrError> {
+    for id in get_reverse_mirrored_postorder(b.module(), function)? {
+        b.insert_with_undo(id, InsertLocation::AtEnd(function))?;
+    }
+    Ok(())
 }
 
 pub fn remove_linkage_decorations(
@@ -2359,6 +2364,15 @@ pub(crate) fn initialize_scratch_data_in(
 }
 
 pub fn move_params(module: &mut IrModule, dest: InstId, src: InstId) -> Result<(), IrError> {
+    IrBuilder::new(module).transact(|b| move_params_in_builder(b, dest, src))
+}
+
+pub(crate) fn move_params_in_builder(
+    b: &mut IrBuilder<'_>,
+    dest: InstId,
+    src: InstId,
+) -> Result<(), IrError> {
+    let module = b.module();
     if dest == src {
         return Ok(());
     }
@@ -2375,11 +2389,10 @@ pub fn move_params(module: &mut IrModule, dest: InstId, src: InstId) -> Result<(
         }
         to_move.push(id);
     }
-    module.move_insts(
-        to_move
-            .into_iter()
-            .map(|id| (id, InsertLocation::AtEnd(dest))),
-    )
+    for id in to_move {
+        b.insert_with_undo(id, InsertLocation::AtEnd(dest))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]

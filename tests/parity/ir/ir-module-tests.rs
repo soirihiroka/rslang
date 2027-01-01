@@ -16774,3 +16774,216 @@ fn native_and_rust_match_ssa_simplification() -> Result<(), crate::ir::IrDiagnos
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_loop_unrolling() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{diagnostic_sink::DiagnosticSink, ir::IrBuilder, ir_loop_unroll::*};
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources
+        .create_source_file_with_string(PathInfo::from_string(b"unroll.slang".to_vec()), b"for\n");
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    for mode in 0..23 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let input = b.emit_param(Some(i))?;
+        let header = b.emit_block()?;
+        let body = b.emit_block()?;
+        let cont = if (11..=13).contains(&mode) {
+            b.emit_block()?
+        } else {
+            header
+        };
+        let end = b.emit_block()?;
+        b.set_insert_location(InsertLocation::AtEnd(entry));
+        let loop_inst = b.emit_loop(header, end, cont, &[Some(zero)])?;
+        b.set_inst_source_loc(loop_inst, loc)?;
+        if !matches!(mode, 0 | 14) {
+            let n = match mode {
+                3 => zero,
+                4 => one,
+                5 => b.get_default_int_value(-1)?,
+                17 => input,
+                18 => b.get_default_int_value(10000)?,
+                _ => two,
+            };
+            b.add_decoration(loop_inst, IrOp::ForceUnrollDecoration, &[Some(n)])?;
+        }
+        if cont != header {
+            b.add_decoration(loop_inst, IrOp::LoopMaxItersDecoration, &[Some(two)])?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(header));
+        let p = b.emit_param(Some(i))?;
+        if mode == 8 {
+            b.add_name_hint_decoration(p, b"counter")?;
+        }
+        let vector = if mode >= 21 {
+            let coop = b.get_type(IrOp::CoopVectorType, &[Some(i), Some(two)])?;
+            let pack = b.emit_make_value_pack_inferred(&[one, two])?;
+            let id = b.emit_inst(IrOp::MakeCoopVectorFromValuePack, Some(coop), &[Some(pack)])?;
+            assert_eq!(b.module().require(id)?.parent(), Some(header));
+            Some(id)
+        } else {
+            None
+        };
+        let bound = match mode {
+            2 | 20 => zero,
+            6 | 15 => input,
+            _ => two,
+        };
+        let value = if mode == 19 {
+            b.emit_add(i, p, input)?
+        } else {
+            p
+        };
+        if mode == 9 {
+            b.emit_switch(
+                p,
+                end,
+                end,
+                &[
+                    Some(zero),
+                    Some(body),
+                    Some(one),
+                    Some(body),
+                    Some(two),
+                    Some(end),
+                ],
+            )?;
+        } else {
+            let cond = if mode == 22 {
+                b.get_bool_value(false)?
+            } else {
+                b.emit_less(p, bound)?
+            };
+            b.emit_if_else(cond, body, end, body)?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(body));
+        let mut address = if mode == 20 {
+            Some(b.emit_var(i, None)?)
+        } else if mode == 22 {
+            vector
+        } else {
+            None
+        };
+        if mode == 16 {
+            // The inner bound becomes constant only after specializing the outer iteration.
+            let inner = b.emit_block()?;
+            let again = b.emit_block()?;
+            let done = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            let nested = b.emit_loop(inner, done, inner, &[Some(zero)])?;
+            b.add_decoration(nested, IrOp::ForceUnrollDecoration, &[Some(two)])?;
+            b.set_insert_location(InsertLocation::AtEnd(inner));
+            let j = b.emit_param(Some(i))?;
+            let cond = b.emit_less(j, p)?;
+            b.emit_if_else(cond, again, done, again)?;
+            b.set_insert_location(InsertLocation::AtEnd(again));
+            let step = b.emit_add(i, j, one)?;
+            b.emit_branch(inner, &[Some(step)])?;
+            b.set_insert_location(InsertLocation::AtEnd(done));
+        }
+        if matches!(mode, 12 | 13) {
+            b.emit_branch(cont, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(cont));
+        }
+        let next = b.emit_add(i, p, one)?;
+        b.emit_branch(header, &[Some(next)])?;
+        if mode == 11 {
+            b.set_insert_location(InsertLocation::AtEnd(cont));
+            address = Some(b.emit_var(i, None)?);
+            b.emit_unreachable()?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(end));
+        let observer = if let Some(address) = address {
+            Some((b.emit_report_checkpoint_store(i, f, address)?, address))
+        } else {
+            None
+        };
+        let result = match mode {
+            7 => input,
+            8 => b.emit_add(i, p, p)?,
+            _ => value,
+        };
+        b.emit_return_value(Some(result))?;
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let mut changed = mode == 14;
+        let calls = profile_calls(c"unrollLoopsInModule");
+        let ok = match mode {
+            10 | 11 => {
+                eliminate_continue_blocks(&mut m, loop_inst)?;
+                true
+            }
+            12 => {
+                eliminate_continue_blocks_in_func(&mut m, f)?;
+                true
+            }
+            _ if mode % 2 == 0 => unroll_loops_in_module(
+                &mut m,
+                None,
+                Some(&mut sink),
+                (mode != 18).then_some(&mut changed),
+            )?,
+            _ => unroll_loops_in_func(
+                &mut m,
+                None,
+                f,
+                (mode != 15).then_some(&mut sink),
+                Some(&mut changed),
+            )?,
+        };
+        writeln!(
+            output,
+            "case {mode} {} {} {} {}",
+            u8::from(ok),
+            u8::from(changed),
+            sink.error_count(),
+            profile_calls(c"unrollLoopsInModule") - calls
+        )
+        .unwrap();
+        output.extend_from_slice(sink.output());
+        if let Some((checkpoint, address)) = observer {
+            let observed = m.require(checkpoint)?.required_operand(2)?;
+            writeln!(
+                output,
+                "{}{}{}",
+                u8::from(observed == address),
+                u8::from(m.require(observed)?.parent().is_none()),
+                u8::from(m.require(observed)?.full_type().is_none())
+            )
+            .unwrap();
+        } else {
+            show_function(&m, f, &sources, &mut output);
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-loop-unroll")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
