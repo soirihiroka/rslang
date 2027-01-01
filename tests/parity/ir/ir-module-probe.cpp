@@ -1,7 +1,9 @@
 // Exercises pinned Slang module serialization at 3024065830519bee5e45a13599ee5a6051edd90b.
 #include "compiler-core/slang-diagnostic-sink.h"
 #include "core/slang-blob.h"
+#include "core/slang-render-api-util.h"
 #include "core/slang-riff.h"
+#include "core/slang-test-tool-util.h"
 #include "core/slang-writer.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
 #include "slang/ir-passes/slang-ir-call-graph.h"
@@ -4630,8 +4632,99 @@ static int exerciseResources()
     return 0;
 }
 
+static int exerciseTestTools(int argc, char** argv)
+{
+    using Tool = TestToolUtil;
+    using Api = RenderApiUtil;
+    auto* exe = argv[2];
+    for (auto fn : {Tool::getExeDirectoryPath, Tool::getDllDirectoryPath, Tool::getRootPath})
+    {
+        String path;
+        auto status = fn(exe, path);
+        std::cout << status << '\t' << path.getBuffer() << '\n';
+    }
+    RefPtr<Session> session = new Session();
+    session->init();
+    std::cout << Tool::setSessionDefaultPreludeFromExePath(exe, session.Ptr()) << '\n';
+    for (auto language : {SLANG_SOURCE_LANGUAGE_CPP, SLANG_SOURCE_LANGUAGE_CUDA})
+    {
+        ComPtr<ISlangBlob> prelude;
+        session->getLanguagePrelude(language, prelude.writeRef());
+        std::cout << int(language) << '\t';
+        std::cout.write(
+            static_cast<const char*>(prelude->getBufferPointer()),
+            prelude->getBufferSize());
+    }
+    SlangResult results[] = {
+        SLANG_OK,
+        SLANG_E_ABORT,
+        SLANG_E_INTERNAL_FAIL,
+        SLANG_FAIL,
+        SLANG_E_NOT_AVAILABLE,
+        SLANG_E_NOT_IMPLEMENTED,
+        1};
+    for (auto status : results)
+        std::cout << int(Tool::getReturnCode(status));
+    for (int i = 0; i <= 5; ++i)
+        std::cout << Tool::isDone(Tool::getReturnCodeFromInt(i));
+    std::cout << '\n' << Api::getAvailableApis() << '\n';
+    for (int i = -1; i <= int(RenderApiType::CountOf); ++i)
+    {
+        auto type = RenderApiType(i);
+        auto name = Api::getApiName(type);
+        std::cout << i << '\t' << Api::calcHasApi(type) << '\t';
+        if (name.getLength())
+            std::cout.write(name.begin(), name.getLength());
+        if (i >= 0 && i < int(RenderApiType::CountOf))
+        {
+            auto& info = Api::getInfo(type);
+            std::cout << '\t' << info.names << '\t' << info.languageNames;
+        }
+        std::cout << '\n';
+    }
+    const char embedded[] = "file.slang\0junk";
+    const char embeddedStem[] = "file.slang.6\0junk";
+    String prefix(embedded, embedded + sizeof(embedded) - 1);
+    String stemWithTail(embeddedStem, embeddedStem + sizeof(embeddedStem) - 1);
+    std::cout << Tool::entryMatchesSubtest(prefix, "file.slang", "file.slang", 0)
+              << Tool::entryMatchesSubtest("file.slang.6", "file.slang", stemWithTail, 6)
+              << Tool::entryMatchesSubtest(String(), String(), String(), 0)
+              << Tool::getSubtestIndex("file.slangabcde.6", prefix) << '\n';
+    String file("tests/compute/foo.slang");
+    for (int i = 3; i < argc; ++i)
+    {
+        UnownedStringSlice name(argv[i]);
+        RenderApiFlags direct = 123, flags = 123;
+        auto directStatus = Api::findApiFlagsByName(name, &direct);
+        auto status = Api::parseApiFlags(name, 0x10000011, &flags);
+        std::cout << int(Api::findApiTypeByName(name)) << '\t' << int(Api::findRenderApiType(name))
+                  << '\t' << int(Api::findImplicitLanguageRenderApiType(name)) << '\t'
+                  << directStatus << '\t' << direct << '\t' << status << '\t' << flags << '\t';
+        const char* options[] = {"tool", argv[i]};
+        std::cout << Tool::hasDeferredCoreModule(2, options) << '\t';
+        String entry(argv[i]);
+        std::cout << Tool::getSubtestIndex(entry, file) << '\t';
+        List<String> none, select;
+        select.add(entry);
+        for (int index : {0, 6, 60})
+        {
+            StringBuilder stem;
+            stem << file;
+            if (index)
+                stem << "." << index;
+            std::cout << Tool::entryMatchesSubtest(entry, file, stem, index)
+                      << Tool::isSubtestExcluded(select, none, file, stem, index)
+                      << Tool::isSubtestExcluded(none, select, file, stem, index);
+        }
+        std::cout << '\n';
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
+        return exerciseTestTools(argc, argv);
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

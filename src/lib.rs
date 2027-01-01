@@ -327,6 +327,9 @@ pub mod rich_diagnostics;
 #[path = "../source/compiler-core/slang-rich-diagnostics-render.rs"]
 pub mod rich_diagnostics_render;
 
+#[path = "../source/core/slang-render-api-util.rs"]
+pub mod render_api_util;
+
 #[path = "../source/core/slang-riff.rs"]
 pub mod riff;
 
@@ -401,6 +404,9 @@ pub mod string_slice_pool;
 
 #[path = "../source/core/slang-string-util.rs"]
 pub mod string_util;
+
+#[path = "../source/core/slang-test-tool-util.rs"]
+pub mod test_tool_util;
 
 #[path = "../source/core/slang-text-io.rs"]
 pub mod text_io;

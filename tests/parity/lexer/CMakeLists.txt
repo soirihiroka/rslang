@@ -54,6 +54,8 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-escape.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string-util.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-subtest-matching.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-test-tool-util.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-token-reader.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-unclosable-shared-library.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-vtable-stability.cpp
