@@ -184,11 +184,14 @@ void printOperations(const CapabilitySet& left, const CapabilitySet& right)
 } // namespace
 
 int printCompilerOptionCases();
+int printEmissionCases();
 
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string_view(argv[1]) == "compiler-options")
         return printCompilerOptionCases();
+    if (argc == 2 && std::string_view(argv[1]) == "emission")
+        return printEmissionCases();
     for (char command; std::cin >> command;)
     {
         if (command == 'T')

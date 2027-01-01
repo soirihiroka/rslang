@@ -162,6 +162,10 @@ target_link_libraries(
 add_executable(
     rslang-capability-probe
     capabilities.cpp
+    emission.cpp
+    ${slang_SOURCE_DIR}/source/slang/emission/slang-emit-precedence.cpp
+    ${slang_SOURCE_DIR}/source/slang/emission/slang-extension-tracker.cpp
+    ${slang_SOURCE_DIR}/source/slang/emission/slang-emit-metal-prelude.cpp
     compiler-options.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-compiler-options.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-diagnostics.cpp
