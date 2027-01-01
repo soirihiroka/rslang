@@ -39,6 +39,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-allocator.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-artifact-desc.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-artifact-diagnostics.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-builtin-module-cache.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-byte-encode.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-command-line-args.cpp
@@ -192,6 +193,7 @@ add_library(
     com-allocators.cpp
     com-archive-file-system.cpp
     com-artifact.cpp
+    com-artifact-associated.cpp
     com-blob.cpp
     com-compression.cpp
     com-file-system.cpp

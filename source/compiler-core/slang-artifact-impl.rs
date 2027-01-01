@@ -202,12 +202,8 @@ use crate::{
     include_system::FAIL,
 };
 
-const POST_EMIT_METADATA: SlangUuid = SlangUuid::new(
-    0x5d03bce9,
-    0xafb1,
-    0x4fc8,
-    [0xa4, 0x6f, 0x3c, 0xe0, 0x7b, 0x06, 0x1b, 0x1b],
-);
+const POST_EMIT_METADATA: SlangUuid =
+    crate::artifact_associated_impl::ArtifactPostEmitMetadataInterface::UUID;
 
 // The ABI lends an array of pointers until the next mutation of that list.
 // Callbacks use a snapshot of its owners so retaining the snapshot never
@@ -654,6 +650,7 @@ macro_rules! returned_value {
         }
     };
 }
+pub(crate) use returned_value;
 
 impl ArtifactObject {
     const VTABLE: ArtifactVTable = ArtifactVTable {

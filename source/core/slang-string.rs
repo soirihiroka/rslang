@@ -924,3 +924,128 @@ impl PartialEq<UnownedStringSlice<'_>> for ImmutableHashedString {
         self.slice == *rhs
     }
 }
+
+/// An owning Slang::String for arrays shared with native callers. C++
+/// inlines the intrusive retain/release and reads the characters at the
+/// end of StringRepresentation, including after its original owner dies.
+pub use native_string::NativeString;
+
+mod native_string {
+    use std::{
+        alloc::{Layout, alloc, dealloc, handle_alloc_error},
+        ffi::c_void,
+        ptr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    #[repr(transparent)]
+    pub struct NativeString(*mut Storage);
+
+    #[repr(C)]
+    struct Storage {
+        vtable: *const c_void,
+        refs: AtomicUsize,
+        length: isize,
+        capacity: isize,
+    }
+
+    fn layout(capacity: usize) -> Layout {
+        Layout::new::<Storage>()
+            .extend(Layout::array::<u8>(capacity + 1).unwrap())
+            .unwrap()
+            .0
+    }
+    unsafe fn free(storage: *mut Storage) {
+        unsafe { dealloc(storage.cast(), layout((*storage).capacity as usize)) };
+    }
+
+    // The last RefObject::releaseReference in a native caller dispatches
+    // through the deleting destructor. The storage itself has no members
+    // needing destruction. Only the deleting variant returns the allocation.
+    macro_rules! destructors {
+        ($abi:tt) => {
+            #[cfg(target_env = "msvc")]
+            unsafe extern $abi fn scalar_delete(storage: *mut Storage, flags: u32) -> *mut Storage {
+                if flags & 1 != 0 {
+                    unsafe { free(storage) };
+                }
+                storage
+            }
+
+            #[cfg(target_env = "msvc")]
+            fn address_point() -> *const c_void {
+                type Destructor = unsafe extern $abi fn(*mut Storage, u32) -> *mut Storage;
+                static VTABLE: [Destructor; 1] = [scalar_delete];
+                VTABLE.as_ptr().cast()
+            }
+
+            #[cfg(not(target_env = "msvc"))]
+            unsafe extern $abi fn destroy(_: *mut Storage) {}
+
+            #[cfg(not(target_env = "msvc"))]
+            unsafe extern $abi fn delete(storage: *mut Storage) {
+                unsafe { free(storage) }
+            }
+
+            #[cfg(not(target_env = "msvc"))]
+            fn address_point() -> *const c_void {
+                // Itanium offset-to-top, typeinfo, complete and deleting destructors.
+                type Destructor = unsafe extern $abi fn(*mut Storage);
+                static VTABLE: [Option<Destructor>; 4] = [None, None, Some(destroy), Some(delete)];
+                VTABLE.as_ptr().wrapping_add(2).cast()
+            }
+        };
+    }
+    #[cfg(all(windows, target_arch = "x86"))]
+    destructors!("thiscall");
+    #[cfg(not(all(windows, target_arch = "x86")))]
+    destructors!("C");
+
+    impl NativeString {
+        pub fn new(bytes: &[u8]) -> Self {
+            if bytes.is_empty() {
+                return Self(ptr::null_mut());
+            }
+            let layout = layout(bytes.len());
+            let storage = unsafe { alloc(layout) }.cast::<Storage>();
+            if storage.is_null() {
+                handle_alloc_error(layout);
+            }
+            unsafe {
+                storage.write(Storage {
+                    vtable: address_point(),
+                    refs: AtomicUsize::new(1),
+                    length: bytes.len() as isize,
+                    capacity: bytes.len() as isize,
+                });
+                let data = storage.add(1).cast::<u8>();
+                data.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                data.add(bytes.len()).write(0);
+            }
+            Self(storage)
+        }
+        pub fn bytes(&self) -> &[u8] {
+            if self.0.is_null() {
+                return &[];
+            }
+            unsafe { std::slice::from_raw_parts(self.0.add(1).cast(), (*self.0).length as usize) }
+        }
+    }
+    impl Clone for NativeString {
+        fn clone(&self) -> Self {
+            if let Some(storage) = unsafe { self.0.as_ref() } {
+                storage.refs.fetch_add(1, Ordering::Relaxed);
+            }
+            Self(self.0)
+        }
+    }
+    impl Drop for NativeString {
+        fn drop(&mut self) {
+            if let Some(storage) = unsafe { self.0.as_ref() }
+                && storage.refs.fetch_sub(1, Ordering::AcqRel) == 1
+            {
+                unsafe { free(self.0) }
+            }
+        }
+    }
+}

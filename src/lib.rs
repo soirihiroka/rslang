@@ -3,6 +3,12 @@
 #[path = "../source/core/slang-archive-file-system.rs"]
 pub mod archive_file_system;
 
+#[path = "../source/compiler-core/slang-artifact-associated-impl.rs"]
+pub mod artifact_associated_impl;
+
+#[path = "../source/compiler-core/slang-artifact-diagnostic-util.rs"]
+pub mod artifact_diagnostic_util;
+
 #[path = "../source/compiler-core/slang-artifact-desc-util.rs"]
 pub mod artifact_desc_util;
 
