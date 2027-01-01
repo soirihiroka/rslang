@@ -345,6 +345,18 @@ pub mod ir_loop_unroll;
 #[path = "../source/slang/ir-passes/slang-ir-eliminate-multilevel-break.rs"]
 pub mod ir_eliminate_multilevel_break;
 
+#[path = "../source/slang/ir-passes/slang-ir-specialize-function-call.rs"]
+pub mod ir_specialize_function_call;
+
+#[path = "../source/slang/ir-passes/slang-ir-defunctionalization.rs"]
+pub mod ir_defunctionalization;
+
+#[path = "../source/slang/ir-passes/slang-ir-specialize-arrays.rs"]
+pub mod ir_specialize_arrays;
+
+#[path = "../source/slang/ir-passes/slang-ir-specialize-buffer-load-arg.rs"]
+pub mod ir_specialize_buffer_load_arg;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

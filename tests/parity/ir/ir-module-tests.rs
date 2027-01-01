@@ -17137,3 +17137,317 @@ fn native_and_rust_match_multi_level_break() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_call_specialization() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        compiler_options::CompilerOptionSet,
+        ir::{IrBuilder, IrError},
+        ir_defunctionalization::specialize_higher_order_parameters,
+        ir_layout::LayoutTarget,
+        ir_peephole::PeepholeTarget,
+        ir_specialize_arrays::specialize_array_parameters,
+        ir_specialize_buffer_load_arg::specialize_funcs_for_buffer_load_args,
+        ir_specialize_function_call::*,
+        type_text_util::compile_target,
+    };
+    use std::io::Write as _;
+    struct FirstParameter(bool);
+    impl FunctionCallSpecializeCondition for FirstParameter {
+        fn does_param_want_specialization(
+            &mut self,
+            m: &mut IrModule,
+            p: InstId,
+            _value: Option<InstId>,
+            _call: InstId,
+        ) -> Result<bool, IrError> {
+            Ok(m.children(m.require(p)?.parent().unwrap())?.next() == Some(p))
+        }
+        fn is_param_suitable_for_specialization(
+            &mut self,
+            m: &mut IrModule,
+            _p: InstId,
+            value: InstId,
+        ) -> Result<bool, IrError> {
+            Ok(self.0 || is_argument_suitable_for_specialization(m, value)?)
+        }
+    }
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let options = CompilerOptionSet::default();
+    let caps = CapabilitySet::from_capability(CapabilityName::lookup(b"spirv"));
+    let target = SpecializationTarget {
+        program: PeepholeTarget {
+            layout: LayoutTarget::new(compile_target::SPIRV, &options),
+            emit_spirv_directly: true,
+            minimum_optimizations: false,
+        },
+        capabilities: &caps,
+        options: &options,
+    };
+    for mode in 0..44 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let four = b.get_default_int_value(4)?;
+        let n = b.get_default_int_value(if mode == 30 { 4 } else { 8 })?;
+        let n = if mode == 38 {
+            b.create_global_param(Some(i))?
+        } else {
+            n
+        };
+        let array = b.get_array_type(i, Some(n), None)?;
+        let unsized_array = b.get_type(IrOp::UnsizedArrayType, &[Some(i)])?;
+        let record = b.create_struct_type()?;
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(record), key, i)?;
+        let unary = b.get_func_type(i, &[i], None)?;
+        let (mut formal, mut actual, mut global_type) = (i, i, i);
+        let higher = matches!(mode, 17 | 18 | 41);
+        let arrays = (19..=24).contains(&mode) || matches!(mode, 38 | 39);
+        let buffer = (25..=30).contains(&mode);
+        if higher {
+            formal = unary;
+            actual = unary;
+            global_type = unary;
+        }
+        if arrays {
+            formal = if mode == 24 { array } else { unsized_array };
+            actual = if mode == 23 { unsized_array } else { array };
+            if (20..=22).contains(&mode) || mode == 39 {
+                let op = match mode {
+                    39 => IrOp::BorrowInOutParamType,
+                    20 => IrOp::RefParamType,
+                    21 => IrOp::OutParamType,
+                    _ => IrOp::BorrowInParamType,
+                };
+                formal = b.get_type(op, &[Some(unsized_array)])?;
+                actual = b.get_type(IrOp::PtrType, &[Some(array)])?;
+            }
+            global_type = actual;
+        }
+        if buffer {
+            formal = array;
+            actual = array;
+            global_type = match mode {
+                26 => b.get_type(IrOp::HLSLByteAddressBufferType, &[])?,
+                27 | 28 => b.get_type(IrOp::PtrType, &[Some(array)])?,
+                _ => b.get_type(IrOp::HLSLStructuredBufferType, &[Some(array)])?,
+            };
+        }
+        global_type = match mode {
+            8 => b.get_type(IrOp::PtrType, &[Some(i)])?,
+            9..=11 => array,
+            12 | 42 => record,
+            33 => b.get_type(IrOp::PtrType, &[Some(array)])?,
+            34 => b.get_type(IrOp::PtrType, &[Some(record)])?,
+            36 => b.get_type(IrOp::HLSLRWStructuredBufferType, &[Some(i)])?,
+            _ => global_type,
+        };
+        let mut global = b.create_global_param(Some(global_type))?;
+        let other = b.create_global_param(Some(global_type))?;
+        let mut leaf = None;
+        if matches!(mode, 17 | 37) {
+            let func = b.create_func()?;
+            b.set_full_type(func, unary)?;
+            b.set_insert_location(InsertLocation::AtEnd(func));
+            b.emit_block()?;
+            let input = b.emit_param(Some(i))?;
+            let sum = b.emit_add(i, input, one)?;
+            b.emit_return_value(Some(sum))?;
+            if mode == 17 {
+                global = func;
+            } else {
+                leaf = Some(func);
+            }
+            b.set_insert_location(InsertLocation::AtEnd(root));
+        }
+        let helper = b.create_func()?;
+        let companion = if mode == 43 {
+            b.get_type(IrOp::PtrType, &[None])?
+        } else {
+            i
+        };
+        let sig = b.get_func_type(i, &[formal, companion], None)?;
+        b.set_full_type(helper, sig)?;
+        b.add_name_hint_decoration(helper, b"consume")?;
+        if mode == 5 {
+            b.add_target_intrinsic_decoration(helper, &CapabilitySet::default(), b"native", None)?;
+        }
+        if mode == 6 {
+            b.add_decoration(helper, IrOp::KeepAliveDecoration, &[])?;
+        }
+        if mode == 7 {
+            b.add_decoration(helper, IrOp::ReadNoneDecoration, &[])?;
+            b.add_decoration(helper, IrOp::NoSideEffectDecoration, &[])?;
+            let export = b.get_string_value(b"exported")?;
+            b.add_decoration(helper, IrOp::ExportDecoration, &[Some(export)])?;
+        }
+        if mode != 4 {
+            b.set_insert_location(InsertLocation::AtEnd(helper));
+            b.emit_block()?;
+            let p = b.emit_param(Some(formal))?;
+            let y = b.emit_param(Some(companion))?;
+            if mode == 43 {
+                let load = b.emit_load_as(Some(i), y)?;
+                b.add_decoration(load, IrOp::KeepAliveDecoration, &[])?;
+            }
+            let y = if mode == 41 || mode == 43 { one } else { y };
+            let mut result = if let Some(leaf) = leaf {
+                b.emit_call(Some(i), leaf, &[Some(p)])?
+            } else {
+                p
+            };
+            if higher {
+                result = b.emit_call(Some(i), p, &[Some(y)])?;
+            } else if arrays || buffer {
+                if (20..=22).contains(&mode) || mode == 39 {
+                    result = b.emit_load_as(Some(unsized_array), p)?;
+                }
+                result = b.emit_inst(IrOp::GetElement, Some(i), &[Some(result), Some(zero)])?;
+            }
+            let sum = b.emit_add(i, result, y)?;
+            b.emit_return_value(Some(sum))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let caller = b.create_func()?;
+        b.set_full_type(caller, unary)?;
+        b.set_insert_location(InsertLocation::AtEnd(caller));
+        b.emit_block()?;
+        let x = b.emit_param(Some(i))?;
+        let mut invoke = |base, mut index| -> Result<InstId, IrError> {
+            let a = match mode {
+                1 => x,
+                42 => b.emit_inst(IrOp::FieldExtract, Some(i), &[Some(base), None])?,
+                8 | 27 | 28 => b.emit_load_as(Some(actual), base)?,
+                9..=11 => {
+                    if mode == 10 || (mode == 11 && index == x) {
+                        let marked =
+                            b.emit_inst(IrOp::NonUniformResourceIndex, Some(i), &[Some(index)])?;
+                        let cast = b.emit_inst(IrOp::IntCast, Some(i), &[Some(marked)])?;
+                        index = b.emit_add(i, cast, one)?;
+                    }
+                    b.emit_inst(IrOp::GetElement, Some(i), &[Some(base), Some(index)])?
+                }
+                12 => b.emit_field_extract_as(i, base, key)?,
+                13 => b.emit_inst(IrOp::CastDescriptorHandleToResource, Some(i), &[Some(x)])?,
+                14 => b.emit_load_from_uninitialized_memory(i)?,
+                15 => b.emit_inst(
+                    IrOp::MakeCombinedTextureSampler,
+                    Some(i),
+                    &[Some(base), Some(other)],
+                )?,
+                16 => {
+                    let heap = b.emit_inst(IrOp::SPIRVResourceHeap, Some(global_type), &[])?;
+                    b.emit_inst(
+                        IrOp::SPIRVLoadDescriptorFromHeap,
+                        Some(i),
+                        &[Some(heap), Some(index)],
+                    )?
+                }
+                25 | 30 => b.emit_inst(
+                    IrOp::StructuredBufferLoad,
+                    Some(array),
+                    &[Some(base), Some(index)],
+                )?,
+                26 => b.emit_inst(
+                    IrOp::ByteAddressBufferLoad,
+                    Some(array),
+                    &[Some(base), Some(zero), Some(four)],
+                )?,
+                29 => b.get_poison(array)?,
+                31 => b.emit_inst(IrOp::CastDynamicResource, Some(i), &[Some(base)])?,
+                32 => b.emit_inst(IrOp::SizedBufferToUnsizedBuffer, Some(i), &[Some(base)])?,
+                33 | 34 => {
+                    let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+                    let addr = if mode == 33 {
+                        b.emit_inst(IrOp::GetElementPtr, Some(ptr), &[Some(base), Some(index)])?
+                    } else {
+                        b.emit_field_address_as(ptr, base, key)?
+                    };
+                    b.emit_load_as(Some(i), addr)?
+                }
+                35 => {
+                    let addr = b.emit_var(
+                        i,
+                        Some(crate::type_system_shared::AddressSpace::UserPointer),
+                    )?;
+                    b.emit_load_as(Some(i), addr)?
+                }
+                36 => {
+                    let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+                    let addr = b.emit_inst(
+                        IrOp::RWStructuredBufferGetElementPtr,
+                        Some(ptr),
+                        &[Some(base), Some(index)],
+                    )?;
+                    b.emit_load_as(Some(i), addr)?
+                }
+                _ => base,
+            };
+            if mode == 28 {
+                let poison = b.get_poison(array)?;
+                b.emit_store(base, poison)?;
+            }
+            let second = if mode == 43 {
+                b.create_global_param(Some(companion))?
+            } else if mode == 40 {
+                b.emit_inst(IrOp::NonUniformResourceIndex, Some(i), &[Some(x)])?
+            } else {
+                x
+            };
+            b.emit_call(Some(i), helper, &[Some(a), (mode != 41).then_some(second)])
+        };
+        let mut value = invoke(global, x)?;
+        if matches!(mode, 2 | 3 | 9 | 10 | 11 | 19 | 25) {
+            let second = invoke(if mode == 3 { other } else { global }, one)?;
+            value = b.emit_add(i, value, second)?;
+        }
+        b.emit_return_value(Some(value))?;
+        let changed = if higher {
+            specialize_higher_order_parameters(&mut m, target)?
+        } else if arrays {
+            specialize_array_parameters(&mut m, target)?;
+            false
+        } else if buffer {
+            specialize_funcs_for_buffer_load_args(&mut m, target)?;
+            false
+        } else {
+            specialize_function_calls(&mut m, target, &mut FirstParameter(matches!(mode, 14 | 15)))?
+        };
+        writeln!(
+            output,
+            "case {mode} {} {}",
+            u8::from(changed),
+            u8::from(m.inst(helper).and_then(|n| n.parent()).is_some())
+        )
+        .unwrap();
+        for id in m.children(root)? {
+            if m.require(id)?.op() == IrOp::Func {
+                show_function(&m, id, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-call-specialization")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

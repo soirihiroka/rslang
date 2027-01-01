@@ -8,6 +8,10 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-specialize-function-call.h"
+#include "slang/ir-passes/slang-ir-defunctionalization.h"
+#include "slang/ir-passes/slang-ir-specialize-arrays.h"
+#include "slang/ir-passes/slang-ir-specialize-buffer-load-arg.h"
 #include "slang/ir-passes/slang-ir-eliminate-multilevel-break.h"
 #include "slang/ir-passes/slang-ir-loop-unroll.h"
 #include "slang/ir-passes/slang-ir-ssa-simplification.h"
@@ -11300,6 +11304,249 @@ static int exerciseMultiLevelBreak()
     return 0;
 }
 
+static int exerciseCallSpecialization()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    DiagnosticSink sink(&sources, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest request(linkage, CodeGenTarget::SPIRV);
+    TargetProgram target(program, &request);
+    CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+    CodeGenContext context(&shared);
+    for (int mode = 0; mode < 44; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto emit = [&](IROp op, IRType* ty, std::initializer_list<IRInst*> args)
+        { return b.emitIntrinsicInst(ty, op, UInt(args.size()), args.begin()); };
+        auto i = b.getIntType();
+        IRInst* zero = b.getIntValue(0);
+        IRInst* one = b.getIntValue(1);
+        IRInst* four = b.getIntValue(4);
+        IRInst* n = b.getIntValue(mode == 30 ? 4 : 8);
+        if (mode == 38)
+            n = b.createGlobalParam(i);
+        auto array = b.getArrayType(i, n);
+        auto unsized = b.getType(kIROp_UnsizedArrayType, i);
+        auto record = b.createStructType();
+        auto key = b.createStructKey();
+        b.createStructField(record, key, i);
+        IRType* single = i;
+        auto unary = b.getFuncType(1, &single, i);
+        IRType* formal = i;
+        IRType* actual = i;
+        IRType* globalType = i;
+        bool higher = mode == 17 || mode == 18 || mode == 41;
+        bool arrays = (mode >= 19 && mode <= 24) || mode == 38 || mode == 39;
+        bool buffer = mode >= 25 && mode <= 30;
+        if (higher)
+        {
+            formal = actual = globalType = unary;
+        }
+        if (arrays)
+        {
+            formal = mode == 24 ? (IRType*)array : unsized;
+            actual = mode == 23 ? unsized : (IRType*)array;
+            if ((mode >= 20 && mode <= 22) || mode == 39)
+            {
+                auto op = mode == 39   ? kIROp_BorrowInOutParamType
+                          : mode == 20 ? kIROp_RefParamType
+                          : mode == 21 ? kIROp_OutParamType
+                                       : kIROp_BorrowInParamType;
+                formal = b.getType(op, unsized);
+                actual = b.getType(kIROp_PtrType, array);
+            }
+            globalType = actual;
+        }
+        if (buffer)
+        {
+            formal = actual = array;
+            globalType = mode == 26 ? b.getType(kIROp_HLSLByteAddressBufferType)
+                         : mode == 27 || mode == 28
+                             ? b.getType(kIROp_PtrType, array)
+                             : b.getType(kIROp_HLSLStructuredBufferType, array);
+        }
+        if (mode == 8)
+            globalType = b.getType(kIROp_PtrType, i);
+        if (mode >= 9 && mode <= 11)
+            globalType = array;
+        if (mode == 12 || mode == 42)
+            globalType = record;
+        if (mode == 33)
+            globalType = b.getType(kIROp_PtrType, array);
+        if (mode == 34)
+            globalType = b.getType(kIROp_PtrType, record);
+        if (mode == 36)
+            globalType = b.getType(kIROp_HLSLRWStructuredBufferType, i);
+        IRInst* global = b.createGlobalParam(globalType);
+        IRInst* other = b.createGlobalParam(globalType);
+        IRInst* leaf = nullptr;
+        if (mode == 17 || mode == 37)
+        {
+            auto fn = b.createFunc();
+            fn->setFullType(unary);
+            b.setInsertInto(fn);
+            b.emitBlock();
+            b.emitReturn(b.emitAdd(i, b.emitParam(i), one));
+            if (mode == 17)
+                global = fn;
+            else
+                leaf = fn;
+            b.setInsertInto(m->getModuleInst());
+        }
+        auto helper = b.createFunc();
+        IRType* companion = mode == 43 ? b.getType(kIROp_PtrType, (IRInst*)nullptr) : i;
+        IRType* types[] = {formal, companion};
+        helper->setFullType(b.getFuncType(2, types, i));
+        b.addNameHintDecoration(helper, toSlice("consume"));
+        if (mode == 5)
+            b.addTargetIntrinsicDecoration(helper, CapabilitySet(), toSlice("native"));
+        if (mode == 6)
+            b.addDecoration(helper, kIROp_KeepAliveDecoration);
+        if (mode == 7)
+        {
+            b.addDecoration(helper, kIROp_ReadNoneDecoration);
+            b.addDecoration(helper, kIROp_NoSideEffectDecoration);
+            b.addExportDecoration(helper, toSlice("exported"));
+        }
+        if (mode != 4)
+        {
+            b.setInsertInto(helper);
+            b.emitBlock();
+            IRInst* p = b.emitParam(formal);
+            IRInst* y = b.emitParam(companion);
+            if (mode == 43)
+            {
+                b.addDecoration(b.emitLoad(i, y), kIROp_KeepAliveDecoration);
+                y = one;
+            }
+            if (mode == 41)
+                y = one;
+            IRInst* result = p;
+            if (leaf)
+                result = b.emitCallInst(i, leaf, 1, &p);
+            if (higher)
+                result = b.emitCallInst(i, p, 1, &y);
+            else if (arrays || buffer)
+            {
+                if ((mode >= 20 && mode <= 22) || mode == 39)
+                    result = b.emitLoad(unsized, p);
+                result = emit(kIROp_GetElement, i, {result, zero});
+            }
+            b.emitReturn(b.emitAdd(i, result, y));
+        }
+        b.setInsertInto(m->getModuleInst());
+        auto caller = b.createFunc();
+        caller->setFullType(unary);
+        b.setInsertInto(caller);
+        b.emitBlock();
+        IRInst* x = b.emitParam(i);
+        auto invoke = [&](IRInst* root, IRInst* index) -> IRInst*
+        {
+            IRInst* a = root;
+            if (mode == 42)
+                a = emit(kIROp_FieldExtract, i, {root, nullptr});
+            if (mode == 1)
+                a = x;
+            if (mode == 8 || mode == 27 || mode == 28)
+                a = b.emitLoad(actual, root);
+            if (mode >= 9 && mode <= 11)
+            {
+                if (mode == 10 || (mode == 11 && index == x))
+                {
+                    auto marked = emit(kIROp_NonUniformResourceIndex, i, {index});
+                    index = b.emitAdd(i, emit(kIROp_IntCast, i, {marked}), one);
+                }
+                a = emit(kIROp_GetElement, i, {root, index});
+            }
+            if (mode == 12)
+                a = b.emitFieldExtract(i, root, key);
+            if (mode == 13)
+                a = emit(kIROp_CastDescriptorHandleToResource, i, {x});
+            if (mode == 14)
+                a = b.emitLoadFromUninitializedMemory(i);
+            if (mode == 15)
+                a = emit(kIROp_MakeCombinedTextureSampler, i, {root, other});
+            if (mode == 16)
+            {
+                auto heap = emit(kIROp_SPIRVResourceHeap, globalType, {});
+                a = emit(kIROp_SPIRVLoadDescriptorFromHeap, i, {heap, index});
+            }
+            if (mode == 25 || mode == 30)
+                a = emit(kIROp_StructuredBufferLoad, array, {root, index});
+            if (mode == 26)
+                a = emit(kIROp_ByteAddressBufferLoad, array, {root, zero, four});
+            if (mode == 28)
+                b.emitStore(root, b.getPoison(array));
+            if (mode == 29)
+                a = b.getPoison(array);
+            if (mode == 31)
+                a = emit(kIROp_CastDynamicResource, i, {root});
+            if (mode == 32)
+                a = emit(kIROp_SizedBufferToUnsizedBuffer, i, {root});
+            if (mode == 33)
+                a = b.emitLoad(
+                    i,
+                    emit(kIROp_GetElementPtr, b.getType(kIROp_PtrType, i), {root, index}));
+            if (mode == 34)
+                a = b.emitLoad(i, b.emitFieldAddress(b.getType(kIROp_PtrType, i), root, key));
+            if (mode == 35)
+                a = b.emitLoad(i, b.emitVar(i, AddressSpace::UserPointer));
+            if (mode == 36)
+                a = b.emitLoad(
+                    i,
+                    emit(
+                        kIROp_RWStructuredBufferGetElementPtr,
+                        b.getType(kIROp_PtrType, i),
+                        {root, index}));
+            IRInst* second = mode == 40 ? emit(kIROp_NonUniformResourceIndex, i, {x}) : x;
+            if (mode == 43)
+                second = b.createGlobalParam(companion);
+            IRInst* args[] = {a, mode == 41 ? nullptr : second};
+            return b.emitCallInst(i, helper, 2, args);
+        };
+        auto value = invoke(global, x);
+        if (mode == 2 || mode == 3 || mode == 9 || mode == 10 || mode == 11 || mode == 19 ||
+            mode == 25)
+            value = b.emitAdd(i, value, invoke(mode == 3 ? other : global, one));
+        b.emitReturn(value);
+        struct FirstParameter : FunctionCallSpecializeCondition
+        {
+            bool acceptsExtra = false;
+            bool doesParamWantSpecialization(IRParam* p, IRInst*, IRCall*) override
+            {
+                return p == p->getParent()->getFirstChild();
+            }
+            bool isParamSuitableForSpecialization(IRParam* p, IRInst* a) override
+            {
+                return acceptsExtra ||
+                       FunctionCallSpecializeCondition::isParamSuitableForSpecialization(p, a);
+            }
+        } condition;
+        condition.acceptsExtra = mode == 14 || mode == 15;
+        bool changed = false;
+        if (higher)
+            changed = specializeHigherOrderParameters(m, &context);
+        else if (arrays)
+            specializeArrayParameters(m, &context);
+        else if (buffer)
+            specializeFuncsForBufferLoadArgs(m, &context);
+        else
+            changed = specializeFunctionCalls(&context, m, &condition);
+        std::cout << "case " << mode << " " << changed << " " << (helper->getParent() != nullptr)
+                  << "\n";
+        for (auto inst : m->getGlobalInsts())
+            if (auto f = as<IRFunc>(inst))
+                showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -11404,6 +11651,8 @@ int main(int argc, char** argv)
         return exerciseLoopUnroll();
     if (argc == 2 && std::strcmp(argv[1], "ir-multilevel-break") == 0)
         return exerciseMultiLevelBreak();
+    if (argc == 2 && std::strcmp(argv[1], "ir-call-specialization") == 0)
+        return exerciseCallSpecialization();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
