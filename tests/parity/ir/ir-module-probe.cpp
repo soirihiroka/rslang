@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-explicit-global-init.h"
 #include "slang/ir-passes/slang-ir-constexpr.h"
 #include "slang/ir-passes/slang-ir-check-unsupported-inst.h"
 #include "slang/ir-passes/slang-ir-lower-result-type.h"
@@ -12555,6 +12556,223 @@ static int exerciseConstExpr()
     return 0;
 }
 
+static int exerciseExplicitGlobalInit()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("init.slang"),
+        String("static data\n"));
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (int mode = 0; mode < 41; mode++)
+    {
+        auto format = mode == 0 || mode == 10 ? CodeGenTarget::HostHostCallable
+                      : mode == 1 || mode == 6 || mode == 7 || mode == 11 ? CodeGenTarget::HLSL
+                      : mode == 2 || mode == 8                            ? CodeGenTarget::DXIL
+                      : mode == 4                                         ? CodeGenTarget::CPPSource
+                                                                          : CodeGenTarget::SPIRV;
+        TargetRequest request(linkage, format);
+        if (mode >= 35)
+            request.setTargetCaps(CapabilitySet(Slang::CapabilityName::spirv));
+        TargetProgram target(program, &request);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        auto root = m->getModuleInst();
+        b.setInsertInto(root);
+        IRType* i = b.getIntType();
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto sampler = b.getType(kIROp_SamplerStateType);
+        auto handle = b.createGlobalParam(sampler);
+        auto old = b.createGlobalVar(i);
+        auto ordinary = b.createGlobalVar(i);
+        b.setInsertInto(ordinary);
+        b.emitBlock();
+        b.emitReturn(one);
+        b.setInsertInto(root);
+        IRType* ty = i;
+        if (mode >= 10)
+            ty = sampler;
+        if (mode == 6 || mode == 8)
+            ty = b.getArrayType(i, two);
+        if (mode == 7)
+        {
+            IRInst* shape[] = {i, two};
+            ty = b.getType(kIROp_CoopVectorType, 2, shape);
+        }
+        IRFunc* helper = nullptr;
+        if ((mode >= 17 && mode <= 21) || (mode >= 35 && mode <= 37))
+        {
+            helper = b.createFunc();
+            helper->setFullType(b.getFuncType(0, nullptr, sampler));
+            if (mode == 35 || mode == 36)
+                b.addTargetIntrinsicDecoration(
+                    helper,
+                    CapabilitySet(
+                        mode == 35 ? Slang::CapabilityName::spirv : Slang::CapabilityName::hlsl),
+                    toSlice("testIntrinsic"));
+            if (mode != 18)
+            {
+                b.setInsertInto(helper);
+                b.emitBlock();
+                if (mode == 19)
+                    b.emitCallInst(sampler, helper, 0, nullptr);
+                if (mode == 20)
+                    b.emitStore(old, two);
+                if (mode == 21)
+                    b.emitUnreachable();
+                else
+                    b.emitReturn(handle);
+                if (mode == 37)
+                {
+                    b.emitBlock();
+                    b.emitGenericAsm(toSlice("target body"));
+                }
+                b.setInsertInto(root);
+            }
+        }
+        IRInst* group = nullptr;
+        if (mode == 27 || mode == 28 || mode == 29)
+        {
+            auto record = b.createStructType();
+            if (mode == 28)
+                b.addDecoration(record, kIROp_SynthesizedParameterGroupDecoration);
+            group = b.createGlobalParam(b.getType(kIROp_ConstantBufferType, record));
+        }
+        IRInst* buffer = nullptr;
+        if (mode >= 38)
+            buffer = b.createGlobalParam(b.getType(kIROp_HLSLStructuredBufferType, i));
+        auto global = b.createGlobalVar(ty);
+        b.addNameHintDecoration(global, toSlice("data"));
+        global->sourceLoc = loc;
+        if (mode >= 10 && mode != 12)
+            b.addDecoration(global, kIROp_FileOrNamespaceScopeMutableVarDecoration);
+        if (mode == 5 || mode == 13)
+            global->setFullType(
+                b.getRateQualifiedType(b.getActualGlobalRate(), global->getFullType()));
+        if (mode == 14)
+            global->setFullType(
+                b.getRateQualifiedType(b.getGroupSharedRate(), global->getFullType()));
+        b.setInsertInto(global);
+        auto start = b.emitBlock();
+        IRInst* result = mode >= 10 ? static_cast<IRInst*>(handle) : one;
+        if (mode == 3 || mode == 4 || mode == 9)
+            result = b.emitAdd(i, one, two);
+        if (mode == 6 || mode == 8)
+            result = b.emitMakeArrayFromElement(ty, one);
+        if (mode == 7)
+            result = b.getPoison(ty);
+        if (mode == 15)
+            b.emitLoad(i, old);
+        if (mode == 38)
+        {
+            IRInst* args[] = {buffer, one};
+            b.emitIntrinsicInst(i, kIROp_StructuredBufferLoad, 2, args);
+        }
+        if (mode == 39)
+        {
+            auto ptr =
+                b.emitIntrinsicInst(old->getDataType(), kIROp_GetStructuredBufferPtr, 1, &buffer);
+            b.emitLoad(i, ptr);
+        }
+        if (mode == 40)
+            b.emitLoad(i, buffer);
+        if (mode == 16 || mode == 32)
+            b.emitStore(old, two);
+        if (helper)
+        {
+            result = b.emitCallInst(sampler, helper, 0, nullptr);
+            if (mode == 17)
+                b.emitCallInst(sampler, helper, 0, nullptr);
+        }
+        if (mode == 22 || mode == 23 || mode == 24 || mode == 25 || mode == 26)
+        {
+            auto local = b.emitVar(i);
+            IRInst* addr = local;
+            IRInst* alt = mode == 24 || mode == 26 ? static_cast<IRInst*>(old) : local;
+            if (mode == 23 || mode == 24)
+            {
+                IRInst* args[] = {b.getBoolValue(true), local, alt};
+                addr = b.emitIntrinsicInst(local->getDataType(), kIROp_Select, 3, args);
+            }
+            if (mode == 25 || mode == 26)
+            {
+                auto left = b.emitBlock();
+                auto right = b.emitBlock();
+                auto join = b.emitBlock();
+                b.setInsertInto(start);
+                b.emitIfElse(b.getBoolValue(true), left, right, join);
+                IRInst* first = local;
+                b.setInsertInto(left);
+                b.emitBranch(join, 1, &first);
+                b.setInsertInto(right);
+                b.emitBranch(join, 1, &alt);
+                b.setInsertInto(join);
+                addr = b.emitParam(local->getDataType());
+            }
+            b.emitStore(addr, one);
+            b.emitLoad(i, addr);
+        }
+        if (group)
+            b.emitLoad(mode == 29 ? sampler : i, group);
+        if (mode == 30)
+            b.emitBranch(start);
+        else if (mode == 31)
+            b.emitUnreachable();
+        else
+            b.emitReturn(result);
+        if (mode == 33)
+        {
+            b.emitBlock();
+            b.emitStore(old, two);
+            b.emitUnreachable();
+        }
+        b.setInsertInto(root);
+        if (mode == 32)
+        {
+            auto extra = b.createGlobalVar(sampler);
+            b.addDecoration(extra, kIROp_FileOrNamespaceScopeMutableVarDecoration);
+            b.addNameHintDecoration(extra, toSlice("other"));
+            extra->sourceLoc = loc;
+            b.setInsertInto(extra);
+            b.emitBlock();
+            b.emitStore(old, one);
+            b.emitReturn(handle);
+            b.setInsertInto(root);
+        }
+        auto name = b.getStringValue(toSlice("main"));
+        auto stage = b.getIntValue((IRIntegerValue)Stage::Compute);
+        for (int n = 0; n < 4; ++n)
+        {
+            auto f = b.createFunc();
+            f->setFullType(b.getFuncType(1, &i, i));
+            if (n == 0 || n == 3)
+                b.addDecoration(f, kIROp_EntryPointDecoration, stage, name, name);
+            if (n == 1)
+                b.addDecoration(f, kIROp_CudaKernelDecoration);
+            if (n == 3 || mode == 34)
+                continue;
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto p = b.emitParam(i);
+            b.emitReturn(b.emitAdd(i, p, one));
+            b.setInsertInto(root);
+        }
+        DiagnosticSink sink(&sources, nullptr);
+        moveGlobalVarInitializationToEntryPoints(m, &target, &sink);
+        std::cout << "case " << mode << " " << sink.getErrorCount() << "\n";
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        for (auto inst : m->getGlobalInsts())
+            if (as<IRFunc>(inst) || as<IRGlobalVar>(inst))
+                showFunction(inst, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -12673,6 +12891,8 @@ int main(int argc, char** argv)
         return exerciseUnsupportedInst();
     if (argc == 2 && std::strcmp(argv[1], "ir-constexpr") == 0)
         return exerciseConstExpr();
+    if (argc == 2 && std::strcmp(argv[1], "ir-explicit-global-init") == 0)
+        return exerciseExplicitGlobalInit();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

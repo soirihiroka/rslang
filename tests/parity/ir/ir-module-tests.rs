@@ -18966,3 +18966,278 @@ fn constexpr_switch_exit_uses_its_own_condition() -> Result<(), crate::ir::IrDia
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_explicit_global_init() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_explicit_global_init::move_global_var_initialization_to_entry_points,
+        profile::Stage,
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"init.slang".to_vec()),
+        b"static data\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    for mode in 0..41 {
+        let caps = if mode >= 35 {
+            CapabilitySet::from_capability(CapabilityName::lookup(b"spirv"))
+        } else {
+            CapabilitySet::default()
+        };
+        let format = match mode {
+            0 | 10 => t::HOST_HOST_CALLABLE,
+            1 | 6 | 7 | 11 => t::HLSL,
+            2 | 8 => t::DXIL,
+            4 => t::CPP_SOURCE,
+            _ => t::SPIRV,
+        };
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let sampler = b.get_type(IrOp::SamplerStateType, &[])?;
+        let handle = b.create_global_param(Some(sampler))?;
+        let old = b.create_global_var(i, None)?;
+        let ordinary = b.create_global_var(i, None)?;
+        b.set_insert_location(InsertLocation::AtEnd(ordinary));
+        b.emit_block()?;
+        b.emit_return_value(Some(one))?;
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let ty = match mode {
+            6 | 8 => b.get_array_type(i, Some(two), None)?,
+            7 => b.get_type(IrOp::CoopVectorType, &[Some(i), Some(two)])?,
+            10.. => sampler,
+            _ => i,
+        };
+        let helper = if matches!(mode,17..=21|35..=37) {
+            let f = b.create_func()?;
+            let sig = b.get_func_type(sampler, &[], None)?;
+            b.set_full_type(f, sig)?;
+            if mode == 35 || mode == 36 {
+                let target =
+                    CapabilitySet::from_capability(CapabilityName::lookup(if mode == 35 {
+                        b"spirv"
+                    } else {
+                        b"hlsl"
+                    }));
+                b.add_target_intrinsic_decoration(f, &target, b"testIntrinsic", None)?;
+            }
+            if mode != 18 {
+                b.set_insert_location(InsertLocation::AtEnd(f));
+                b.emit_block()?;
+                if mode == 19 {
+                    b.emit_call(Some(sampler), f, &[])?;
+                }
+                if mode == 20 {
+                    b.emit_store(old, two)?;
+                }
+                if mode == 21 {
+                    b.emit_unreachable()?;
+                } else {
+                    b.emit_return_value(Some(handle))?;
+                }
+                if mode == 37 {
+                    b.emit_block()?;
+                    b.emit_generic_asm(b"target body")?;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(root));
+            }
+            Some(f)
+        } else {
+            None
+        };
+        let group = if (27..=29).contains(&mode) {
+            let record = b.create_struct_type()?;
+            if mode == 28 {
+                b.add_decoration(record, IrOp::SynthesizedParameterGroupDecoration, &[])?;
+            }
+            let cb = b.get_type(IrOp::ConstantBufferType, &[Some(record)])?;
+            Some(b.create_global_param(Some(cb))?)
+        } else {
+            None
+        };
+        let buffer = if mode >= 38 {
+            let buf = b.get_type(IrOp::HLSLStructuredBufferType, &[Some(i)])?;
+            Some(b.create_global_param(Some(buf))?)
+        } else {
+            None
+        };
+        let global = b.create_global_var(ty, None)?;
+        b.add_name_hint_decoration(global, b"data")?;
+        b.set_inst_source_loc(global, loc)?;
+        if mode >= 10 && mode != 12 {
+            b.add_decoration(global, IrOp::FileOrNamespaceScopeMutableVarDecoration, &[])?;
+        }
+        if matches!(mode, 5 | 13 | 14) {
+            let full = b.module().require(global)?.full_type().unwrap();
+            let rate = b.get_type(
+                if mode == 14 {
+                    IrOp::GroupSharedRate
+                } else {
+                    IrOp::ActualGlobalRate
+                },
+                &[],
+            )?;
+            let qualified = b.get_rate_qualified_type(rate, full)?;
+            b.set_full_type(global, qualified)?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(global));
+        let start = b.emit_block()?;
+        let mut result = match mode {
+            3 | 4 | 9 => b.emit_add(i, one, two)?,
+            6 | 8 => b.emit_make_array_from_element(ty, one)?,
+            7 => b.get_poison(ty)?,
+            10.. => handle,
+            _ => one,
+        };
+        if mode == 15 {
+            b.emit_load_as(Some(i), old)?;
+        }
+        if let Some(buf) = buffer {
+            if mode == 38 {
+                b.emit_inst(IrOp::StructuredBufferLoad, Some(i), &[Some(buf), Some(one)])?;
+            }
+            if mode == 39 {
+                let ptr = b.emit_inst(
+                    IrOp::GetStructuredBufferPtr,
+                    b.module().data_type(old)?,
+                    &[Some(buf)],
+                )?;
+                b.emit_load_as(Some(i), ptr)?;
+            }
+            if mode == 40 {
+                b.emit_load_as(Some(i), buf)?;
+            }
+        }
+        if mode == 16 || mode == 32 {
+            b.emit_store(old, two)?;
+        }
+        if let Some(f) = helper {
+            result = b.emit_call(Some(sampler), f, &[])?;
+            if mode == 17 {
+                b.emit_call(Some(sampler), f, &[])?;
+            }
+        }
+        if (22..=26).contains(&mode) {
+            let local = b.emit_var(i, None)?;
+            let ptr = b.module().data_type(local)?;
+            let alt = if mode == 24 || mode == 26 { old } else { local };
+            let addr = if mode == 23 || mode == 24 {
+                let flag = b.get_bool_value(true)?;
+                b.emit_inst(IrOp::Select, ptr, &[flag, local, alt].map(Some))?
+            } else if mode == 25 || mode == 26 {
+                let left = b.emit_block()?;
+                let right = b.emit_block()?;
+                let join = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(start));
+                let flag = b.get_bool_value(true)?;
+                b.emit_if_else(flag, left, right, join)?;
+                b.set_insert_location(InsertLocation::AtEnd(left));
+                b.emit_branch(join, &[Some(local)])?;
+                b.set_insert_location(InsertLocation::AtEnd(right));
+                b.emit_branch(join, &[Some(alt)])?;
+                b.set_insert_location(InsertLocation::AtEnd(join));
+                b.emit_param(ptr)?
+            } else {
+                local
+            };
+            b.emit_store(addr, one)?;
+            b.emit_load_as(Some(i), addr)?;
+        }
+        if let Some(cb) = group {
+            b.emit_load_as(Some(if mode == 29 { sampler } else { i }), cb)?;
+        }
+        match mode {
+            30 => b.emit_branch(start, &[])?,
+            31 => b.emit_unreachable()?,
+            _ => b.emit_return_value(Some(result))?,
+        };
+        if mode == 33 {
+            b.emit_block()?;
+            b.emit_store(old, two)?;
+            b.emit_unreachable()?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        if mode == 32 {
+            let extra = b.create_global_var(sampler, None)?;
+            b.add_decoration(extra, IrOp::FileOrNamespaceScopeMutableVarDecoration, &[])?;
+            b.add_name_hint_decoration(extra, b"other")?;
+            b.set_inst_source_loc(extra, loc)?;
+            b.set_insert_location(InsertLocation::AtEnd(extra));
+            b.emit_block()?;
+            b.emit_store(old, one)?;
+            b.emit_return_value(Some(handle))?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+        }
+        let name = b.get_string_value(b"main")?;
+        let stage = b.get_default_int_value(i64::from(Stage::Compute.raw()))?;
+        for n in 0..4 {
+            let f = b.create_func()?;
+            let sig = b.get_func_type(i, &[i], None)?;
+            b.set_full_type(f, sig)?;
+            if n == 0 || n == 3 {
+                b.add_decoration(
+                    f,
+                    IrOp::EntryPointDecoration,
+                    &[stage, name, name].map(Some),
+                )?;
+            }
+            if n == 1 {
+                b.add_decoration(f, IrOp::CudaKernelDecoration, &[])?;
+            }
+            if n == 3 || mode == 34 {
+                continue;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.emit_param(Some(i))?;
+            let sum = b.emit_add(i, p, one)?;
+            b.emit_return_value(Some(sum))?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+        }
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        move_global_var_initialization_to_entry_points(&mut m, format, &caps, &mut sink)?;
+        if mode >= 35 {
+            assert_eq!(
+                sink.error_count(),
+                if mode == 36 { 0 } else { 1 },
+                "case {mode}"
+            );
+        }
+        writeln!(output, "case {mode} {}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        for id in m.children(root)? {
+            if matches!(m.require(id)?.op(), IrOp::Func | IrOp::GlobalVar) {
+                show_function(&m, id, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-explicit-global-init")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
