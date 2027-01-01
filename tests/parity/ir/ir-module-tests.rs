@@ -5711,3 +5711,448 @@ fn native_and_rust_match_signature_repair_pack_expansion_and_literal_queries() {
     .unwrap();
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_stripping_options_and_witness_retention() {
+    use crate::{
+        ir::IrBuilder,
+        ir_strip::{
+            IrStripOptions, strip_front_end_only_instructions, strip_imported_witness_table,
+        },
+        ir_strip_debug_info::strip_debug_info,
+        ir_strip_legalization_insts::{strip_legalization_only_instructions, unpin_witness_tables},
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-strip")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let one = builder.get_int_value(integer, 1).unwrap();
+    let source = builder
+        .emit_debug_source(b"strip.slang", b"// test", false)
+        .unwrap();
+    let unit = builder.emit_debug_compilation_unit(source).unwrap();
+    let name = builder.get_string_value(b"entry").unwrap();
+    let signature = builder.get_func_type(integer, &[], None).unwrap();
+    let debug = builder
+        .emit_debug_function(name, one, one, source, signature, Some(unit))
+        .unwrap();
+    let func = builder.create_func().unwrap();
+    builder
+        .module_mut()
+        .set_full_type(func, Some(signature))
+        .unwrap();
+    for (op, operand) in [
+        (IrOp::DebugFuncDecoration, debug),
+        (IrOp::HighLevelDeclDecoration, one),
+        (IrOp::NameHintDecoration, name),
+    ] {
+        builder.add_decoration(func, op, &[Some(operand)]).unwrap();
+    }
+    builder.set_insert_location(InsertLocation::AtEnd(func));
+    let block = builder.emit_block().unwrap();
+    builder.emit_debug_scope(debug, None).unwrap();
+    builder.emit_debug_no_scope().unwrap();
+    let result = builder.emit_return_value(Some(one)).unwrap();
+    builder
+        .add_decoration(result, IrOp::InParamProxyVarDecoration, &[Some(one)])
+        .unwrap();
+    for (id, line) in [(root, 20), (func, 30), (result, 40)] {
+        module
+            .set_source_loc(id, SourceLoc::from_raw(line))
+            .unwrap();
+    }
+    fn count(m: &IrModule, parent: InstId, op: IrOp) -> usize {
+        m.decorations_and_children(parent)
+            .unwrap()
+            .filter(|&child| m.require(child).unwrap().op() == op)
+            .count()
+    }
+    strip_front_end_only_instructions(&mut module, IrStripOptions::default()).unwrap();
+    let m = &module;
+    writeln!(
+        output,
+        "front\t{}\t{}\t{}\t{}",
+        count(m, func, IrOp::HighLevelDeclDecoration),
+        count(m, func, IrOp::NameHintDecoration),
+        count(m, result, IrOp::InParamProxyVarDecoration),
+        m.require(result).unwrap().source_loc.raw()
+    )
+    .unwrap();
+    strip_debug_info(&mut module).unwrap();
+    let m = &module;
+    writeln!(
+        output,
+        "debug\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        count(m, func, IrOp::DebugFuncDecoration),
+        count(m, block, IrOp::DebugScope),
+        count(m, block, IrOp::DebugNoScope),
+        count(m, root, IrOp::DebugFunction),
+        count(m, root, IrOp::DebugCompilationUnit),
+        count(m, root, IrOp::DebugSource),
+        count(m, block, IrOp::Return),
+        m.require(func).unwrap().source_loc.raw()
+    )
+    .unwrap();
+    strip_front_end_only_instructions(
+        &mut module,
+        IrStripOptions {
+            should_strip_name_hints: true,
+            strip_source_locs: true,
+        },
+    )
+    .unwrap();
+    let m = &module;
+    writeln!(
+        output,
+        "location\t{}\t{}\t{}\t{}",
+        count(m, func, IrOp::NameHintDecoration),
+        m.require(root).unwrap().source_loc.raw(),
+        m.require(func).unwrap().source_loc.raw(),
+        m.require(result).unwrap().source_loc.raw()
+    )
+    .unwrap();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let key = builder.create_struct_key().unwrap();
+    let ordinary = builder.create_struct_type().unwrap();
+    let com = builder.create_struct_type().unwrap();
+    builder
+        .add_decoration(com, IrOp::ComInterfaceDecoration, &[])
+        .unwrap();
+    let imported = builder
+        .create_witness_table(ordinary, Some(integer))
+        .unwrap();
+    let retained = builder.create_witness_table(com, Some(integer)).unwrap();
+    let name = builder.get_string_value(b"_SLimport").unwrap();
+    builder
+        .add_decoration(imported, IrOp::ImportDecoration, &[Some(name)])
+        .unwrap();
+    for table in [imported, retained] {
+        builder
+            .add_decoration(table, IrOp::KeepAliveDecoration, &[])
+            .unwrap();
+        let extra = builder
+            .module_mut()
+            .allocate_inst(IrOp::KeepAliveDecoration, 0)
+            .unwrap();
+        builder
+            .module_mut()
+            .insert(extra, InsertLocation::AtStart(table))
+            .unwrap();
+        let pins = count(builder.module(), table, IrOp::KeepAliveDecoration);
+        assert_eq!(pins, 2);
+        writeln!(output, "pins-before\t{pins}").unwrap();
+        builder
+            .create_witness_table_entry(Some(table), key, Some(one))
+            .unwrap();
+        let nested_type = builder.create_struct_type().unwrap();
+        let nested = builder
+            .create_witness_table(ordinary, Some(nested_type))
+            .unwrap();
+        builder
+            .module_mut()
+            .insert(nested, InsertLocation::AtEnd(table))
+            .unwrap();
+    }
+    let result_type = builder.create_struct_type().unwrap();
+    let result_table = builder
+        .create_witness_table(ordinary, Some(result_type))
+        .unwrap();
+    let nested_type = builder.create_struct_type().unwrap();
+    let nested = builder
+        .create_witness_table(ordinary, Some(nested_type))
+        .unwrap();
+    let associated = builder
+        .create_witness_table_entry(Some(result_table), key, Some(nested))
+        .unwrap();
+    builder
+        .module_mut()
+        .insert(nested, InsertLocation::AtEnd(result_table))
+        .unwrap();
+    let outer = builder.emit_generic().unwrap();
+    let name = builder.get_string_value(b"_SLgeneric").unwrap();
+    builder
+        .add_decoration(outer, IrOp::ImportDecoration, &[Some(name)])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(outer));
+    let outer_block = builder.emit_block().unwrap();
+    let inner = builder.create_generic().unwrap();
+    builder
+        .module_mut()
+        .insert(inner, InsertLocation::AtEnd(outer_block))
+        .unwrap();
+    builder.emit_return_value(Some(inner)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(inner));
+    let inner_block = builder.emit_block().unwrap();
+    builder
+        .module_mut()
+        .insert(result_table, InsertLocation::AtEnd(inner_block))
+        .unwrap();
+    builder.emit_return_value(Some(result_table)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let leaf_type = builder.create_struct_type().unwrap();
+    let leaf = builder
+        .create_witness_table(ordinary, Some(leaf_type))
+        .unwrap();
+    builder
+        .module_mut()
+        .insert(leaf, InsertLocation::AtEnd(nested))
+        .unwrap();
+    let alias = builder.emit_generic().unwrap();
+    let name = builder.get_string_value(b"_SLalias").unwrap();
+    builder
+        .add_decoration(alias, IrOp::ImportDecoration, &[Some(name)])
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(alias));
+    builder.emit_block().unwrap();
+    builder.emit_return_value(Some(nested)).unwrap();
+    strip_imported_witness_table(&mut module).unwrap();
+    writeln!(
+        output,
+        "alias\t{}\t{}",
+        u8::from(module.innermost_generic_return_value(Some(alias)).unwrap() == Some(nested)),
+        count(&module, nested, IrOp::WitnessTable)
+    )
+    .unwrap();
+    assert!(output.ends_with("alias\t1\t0\n"));
+    let detached = module.require(nested).unwrap();
+    writeln!(
+        output,
+        "associated\t{}\t{}\t{}\t{}",
+        u8::from(module.require(associated).unwrap().operand(1) == Some(nested)),
+        u8::from(detached.parent().is_none()),
+        u8::from(detached.full_type().is_none()),
+        u8::from(detached.operands().next() == Some(None))
+    )
+    .unwrap();
+    assert!(output.ends_with("associated\t1\t1\t1\t1\n"));
+
+    writeln!(
+        output,
+        "generic\t{}\t{}",
+        count(&module, result_table, IrOp::WitnessTable),
+        count(&module, result_table, IrOp::WitnessTableEntry)
+    )
+    .unwrap();
+    let m = &module;
+    writeln!(
+        output,
+        "import\t{}\t{}\t{}\t{}",
+        count(m, imported, IrOp::WitnessTable),
+        count(m, imported, IrOp::WitnessTableEntry),
+        count(m, retained, IrOp::WitnessTable),
+        count(m, imported, IrOp::ImportDecoration)
+    )
+    .unwrap();
+    unpin_witness_tables(&mut module).unwrap();
+    let m = &module;
+    writeln!(
+        output,
+        "pins\t{}\t{}",
+        count(m, imported, IrOp::KeepAliveDecoration),
+        count(m, retained, IrOp::KeepAliveDecoration)
+    )
+    .unwrap();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let param = builder.create_global_param(Some(integer)).unwrap();
+    for _ in 0..2 {
+        builder
+            .add_decoration(param, IrOp::EntryPointParamDecoration, &[Some(func)])
+            .unwrap();
+    }
+    strip_legalization_only_instructions(&mut module).unwrap();
+    let m = &module;
+    writeln!(
+        output,
+        "legal\t{}\t{}\t{}\t{}",
+        count(m, param, IrOp::EntryPointParamDecoration),
+        u8::from(
+            m.require(imported)
+                .unwrap()
+                .first_decoration_or_child()
+                .is_none()
+        ),
+        count(m, retained, IrOp::WitnessTableEntry),
+        count(m, retained, IrOp::WitnessTable)
+    )
+    .unwrap();
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ir_bounds_optional_and_missing_return_diagnostics() {
+    use crate::{
+        check_out_of_bound_access::check_for_out_of_bound_access,
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_check_optional_none_usage::check_for_optional_none_usage,
+        ir_missing_return::check_for_missing_returns,
+        type_text_util::{LANGUAGE_VERSION_202C, LANGUAGE_VERSION_2026, compile_target as target},
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-checks")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"checks.slang".to_vec()),
+        b"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |line: u32| view.read().unwrap().range().loc_at(line * 2).unwrap();
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut builder = IrBuilder::new(&mut module);
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = builder.get_type(IrOp::IntType, &[]).unwrap();
+    let optional = builder
+        .get_type(IrOp::OptionalType, &[Some(integer)])
+        .unwrap();
+    let count = builder.get_int_value(integer, 3).unwrap();
+    let last = builder.get_int_value(integer, 2).unwrap();
+    let negative = builder.get_int_value(integer, -1).unwrap();
+    let array = builder
+        .get_array_type_base(IrOp::ArrayType, integer, Some(count), None)
+        .unwrap();
+    let dynamic = builder
+        .get_array_type_base(IrOp::UnsizedArrayType, integer, None, None)
+        .unwrap();
+    let ptr_array = builder.get_type(IrOp::PtrType, &[Some(array)]).unwrap();
+    let ptr_int = builder.get_type(IrOp::PtrType, &[Some(integer)]).unwrap();
+    let signature = builder.get_func_type(integer, &[], None).unwrap();
+    let func = builder.create_func().unwrap();
+    builder
+        .module_mut()
+        .set_full_type(func, Some(signature))
+        .unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(func));
+    builder.emit_block().unwrap();
+    let [base, pointer, other, variable, maybe] = [array, ptr_array, dynamic, integer, optional]
+        .map(|ty| builder.emit_param(Some(ty)).unwrap());
+    let accesses = [
+        builder
+            .emit_element_extract_as(Some(integer), base, negative)
+            .unwrap(),
+        builder
+            .emit_element_address_as(ptr_int, pointer, count)
+            .unwrap(),
+        builder
+            .emit_element_extract_as(Some(integer), base, last)
+            .unwrap(),
+        builder
+            .emit_element_extract_as(Some(integer), base, variable)
+            .unwrap(),
+        builder
+            .emit_element_extract_as(Some(integer), other, negative)
+            .unwrap(),
+    ];
+    let nullable = builder
+        .emit_inst(IrOp::GetElement, Some(integer), &[Some(base), None])
+        .unwrap();
+    builder
+        .module_mut()
+        .set_source_loc(nullable, loc(4))
+        .unwrap();
+    let none = builder.emit_make_optional_none(optional).unwrap();
+    let read = builder.emit_get_optional_value(none).unwrap();
+    let unknown = builder.emit_get_optional_value(maybe).unwrap();
+    let untyped = builder
+        .emit_inst(IrOp::GetOptionalValue, None, &[Some(none)])
+        .unwrap();
+    builder
+        .module_mut()
+        .set_source_loc(untyped, loc(2))
+        .unwrap();
+    let missing = builder.emit_missing_return().unwrap();
+    for (line, inst) in accesses
+        .into_iter()
+        .chain([read, unknown, missing])
+        .enumerate()
+    {
+        builder
+            .module_mut()
+            .set_source_loc(inst, loc(line as u32))
+            .unwrap();
+    }
+    builder.set_insert_location(InsertLocation::AtEnd(root));
+    let generic = builder.emit_generic().unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(generic));
+    let body = builder.emit_block().unwrap();
+    let inner = builder.create_func().unwrap();
+    builder
+        .module_mut()
+        .set_full_type(inner, Some(signature))
+        .unwrap();
+    builder
+        .module_mut()
+        .insert(inner, InsertLocation::AtEnd(body))
+        .unwrap();
+    builder.emit_return_value(Some(inner)).unwrap();
+    builder.set_insert_location(InsertLocation::AtEnd(inner));
+    builder.emit_block().unwrap();
+    let param = builder.emit_param(Some(array)).unwrap();
+    let skipped = builder
+        .emit_element_extract_as(Some(integer), param, count)
+        .unwrap();
+    let none = builder.emit_make_optional_none(optional).unwrap();
+    let read = builder.emit_get_optional_value(none).unwrap();
+    let missing = builder.emit_missing_return().unwrap();
+    for (line, inst) in [(3, skipped), (8, read), (9, missing)] {
+        builder
+            .module_mut()
+            .set_source_loc(inst, loc(line))
+            .unwrap();
+    }
+    let mut output = String::new();
+    let mut report = |sink: &DiagnosticSink| {
+        writeln!(output, "errors\t{}", sink.error_count()).unwrap();
+        output.push_str(std::str::from_utf8(sink.output()).unwrap());
+    };
+    let mut basic = DiagnosticSink::new(Some(sources.clone()), None);
+    check_for_out_of_bound_access(&module, &mut basic).unwrap();
+    assert_eq!(basic.error_count(), 2);
+    check_for_optional_none_usage(&module, &mut basic).unwrap();
+    assert_eq!(basic.error_count(), 5);
+    report(&basic);
+    for target in [
+        target::HLSL,
+        target::GLSL,
+        target::SPIRV,
+        target::SPIRV_ASM,
+        target::WGSL,
+        target::WGSL_SPIRV,
+        target::WGSL_SPIRV_ASM,
+    ] {
+        for version in [LANGUAGE_VERSION_2026, LANGUAGE_VERSION_202C] {
+            for warnings in [false, true] {
+                let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+                check_for_missing_returns(&module, &mut sink, version, target, warnings).unwrap();
+                report(&sink);
+            }
+        }
+    }
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}

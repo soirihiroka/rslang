@@ -3489,3 +3489,50 @@ fn signature_and_debug_repairs_roll_back_with_the_enclosing_specialization() {
     builder.fix_up_debug_func_type(function).unwrap();
     assert_eq!(builder.module().function_params(function).unwrap().len(), 1);
 }
+
+#[test]
+fn strip_failure_keeps_source_locations_and_referenced_decorations() {
+    use crate::ir_strip::{IrStripOptions, strip_front_end_only_instructions};
+    let mut module = IrModule::new();
+    let root = module.root();
+    let ty = create(&mut module, root, IrOp::IntType, None, &[]);
+    let hint = create(&mut module, ty, IrOp::NameHintDecoration, None, &[ty]);
+    let user = create(&mut module, root, IrOp::GlobalParam, Some(ty), &[hint]);
+    let location = SourceLoc::from_raw(41);
+    module.set_source_loc(root, location).unwrap();
+    module.set_source_loc(ty, location).unwrap();
+    let options = IrStripOptions {
+        should_strip_name_hints: true,
+        strip_source_locs: true,
+    };
+    assert_eq!(
+        strip_front_end_only_instructions(&mut module, options),
+        Err(IrError::LiveUse)
+    );
+    assert_eq!(module.require(root).unwrap().source_loc, location);
+    assert_eq!(module.require(ty).unwrap().source_loc, location);
+    assert_eq!(module.require(user).unwrap().operand(0), Some(hint));
+    module.retire_subtree(user).unwrap();
+    strip_front_end_only_instructions(&mut module, options).unwrap();
+    assert!(!module.require(root).unwrap().source_loc.is_valid());
+    assert!(module.inst(hint).is_none());
+}
+
+#[test]
+fn bounds_check_rejects_missing_index_slots() {
+    use crate::check_out_of_bound_access::check_for_out_of_bound_access;
+    for op in [IrOp::GetElement, IrOp::GetElementPtr] {
+        let mut module = IrModule::new();
+        let root = module.root();
+        let func = create(&mut module, root, IrOp::Func, None, &[]);
+        let block = create(&mut module, func, IrOp::Block, None, &[]);
+        let base = create(&mut module, block, IrOp::Param, None, &[]);
+        create(&mut module, block, op, None, &[base]);
+        let mut sink = DiagnosticSink::default();
+        assert!(matches!(
+            check_for_out_of_bound_access(&module, &mut sink),
+            Err(IrDiagnosticError::Ir(IrError::InvalidOperand))
+        ));
+        assert_eq!(sink.error_count(), 0);
+    }
+}

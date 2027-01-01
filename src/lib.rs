@@ -114,6 +114,24 @@ pub mod ir_insts_info;
 #[path = "../source/slang/ir/slang-ir-insts-stable-names.rs"]
 pub mod ir_insts_stable_names;
 
+#[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
+pub mod ir_strip_debug_info;
+
+#[path = "../source/slang/ir-passes/slang-ir-strip-legalization-insts.rs"]
+pub mod ir_strip_legalization_insts;
+
+#[path = "../source/slang/ir-passes/slang-ir-strip.rs"]
+pub mod ir_strip;
+
+#[path = "../source/slang/ir-passes/slang-check-out-of-bound-access.rs"]
+pub mod check_out_of_bound_access;
+
+#[path = "../source/slang/ir-passes/slang-ir-check-optional-none-usage.rs"]
+pub mod ir_check_optional_none_usage;
+
+#[path = "../source/slang/ir-passes/slang-ir-missing-return.rs"]
+pub mod ir_missing_return;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 

@@ -3,8 +3,14 @@
 #include "core/slang-blob.h"
 #include "core/slang-riff.h"
 #include "core/slang-writer.h"
+#include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-check-optional-none-usage.h"
 #include "slang/ir-passes/slang-ir-dce.h"
 #include "slang/ir-passes/slang-ir-dominators.h"
+#include "slang/ir-passes/slang-ir-missing-return.h"
+#include "slang/ir-passes/slang-ir-strip-debug-info.h"
+#include "slang/ir-passes/slang-ir-strip-legalization-insts.h"
+#include "slang/ir-passes/slang-ir-strip.h"
 #include "slang/ir-passes/slang-legalize-types.h"
 #include "slang/ir/slang-ir-clone.h"
 #include "slang/ir/slang-ir-insts.h"
@@ -2801,8 +2807,228 @@ static int exerciseSignatures()
     return 0;
 }
 
+static int exerciseStrip()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    auto* integer = builder.getIntType();
+    auto* one = builder.getIntValue(integer, 1);
+    auto* source = builder.emitDebugSource(toSlice("strip.slang"), toSlice("// test"), false);
+    auto* unit = builder.emitDebugCompilationUnit(source);
+    auto* name = builder.getStringValue(toSlice("entry"));
+    auto* signature = builder.getFuncType(0, nullptr, integer);
+    auto* debug = builder.emitDebugFunction(name, one, one, source, signature, unit);
+    auto* func = builder.createFunc();
+    func->setFullType(signature);
+    builder.addDecoration(func, kIROp_DebugFuncDecoration, debug);
+    builder.addDecoration(func, kIROp_HighLevelDeclDecoration, one);
+    builder.addNameHintDecoration(func, name);
+    root->sourceLoc = SourceLoc::fromRaw(20);
+    func->sourceLoc = SourceLoc::fromRaw(30);
+    builder.setInsertInto(func);
+    auto* block = builder.emitBlock();
+    builder.setInsertInto(block);
+    builder.emitDebugScope(debug, nullptr);
+    builder.emitDebugNoScope();
+    auto* result = builder.emitReturn(one);
+    builder.addDecoration(result, kIROp_InParamProxyVarDecoration, one);
+    result->sourceLoc = SourceLoc::fromRaw(40);
+    auto count = [](IRInst* parent, IROp op)
+    {
+        unsigned n = 0;
+        for (auto* child : parent->getDecorationsAndChildren())
+            n += child->getOp() == op;
+        return n;
+    };
+    IRStripOptions options;
+    stripFrontEndOnlyInstructions(module, options);
+    std::cout << "front\t" << count(func, kIROp_HighLevelDeclDecoration) << '\t'
+              << count(func, kIROp_NameHintDecoration) << '\t'
+              << count(result, kIROp_InParamProxyVarDecoration) << '\t'
+              << result->sourceLoc.getRaw() << '\n';
+    stripDebugInfo(module);
+    std::cout << "debug\t" << count(func, kIROp_DebugFuncDecoration) << '\t'
+              << count(block, kIROp_DebugScope) << '\t' << count(block, kIROp_DebugNoScope) << '\t'
+              << count(root, kIROp_DebugFunction) << '\t' << count(root, kIROp_DebugCompilationUnit)
+              << '\t' << count(root, kIROp_DebugSource) << '\t' << count(block, kIROp_Return)
+              << '\t' << func->sourceLoc.getRaw() << '\n';
+    options.shouldStripNameHints = true;
+    options.stripSourceLocs = true;
+    stripFrontEndOnlyInstructions(module, options);
+    std::cout << "location\t" << count(func, kIROp_NameHintDecoration) << '\t'
+              << root->sourceLoc.getRaw() << '\t' << func->sourceLoc.getRaw() << '\t'
+              << result->sourceLoc.getRaw() << '\n';
+    builder.setInsertInto(root);
+    auto* key = builder.createStructKey();
+    auto* ordinary = builder.createStructType();
+    auto* com = builder.createStructType();
+    builder.addDecoration(com, kIROp_ComInterfaceDecoration);
+    auto* imported = builder.createWitnessTable(ordinary, integer);
+    auto* retained = builder.createWitnessTable(com, integer);
+    builder.addImportDecoration(imported, toSlice("_SLimport"));
+    for (auto* table : {imported, retained})
+    {
+        builder.addDecoration(table, kIROp_KeepAliveDecoration);
+        auto* extra = module->_allocateInst(kIROp_KeepAliveDecoration, 0);
+        extra->insertAtStart(table);
+        std::cout << "pins-before\t" << count(table, kIROp_KeepAliveDecoration) << '\n';
+        builder.createWitnessTableEntry(table, key, one);
+        auto* nested = builder.createWitnessTable(ordinary, builder.createStructType());
+        nested->insertAtEnd(table);
+    }
+    auto* resultTable = builder.createWitnessTable(ordinary, builder.createStructType());
+    auto* nestedResult = builder.createWitnessTable(ordinary, builder.createStructType());
+    auto* associated = builder.createWitnessTableEntry(resultTable, key, nestedResult);
+    nestedResult->insertAtEnd(resultTable);
+    auto* outer = builder.emitGeneric();
+    builder.addImportDecoration(outer, toSlice("_SLgeneric"));
+    builder.setInsertInto(outer);
+    auto* outerBlock = builder.emitBlock();
+    auto* inner = builder.createGeneric();
+    inner->insertAtEnd(outerBlock);
+    builder.emitReturn(inner);
+    builder.setInsertInto(inner);
+    auto* innerBlock = builder.emitBlock();
+    resultTable->insertAtEnd(innerBlock);
+    builder.emitReturn(resultTable);
+    builder.setInsertInto(root);
+    auto* leaf = builder.createWitnessTable(ordinary, builder.createStructType());
+    leaf->insertAtEnd(nestedResult);
+    auto* alias = builder.emitGeneric();
+    builder.addImportDecoration(alias, toSlice("_SLalias"));
+    builder.setInsertInto(alias);
+    builder.emitBlock();
+    builder.emitReturn(nestedResult);
+    builder.setInsertInto(root);
+    stripImportedWitnessTable(module);
+    std::cout << "alias\t" << (findInnerMostGenericReturnVal(alias) == nestedResult) << '\t'
+              << count(nestedResult, kIROp_WitnessTable) << '\n';
+    std::cout << "associated\t" << (associated->getOperand(1) == nestedResult) << '\t'
+              << (nestedResult->getParent() == nullptr) << '\t'
+              << (nestedResult->getFullType() == nullptr) << '\t'
+              << (nestedResult->getOperand(0) == nullptr) << '\n';
+    std::cout << "generic\t" << count(resultTable, kIROp_WitnessTable) << '\t'
+              << count(resultTable, kIROp_WitnessTableEntry) << '\n';
+    std::cout << "import\t" << count(imported, kIROp_WitnessTable) << '\t'
+              << count(imported, kIROp_WitnessTableEntry) << '\t'
+              << count(retained, kIROp_WitnessTable) << '\t'
+              << count(imported, kIROp_ImportDecoration) << '\n';
+    unpinWitnessTables(module);
+    std::cout << "pins\t" << count(imported, kIROp_KeepAliveDecoration) << '\t'
+              << count(retained, kIROp_KeepAliveDecoration) << '\n';
+    auto* param = builder.createGlobalParam(integer);
+    builder.addDecoration(param, kIROp_EntryPointParamDecoration, func);
+    builder.addDecoration(param, kIROp_EntryPointParamDecoration, func);
+    stripLegalizationOnlyInstructions(module);
+    std::cout << "legal\t" << count(param, kIROp_EntryPointParamDecoration) << '\t'
+              << (imported->getFirstDecorationOrChild() == nullptr) << '\t'
+              << count(retained, kIROp_WitnessTableEntry) << '\t'
+              << count(retained, kIROp_WitnessTable) << '\n';
+    return 0;
+}
+
+static int exerciseChecks()
+{
+    Session session;
+    auto module = IRModule::create(&session);
+    auto* root = module->getModuleInst();
+    IRBuilder builder(module);
+    builder.setInsertInto(root);
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    const char* text = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n";
+    auto* file =
+        sources.createSourceFileWithString(PathInfo::makeFromString("checks.slang"), String(text));
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](unsigned line)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + line * 2); };
+    auto* integer = builder.getIntType();
+    auto* optional = builder.getType(kIROp_OptionalType, integer);
+    auto* count = builder.getIntValue(integer, 3);
+    auto* last = builder.getIntValue(integer, 2);
+    auto* negative = builder.getIntValue(integer, -1);
+    auto* array = builder.getArrayTypeBase(kIROp_ArrayType, integer, count);
+    auto* dynamic = builder.getArrayTypeBase(kIROp_UnsizedArrayType, integer, nullptr);
+    auto* ptrArray = builder.getPtrType(array);
+    auto* ptrInt = builder.getPtrType(integer);
+    auto* signature = builder.getFuncType(0, nullptr, integer);
+    auto* func = builder.createFunc();
+    func->setFullType(signature);
+    builder.setInsertInto(func);
+    builder.emitBlock();
+    auto* base = builder.emitParam(array);
+    auto* pointer = builder.emitParam(ptrArray);
+    auto* other = builder.emitParam(dynamic);
+    auto* variable = builder.emitParam(integer);
+    auto* maybe = builder.emitParam(optional);
+    builder.emitElementExtract(integer, base, negative)->sourceLoc = loc(0);
+    builder.emitElementAddress(ptrInt, pointer, count)->sourceLoc = loc(1);
+    builder.emitElementExtract(integer, base, last)->sourceLoc = loc(2);
+    builder.emitElementExtract(integer, base, variable)->sourceLoc = loc(3);
+    builder.emitElementExtract(integer, other, negative)->sourceLoc = loc(4);
+    IRInst* nullableIndex[] = {base, nullptr};
+    builder.emitIntrinsicInst(integer, kIROp_GetElement, 2, nullableIndex)->sourceLoc = loc(4);
+    auto* none = builder.emitMakeOptionalNone(optional);
+    builder.emitGetOptionalValue(none)->sourceLoc = loc(5);
+    builder.emitGetOptionalValue(maybe)->sourceLoc = loc(6);
+    IRInst* args[] = {none};
+    builder.emitIntrinsicInst(nullptr, kIROp_GetOptionalValue, 1, args)->sourceLoc = loc(2);
+    builder.emitMissingReturn()->sourceLoc = loc(7);
+    builder.setInsertInto(root);
+    auto* generic = builder.emitGeneric();
+    builder.setInsertInto(generic);
+    auto* body = builder.emitBlock();
+    auto* inner = builder.createFunc();
+    inner->setFullType(signature);
+    inner->insertAtEnd(body);
+    builder.emitReturn(inner);
+    builder.setInsertInto(inner);
+    builder.emitBlock();
+    auto* param = builder.emitParam(array);
+    builder.emitElementExtract(integer, param, count)->sourceLoc = loc(3);
+    builder.emitGetOptionalValue(builder.emitMakeOptionalNone(optional))->sourceLoc = loc(8);
+    builder.emitMissingReturn()->sourceLoc = loc(9);
+    auto report = [&](DiagnosticSink& sink)
+    {
+        std::cout << "errors\t" << sink.getErrorCount() << '\n';
+        auto output = sink.outputBuffer.getUnownedSlice();
+        std::cout.write(output.begin(), std::streamsize(output.getLength()));
+    };
+    DiagnosticSink basic(&sources, nullptr);
+    checkForOutOfBoundAccess(module, &basic);
+    checkForOptionalNoneUsage(module, &basic);
+    report(basic);
+    for (auto target :
+         {CodeGenTarget::HLSL,
+          CodeGenTarget::GLSL,
+          CodeGenTarget::SPIRV,
+          CodeGenTarget::SPIRVAssembly,
+          CodeGenTarget::WGSL,
+          CodeGenTarget::WGSLSPIRV,
+          CodeGenTarget::WGSLSPIRVAssembly})
+    {
+        for (auto version : {SLANG_LANGUAGE_VERSION_2026, SLANG_LANGUAGE_VERSION_202C})
+        {
+            for (bool warnings : {false, true})
+            {
+                DiagnosticSink sink(&sources, nullptr);
+                checkForMissingReturns(module, &sink, version, target, warnings);
+                report(sink);
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-checks") == 0)
+        return exerciseChecks();
+    if (argc == 2 && std::strcmp(argv[1], "ir-strip") == 0)
+        return exerciseStrip();
     if (argc == 2 && std::strcmp(argv[1], "ir-signatures") == 0)
         return exerciseSignatures();
     if (argc == 2 && std::strcmp(argv[1], "ir-sets") == 0)

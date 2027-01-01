@@ -121,10 +121,14 @@ impl IrModule {
         Ok(())
     }
 
-    pub fn diagnostic_subject(&self, id: InstId) -> Result<IrDiagnosticSubject, IrError> {
-        let location = self.get_diagnostic_pos(Some(id))?;
+    pub fn diagnostic_subject(
+        &self,
+        id: impl Into<Option<InstId>>,
+    ) -> Result<IrDiagnosticSubject, IrError> {
+        let id = id.into();
+        let location = self.get_diagnostic_pos(id)?;
         let mut text = Vec::new();
-        self.append_diagnostic_arg(Some(id), &mut text)?;
+        self.append_diagnostic_arg(id, &mut text)?;
         Ok(IrDiagnosticSubject { location, text })
     }
 
@@ -1757,6 +1761,28 @@ impl IrModule {
 
     pub fn retire_subtree(&mut self, id: InstId) -> Result<(), IrError> {
         self.with_graph_undo(|module, undo| module.retire_subtree_impl(id, undo))
+    }
+
+    /// Remove a forest as Slang's arena does. A surviving edge can still refer
+    /// to the identity of an unlinked instruction with its arguments cleared.
+    pub(crate) fn strip_instruction_forest(&mut self, roots: &[InstId]) -> Result<(), IrError> {
+        // Two imported generics can select the same witness or nested witnesses.
+        // A selected ancestor already removes all its descendants.
+        let selected: indexmap::IndexSet<_> = roots.iter().copied().collect();
+        let mut disjoint = Vec::new();
+        'root: for &id in &selected {
+            let mut parent = self.require(id)?.parent();
+            while let Some(owner) = parent {
+                if selected.contains(&owner) {
+                    continue 'root;
+                }
+                parent = self.require(owner)?.parent();
+            }
+            disjoint.push(id);
+        }
+        self.with_graph_undo(|module, undo| {
+            module.detach_forest(&disjoint, undo, Some(&mut Vec::new()))
+        })
     }
 
     pub(crate) fn retire_subtrees(&mut self, ids: &[InstId]) -> Result<(), IrError> {
