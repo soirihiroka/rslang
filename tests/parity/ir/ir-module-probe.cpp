@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-loop-inversion.h"
 #include "slang/ir-passes/slang-ir-resource-selection-diagnostics.h"
 #include <spirv/unified1/spirv.h>
 #include "slang/ir-passes/slang-ir-insert-debug-value-store.h"
@@ -8342,6 +8343,109 @@ static int exerciseSelectionWarnings()
     return 0;
 }
 
+static int exerciseLoopInversion()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("loop.slang"),
+        String("while\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    for (int mode = 0; mode < 14; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto f = b.createFunc();
+        IRType* arg = i;
+        auto sig = b.getFuncType(1, &arg, i);
+        f->setFullType(sig);
+        auto source = b.emitDebugSource(toSlice("loop.slang"), toSlice("while"), false);
+        auto scope = b.emitDebugFunction(b.getStringValue(toSlice("f")), one, zero, source, sig);
+        b.setInsertInto(f);
+        auto start = b.emitBlock();
+        auto limit = b.emitParam(i);
+        auto header = b.emitBlock();
+        bool indirect = mode == 1 || mode == 2 || mode == 5 || mode == 7;
+        auto bridge = indirect ? b.emitBlock() : nullptr;
+        auto body = b.emitBlock();
+        auto alternative = mode == 10 ? b.emitBlock() : nullptr;
+        auto latch = (mode == 3 || mode == 7 || mode == 10 || mode == 11) ? b.emitBlock() : header;
+        auto exit = b.emitBlock();
+        b.setInsertInto(start);
+        auto debug = b.emitDebugVar(i, source, one, zero, scope);
+        IRInst* initial[] = {zero};
+        auto loop = b.emitLoop(header, exit, latch, mode == 9 ? 0 : 1, initial);
+        loop->sourceLoc = view->getRange().begin;
+        b.addDecoration(loop, kIROp_LoopMaxItersDecoration, one);
+        b.setInsertInto(header);
+        IRInst* index = zero;
+        if (mode != 9)
+        {
+            index = b.emitParam(i);
+            b.addNameHintDecoration(index, toSlice("index"));
+        }
+        for (int j = 0; j < 4; ++j)
+            b.emitDebugNoScope();
+        auto value = b.emitAdd(i, index, one);
+        b.addNameHintDecoration(value, toSlice("value"));
+        auto condition = b.emitLess(value, limit);
+        if (mode == 4 || mode == 11 || mode == 13)
+            b.emitAdd(i, limit, one);
+        if (mode == 4)
+            b.emitAdd(i, limit, one);
+        if (mode == 13)
+            b.emitDebugValue(debug, value);
+        auto leave = indirect ? bridge : exit;
+        if (mode == 6)
+            b.emitBranch(condition, body, exit);
+        else if (mode % 2)
+            b.emitIfElse(condition, body, leave, body);
+        else
+            b.emitIfElse(condition, leave, body, mode == 8 ? exit : body);
+        if (bridge)
+        {
+            b.setInsertInto(bridge);
+            b.emitDebugNoScope();
+            if (mode == 5)
+                b.emitAdd(i, limit, one);
+            b.emitBranch(exit);
+        }
+        b.setInsertInto(body);
+        auto next = b.emitAdd(i, value, index);
+        if (mode == 12)
+            b.addDecoration(next, kIROp_DependsOnDecoration, value);
+        if (mode == 3)
+            b.emitBranch(condition, exit, latch);
+        else if (mode == 7)
+            b.emitBranch(condition, bridge, latch);
+        else if (mode == 10)
+        {
+            b.emitBranch(condition, latch, alternative);
+            b.setInsertInto(alternative);
+            b.emitBranch(latch);
+        }
+        else if (mode == 11)
+            b.emitBranch(latch);
+        if (latch != header)
+            b.setInsertInto(latch);
+        {
+            IRInst* args[] = {next};
+            b.emitBranch(header, mode == 9 ? 0 : 1, args);
+        }
+        b.setInsertInto(exit);
+        b.emitReturn(b.emitAdd(i, value, index));
+        std::cout << mode << ' ' << invertLoops(m) << '\n';
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -8412,6 +8516,8 @@ int main(int argc, char** argv)
         return exerciseDebugStores();
     if (argc == 2 && std::strcmp(argv[1], "ir-selection-warnings") == 0)
         return exerciseSelectionWarnings();
+    if (argc == 2 && std::strcmp(argv[1], "ir-invert-loops") == 0)
+        return exerciseLoopInversion();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

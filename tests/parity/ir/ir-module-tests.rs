@@ -13440,3 +13440,146 @@ fn native_and_rust_match_selection_warnings() -> Result<(), crate::ir::IrDiagnos
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_loop_inversion() -> Result<(), crate::ir::IrError> {
+    use crate::{ir::IrBuilder, ir_loop_inversion::invert_loops};
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources
+        .create_source_file_with_string(PathInfo::from_string(b"loop.slang".to_vec()), b"while\n");
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    for mode in 0..14 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        let source = b.emit_debug_source(b"loop.slang", b"while", false)?;
+        let name = b.get_string_value(b"f")?;
+        let scope = b.emit_debug_function(name, one, zero, source, sig, None)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let start = b.emit_block()?;
+        let limit = b.emit_param(Some(i))?;
+        let header = b.emit_block()?;
+        let bridge = if matches!(mode, 1 | 2 | 5 | 7) {
+            Some(b.emit_block()?)
+        } else {
+            None
+        };
+        let body = b.emit_block()?;
+        let alternative = if mode == 10 {
+            Some(b.emit_block()?)
+        } else {
+            None
+        };
+        let latch = if matches!(mode, 3 | 7 | 10 | 11) {
+            b.emit_block()?
+        } else {
+            header
+        };
+        let exit = b.emit_block()?;
+        b.set_insert_location(InsertLocation::AtEnd(start));
+        let debug = b.emit_debug_var(i, source, one, zero, scope, None)?;
+        let initial = [Some(zero)];
+        let loop_inst = b.emit_loop(header, exit, latch, if mode == 9 { &[] } else { &initial })?;
+        b.set_inst_source_loc(loop_inst, loc)?;
+        b.add_decoration(loop_inst, IrOp::LoopMaxItersDecoration, &[Some(one)])?;
+        b.set_insert_location(InsertLocation::AtEnd(header));
+        let index = if mode == 9 {
+            zero
+        } else {
+            let index = b.emit_param(Some(i))?;
+            b.add_name_hint_decoration(index, b"index")?;
+            index
+        };
+        for _ in 0..4 {
+            b.emit_debug_no_scope()?;
+        }
+        let value = b.emit_add(i, index, one)?;
+        b.add_name_hint_decoration(value, b"value")?;
+        let condition = b.emit_less(value, limit)?;
+        if matches!(mode, 4 | 11 | 13) {
+            b.emit_add(i, limit, one)?;
+        }
+        if mode == 4 {
+            b.emit_add(i, limit, one)?;
+        }
+        if mode == 13 {
+            b.emit_debug_value(debug, value)?;
+        }
+        let leave = bridge.unwrap_or(exit);
+        if mode == 6 {
+            b.emit_conditional_branch(condition, body, exit)?;
+        } else if mode % 2 != 0 {
+            b.emit_if_else(condition, body, leave, body)?;
+        } else {
+            b.emit_if_else(condition, leave, body, if mode == 8 { exit } else { body })?;
+        }
+        if let Some(bridge) = bridge {
+            b.set_insert_location(InsertLocation::AtEnd(bridge));
+            b.emit_debug_no_scope()?;
+            if mode == 5 {
+                b.emit_add(i, limit, one)?;
+            }
+            b.emit_branch(exit, &[])?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(body));
+        let next = b.emit_add(i, value, index)?;
+        if mode == 12 {
+            b.add_decoration(next, IrOp::DependsOnDecoration, &[Some(value)])?;
+        }
+        match mode {
+            3 => {
+                b.emit_conditional_branch(condition, exit, latch)?;
+            }
+            7 => {
+                b.emit_conditional_branch(condition, bridge.unwrap(), latch)?;
+            }
+            10 => {
+                let alt = alternative.unwrap();
+                b.emit_conditional_branch(condition, latch, alt)?;
+                b.set_insert_location(InsertLocation::AtEnd(alt));
+                b.emit_branch(latch, &[])?;
+            }
+            11 => {
+                b.emit_branch(latch, &[])?;
+            }
+            _ => {}
+        }
+        if latch != header {
+            b.set_insert_location(InsertLocation::AtEnd(latch));
+        }
+        let args = [Some(next)];
+        b.emit_branch(header, if mode == 9 { &[] } else { &args })?;
+        b.set_insert_location(InsertLocation::AtEnd(exit));
+        let result = b.emit_add(i, value, index)?;
+        b.emit_return_value(Some(result))?;
+        let changed = invert_loops(&mut m)?;
+        writeln!(output, "{} {}", mode, u8::from(changed)).unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-invert-loops")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

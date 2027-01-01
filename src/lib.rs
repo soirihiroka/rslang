@@ -294,6 +294,9 @@ pub mod ir_insert_debug_value_store;
 #[path = "../source/slang/ir-passes/slang-ir-resource-selection-diagnostics.rs"]
 pub mod ir_resource_selection_diagnostics;
 
+#[path = "../source/slang/ir-passes/slang-ir-loop-inversion.rs"]
+pub mod ir_loop_inversion;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 
