@@ -123,12 +123,15 @@ fn cpu_or_cuda(target: i32) -> bool {
         )
 }
 
+pub(crate) fn is_metal_target(target: i32) -> bool {
+    matches!(
+        target,
+        target::METAL | target::METAL_LIB | target::METAL_LIB_ASM
+    )
+}
+
 pub(crate) fn resources_are_bindless(target: i32) -> bool {
-    cpu_or_cuda(target)
-        || matches!(
-            target,
-            target::METAL | target::METAL_LIB | target::METAL_LIB_ASM
-        )
+    cpu_or_cuda(target) || is_metal_target(target)
 }
 
 /// The Metal parameter block selects the natural rules, including their cache key.

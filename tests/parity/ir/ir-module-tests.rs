@@ -7022,3 +7022,298 @@ fn native_and_rust_match_ir_layout_caches_offsets_and_shift_diagnostics() {
     }
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_parameter_checks_entry_points_and_existential_marks() {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError, LayoutResourceKind},
+        ir_call_graph::{EntryPointReferenceGraph, build_entry_point_reference_graph},
+        ir_check_push_constant_blocks::*,
+        ir_check_shader_parameter_type::check_for_invalid_shader_parameter_type,
+        ir_check_specialize_generic_with_existential::add_decorations_for_generics_specialized_with_existentials,
+        ir_entry_point_pass::{EntryPointInfo, PerEntryPointPass},
+        type_text_util::compile_target as target,
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-params")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"params.slang".to_vec()),
+        b"a\nb\nc\nd\ne\nf\ng\nh\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n: u32| view.read().unwrap().range().loc_at(2 * n).unwrap();
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[]).unwrap();
+    let one = b.get_int_value(i, 1).unwrap();
+    let v = b.get_type(IrOp::VoidType, &[]).unwrap();
+    let sampler = b.get_type(IrOp::SamplerStateType, &[]).unwrap();
+    let fields = |b: &mut IrBuilder<'_>, owner, tys: [InstId; 2]| {
+        for ty in tys {
+            let key = b.create_struct_key().unwrap();
+            b.create_struct_field(Some(owner), key, ty).unwrap();
+        }
+    };
+    let inner = b.create_struct_type().unwrap();
+    fields(&mut b, inner, [inner, sampler]);
+    let buffer = b
+        .get_type(IrOp::ConstantBufferType, &[Some(inner)])
+        .unwrap();
+    let bad = b
+        .get_type(IrOp::ParameterBlockType, &[Some(buffer)])
+        .unwrap();
+    b.module_mut().set_source_loc(bad, loc(0)).unwrap();
+    let user = b.create_global_param(Some(bad)).unwrap();
+    b.module_mut().set_source_loc(user, loc(1)).unwrap();
+    b.create_global_param(Some(bad)).unwrap();
+    let both = b.create_struct_type().unwrap();
+    let input = b
+        .get_type(IrOp::SubpassInputType, &[i, one].map(Some))
+        .unwrap();
+    fields(&mut b, both, [buffer, input]);
+    let invalid = b.get_type(IrOp::ParameterBlockType, &[Some(both)]).unwrap();
+    b.module_mut().set_source_loc(invalid, loc(2)).unwrap();
+    let array = b
+        .get_array_type_base(IrOp::ArrayType, input, Some(one), None)
+        .unwrap();
+    let valid = b.get_type(IrOp::ConstantBufferType, &[Some(i)]).unwrap();
+    for ty in [array, valid] {
+        b.get_type(IrOp::ParameterBlockType, &[Some(ty)]).unwrap();
+    }
+    for target in [
+        target::SPIRV,
+        target::METAL,
+        target::METAL_LIB,
+        target::METAL_LIB_ASM,
+    ] {
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        check_for_invalid_shader_parameter_type(b.module(), target, &mut sink).unwrap();
+        assert_eq!(
+            sink.error_count(),
+            if target == target::SPIRV { 0 } else { 2 }
+        );
+        writeln!(output, "metal\t{}", sink.error_count()).unwrap();
+        output.push_str(std::str::from_utf8(sink.output()).unwrap());
+    }
+    let name = |b: &mut IrBuilder<'_>, id, text: &[u8]| {
+        let hint = b.get_string_value(text).unwrap();
+        b.add_decoration(id, IrOp::NameHintDecoration, &[Some(hint)])
+            .unwrap();
+        hint
+    };
+    let uniforms = b.create_struct_type().unwrap();
+    for text in [b"k".as_slice(), b"scale"] {
+        let key = b.create_struct_key().unwrap();
+        name(&mut b, key, text);
+        b.create_struct_field(Some(uniforms), key, i).unwrap();
+    }
+    let key_only = b.create_struct_key().unwrap();
+    name(&mut b, key_only, b"bias");
+    b.set_insert_location(InsertLocation::AtEnd(uniforms));
+    b.emit_inst(IrOp::StructField, None, &[Some(key_only)])
+        .unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let pc = b.create_global_param(Some(i)).unwrap();
+    name(&mut b, pc, b"push");
+    let cb = b
+        .get_type(IrOp::ConstantBufferType, &[Some(uniforms)])
+        .unwrap();
+    let own = b.create_global_param(Some(cb)).unwrap();
+    let pointer = b.get_type(IrOp::PtrType, &[Some(uniforms)]).unwrap();
+    let ptr = b.create_global_param(Some(pointer)).unwrap();
+    let ignored = b.create_global_param(Some(i)).unwrap();
+    for (id, line) in [(pc, 3), (own, 4), (ptr, 5)] {
+        b.module_mut().set_source_loc(id, loc(line)).unwrap();
+    }
+    let plain = b.get_type_layout(IrOp::TypeLayoutBase, &[]).unwrap();
+    let offset = b
+        .get_var_offset_attr(LayoutResourceKind::PushConstantBuffer, 0, 0)
+        .unwrap();
+    let bound = b.get_var_layout(&[plain, offset].map(Some)).unwrap();
+    let unbound = b.get_var_layout(&[Some(plain)]).unwrap();
+    let group = b
+        .get_type_layout(
+            IrOp::ParameterGroupTypeLayout,
+            &[bound, unbound, plain].map(Some),
+        )
+        .unwrap();
+    let wrapped = b
+        .get_type_layout(IrOp::ArrayTypeLayout, &[Some(group)])
+        .unwrap();
+    let outer = b.get_var_layout(&[Some(wrapped)]).unwrap();
+    for (param, layout) in [(pc, bound), (own, outer), (ptr, bound)] {
+        b.add_layout_decoration(param, Some(layout)).unwrap();
+    }
+    for param in [pc, own, ptr, ignored] {
+        write!(
+            output,
+            "{}",
+            u8::from(is_push_constant_block_by_layout(b.module(), param).unwrap())
+        )
+        .unwrap();
+    }
+    assert!(output.ends_with("1110"));
+    output.push('\n');
+    let [helper, main, alt, solo, kernel] = std::array::from_fn(|_| b.create_func().unwrap());
+    b.add_decoration(kernel, IrOp::CudaKernelDecoration, &[])
+        .unwrap();
+    let file_name = b.get_string_value(b"params").unwrap();
+    for (func, text, line) in [
+        (main, b"main".as_slice(), 4),
+        (alt, b"alt", 5),
+        (solo, b"solo", 6),
+    ] {
+        let hint = name(&mut b, func, text);
+        b.add_decoration(
+            func,
+            IrOp::EntryPointDecoration,
+            &[one, hint, file_name].map(Some),
+        )
+        .unwrap();
+        b.module_mut().set_source_loc(func, loc(line)).unwrap();
+    }
+    struct Visit<'a>(&'a mut String);
+    impl PerEntryPointPass for Visit<'_> {
+        fn process_entry_point_impl(
+            &mut self,
+            m: &mut IrModule,
+            info: EntryPointInfo,
+        ) -> Result<(), IrError> {
+            let delta =
+                m.require(info.func)?.source_loc.raw() - m.require(m.root())?.source_loc.raw();
+            writeln!(
+                self.0,
+                "{delta}\t{}",
+                u8::from(m.require(info.decoration)?.parent() == Some(info.func))
+            )
+            .unwrap();
+            Ok(())
+        }
+    }
+    b.module_mut().set_source_loc(root, loc(0)).unwrap();
+    Visit(&mut output).process_module(b.module_mut()).unwrap();
+    for func in [main, alt, solo, kernel] {
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block().unwrap();
+        let args = [pc, if func == alt { ptr } else { own }, ignored].map(Some);
+        b.emit_call(Some(v), helper, &args[..if func == solo { 1 } else { 3 }])
+            .unwrap();
+        b.emit_return().unwrap();
+    }
+    let mut graph = EntryPointReferenceGraph::new();
+    build_entry_point_reference_graph(&mut graph, b.module()).unwrap();
+    let mut sink = DiagnosticSink::new(Some(sources), None);
+    check_for_multiple_push_constant_blocks_per_entry_point(
+        b.module(),
+        &graph,
+        is_push_constant_block_by_layout,
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(sink.error_count(), 2);
+    output.push_str(std::str::from_utf8(sink.output()).unwrap());
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let iface = b.create_interface_type(&[]).unwrap();
+    let key = b.create_struct_key().unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(helper));
+    let block = b.emit_block().unwrap();
+    let mut raw = |op, args: &[InstId]| {
+        let id = m.allocate_inst(op, args.len() as u32).unwrap();
+        m.insert(id, InsertLocation::AtEnd(block)).unwrap();
+        m.set_full_type(id, None).unwrap();
+        for (n, &value) in args.iter().enumerate() {
+            m.init_use(
+                UseId {
+                    user: id,
+                    slot: UseSlot::Operand(n as u32),
+                },
+                Some(value),
+            )
+            .unwrap();
+        }
+        id
+    };
+    let direct = raw(IrOp::Specialize, &[main, i, iface, iface]);
+    raw(IrOp::Call, &[direct]);
+    raw(IrOp::Call, &[direct]);
+    let mut chain = iface;
+    for n in 0..16 {
+        chain = if n % 2 == 1 {
+            raw(IrOp::LookupWitnessMethod, &[chain, key])
+        } else {
+            raw(IrOp::BuiltinCast, &[chain])
+        };
+    }
+    let depth16 = raw(IrOp::Specialize, &[main, chain]);
+    let deeper = raw(IrOp::BuiltinCast, &[chain]);
+    let depth17 = raw(IrOp::Specialize, &[main, deeper]);
+    let mut specs = vec![direct, depth16, depth17];
+    for (op, args) in [
+        (IrOp::TypeEqualityWitness, &[iface, iface][..]),
+        (IrOp::TypeEqualityWitness, &[i, iface]),
+        (IrOp::ExtractExistentialType, &[pc]),
+        (IrOp::ExtractExistentialWitnessTable, &[pc]),
+        (IrOp::MakeExistential, &[pc, iface]),
+    ] {
+        let arg = raw(op, args);
+        specs.push(raw(IrOp::Specialize, &[main, arg]));
+    }
+    add_decorations_for_generics_specialized_with_existentials(&mut m, &mut sink).unwrap();
+    for id in specs {
+        let count = m
+            .decorations(id)
+            .unwrap()
+            .filter(|&d| {
+                m.require(d).unwrap().op() == IrOp::DisallowSpecializationWithExistentialsDecoration
+            })
+            .count();
+        write!(output, "{count}").unwrap();
+    }
+    assert!(output.ends_with("31010111"));
+    output.push('\n');
+    #[derive(Default)]
+    struct Mutate {
+        added: Option<InstId>,
+        visits: usize,
+    }
+    impl PerEntryPointPass for Mutate {
+        fn process_entry_point_impl(
+            &mut self,
+            m: &mut IrModule,
+            info: EntryPointInfo,
+        ) -> Result<(), IrError> {
+            self.visits += 1;
+            if self.added.is_none() {
+                let args = m.require(info.decoration)?.operands().collect::<Vec<_>>();
+                let mut b = IrBuilder::new(m);
+                b.set_insert_location(InsertLocation::After(info.func));
+                let added = b.create_func()?;
+                b.add_decoration(added, IrOp::EntryPointDecoration, &args)?;
+                self.added = Some(added);
+            } else if self.added == Some(info.func) {
+                m.retire_subtree(info.func)?;
+            }
+            Ok(())
+        }
+    }
+    let mut mutate = Mutate::default();
+    mutate.process_module(&mut m).unwrap();
+    assert_eq!(mutate.visits, 2);
+    writeln!(output, "mutate\t{}", mutate.visits).unwrap();
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}

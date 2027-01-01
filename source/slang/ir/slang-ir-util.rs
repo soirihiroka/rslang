@@ -129,23 +129,30 @@ pub(crate) fn struct_field_types(
 }
 
 /// IRFilteredInstList tests through attributed types, then accesses the original child.
+pub(crate) fn struct_field_ids(
+    module: &IrModule,
+    structure: InstId,
+) -> Result<impl Iterator<Item = Result<InstId, IrError>> + '_, IrError> {
+    Ok(module.children(structure)?.filter_map(|child| {
+        module
+            .match_through_attributed_type(Some(child), |op| op.main_op() == IrOp::StructField)
+            .map(|field| field.map(|_| child))
+            .transpose()
+    }))
+}
+
 pub(crate) fn struct_fields(
     module: &IrModule,
     structure: InstId,
 ) -> Result<impl Iterator<Item = Result<(InstId, Option<InstId>), IrError>> + '_, IrError> {
-    Ok(module.children(structure)?.filter_map(|child| {
-        match module
-            .match_through_attributed_type(Some(child), |op| op.main_op() == IrOp::StructField)
-        {
-            Ok(Some(_)) => Some(
-                module
-                    .require(child)
-                    .and_then(|field| field.operands().nth(1).ok_or(IrError::InvalidOperand))
-                    .map(|ty| (child, ty)),
-            ),
-            Ok(None) => None,
-            Err(error) => Some(Err(error)),
-        }
+    Ok(struct_field_ids(module, structure)?.map(|child| {
+        let child = child?;
+        let ty = module
+            .require(child)?
+            .operands()
+            .nth(1)
+            .ok_or(IrError::InvalidOperand)?;
+        Ok((child, ty))
     }))
 }
 

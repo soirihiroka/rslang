@@ -6,9 +6,13 @@
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
 #include "slang/ir-passes/slang-ir-call-graph.h"
 #include "slang/ir-passes/slang-ir-check-optional-none-usage.h"
+#include "slang/ir-passes/slang-ir-check-push-constant-blocks.h"
 #include "slang/ir-passes/slang-ir-check-recursion.h"
+#include "slang/ir-passes/slang-ir-check-shader-parameter-type.h"
+#include "slang/ir-passes/slang-ir-check-specialize-generic-with-existential.h"
 #include "slang/ir-passes/slang-ir-dce.h"
 #include "slang/ir-passes/slang-ir-dominators.h"
+#include "slang/ir-passes/slang-ir-entry-point-pass.h"
 #include "slang/ir-passes/slang-ir-legalize-uniform-buffer-load.h"
 #include "slang/ir-passes/slang-ir-missing-return.h"
 #include "slang/ir-passes/slang-ir-operator-shift-overflow.h"
@@ -3626,8 +3630,215 @@ static int exerciseSize()
     return 0;
 }
 
+static int exerciseParams()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("params.slang"),
+        String("a\nb\nc\nd\ne\nf\ng\nh\n"));
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int n) { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + 2 * n); };
+    auto module = IRModule::create(session);
+    auto* root = module->getModuleInst();
+    IRBuilder b(module);
+    b.setInsertInto(root);
+    auto* i = b.getIntType();
+    auto* one = b.getIntValue(i, 1);
+    auto* v = b.getVoidType();
+    auto* sampler = b.getType(kIROp_SamplerStateType);
+    auto* inner = b.createStructType();
+    b.createStructField(inner, b.createStructKey(), inner);
+    b.createStructField(inner, b.createStructKey(), sampler);
+    auto* buffer = b.getType(kIROp_ConstantBufferType, inner);
+    auto* bad = b.getType(kIROp_ParameterBlockType, buffer);
+    bad->sourceLoc = loc(0);
+    b.createGlobalParam(bad)->sourceLoc = loc(1);
+    b.createGlobalParam(bad);
+    auto* both = b.createStructType();
+    IRInst* inputArgs[] = {i, one};
+    auto* input = b.getType(kIROp_SubpassInputType, 2, inputArgs);
+    b.createStructField(both, b.createStructKey(), buffer);
+    b.createStructField(both, b.createStructKey(), input);
+    b.getType(kIROp_ParameterBlockType, both)->sourceLoc = loc(2);
+    b.getType(kIROp_ParameterBlockType, b.getArrayTypeBase(kIROp_ArrayType, input, one));
+    b.getType(kIROp_ParameterBlockType, b.getType(kIROp_ConstantBufferType, i));
+    for (auto target :
+         {CodeGenTarget::SPIRV,
+          CodeGenTarget::Metal,
+          CodeGenTarget::MetalLib,
+          CodeGenTarget::MetalLibAssembly})
+    {
+        TargetRequest request(session->getBuiltinLinkage(), target);
+        DiagnosticSink sink(&sources, nullptr);
+        checkForInvalidShaderParameterType(module, &request, &sink);
+        auto text = sink.outputBuffer.getUnownedSlice();
+        std::cout << "metal\t" << sink.getErrorCount() << '\n';
+        std::cout.write(text.begin(), std::streamsize(text.getLength()));
+    }
+    auto* uniforms = b.createStructType();
+    for (auto name : {toSlice("k"), toSlice("scale")})
+    {
+        auto* key = b.createStructKey();
+        b.addNameHintDecoration(key, name);
+        b.createStructField(uniforms, key, i);
+    }
+    // Printing the generated block's parameter names only requires the keys.
+    IRInst* keyOnly[] = {b.createStructKey()};
+    b.addNameHintDecoration(keyOnly[0], toSlice("bias"));
+    b.setInsertInto(uniforms);
+    b.emitIntrinsicInst(nullptr, kIROp_StructField, 1, keyOnly);
+    b.setInsertInto(root);
+    auto* pc = b.createGlobalParam(i);
+    b.addNameHintDecoration(pc, toSlice("push"));
+    pc->sourceLoc = loc(3);
+    auto* own = b.createGlobalParam(b.getType(kIROp_ConstantBufferType, uniforms));
+    own->sourceLoc = loc(4);
+    auto* ptr = b.createGlobalParam(b.getPtrType(uniforms));
+    ptr->sourceLoc = loc(5);
+    auto* ignored = b.createGlobalParam(i);
+    auto* plain = IRTypeLayout::Builder(&b).build();
+    IRVarLayout::Builder layout(&b, plain);
+    layout.findOrAddResourceInfo(LayoutResourceKind::PushConstantBuffer)->offset = LayoutOffset(0);
+    auto* bound = layout.build();
+    b.addLayoutDecoration(pc, bound);
+    auto* unbound = IRVarLayout::Builder(&b, plain).build();
+    IRParameterGroupTypeLayout::Builder group(&b);
+    group.setContainerVarLayout(bound);
+    group.setElementVarLayout(unbound);
+    group.setOffsetElementTypeLayout(plain);
+    auto* wrapped = IRArrayTypeLayout::Builder(&b, group.build()).build();
+    auto* outer = IRVarLayout::Builder(&b, wrapped).build();
+    b.addLayoutDecoration(own, outer);
+    b.addLayoutDecoration(ptr, bound);
+    for (auto* param : {pc, own, ptr, ignored})
+        std::cout << isPushConstantBlockByLayout(param);
+    std::cout << '\n';
+    auto* helper = b.createFunc();
+    auto* mainFn = b.createFunc();
+    auto* alt = b.createFunc();
+    auto* solo = b.createFunc();
+    auto* kernel = b.createFunc();
+    b.addCudaKernelDecoration(kernel);
+    auto entry = [&](IRFunc* func, UnownedStringSlice name, int line)
+    {
+        b.addNameHintDecoration(func, name);
+        b.addDecoration(
+            func,
+            kIROp_EntryPointDecoration,
+            one,
+            b.getStringValue(name),
+            b.getStringValue(toSlice("params")));
+        func->sourceLoc = loc(line);
+    };
+    entry(mainFn, toSlice("main"), 4);
+    entry(alt, toSlice("alt"), 5);
+    entry(solo, toSlice("solo"), 6);
+    struct Visit : PerEntryPointPass
+    {
+        void processEntryPointImpl(EntryPointInfo const& info) override
+        {
+            std::cout << (info.func->sourceLoc.getRaw() -
+                          m_module->getModuleInst()->sourceLoc.getRaw())
+                      << '\t' << (info.decoration->getParent() == info.func) << '\n';
+        }
+    };
+    root->sourceLoc = loc(0);
+    Visit().processModule(module);
+    for (auto* fn : {mainFn, alt, solo, kernel})
+    {
+        b.setInsertInto(fn);
+        b.emitBlock();
+        IRInst* args[] = {pc, fn == alt ? ptr : own, ignored};
+        b.emitCallInst(v, helper, fn == solo ? 1 : 3, args);
+        b.emitReturn();
+    }
+    Dictionary<IRInst*, HashSet<IRFunc*>> graph;
+    buildEntryPointReferenceGraph(graph, module);
+    DiagnosticSink sink(&sources, nullptr);
+    checkForMultiplePushConstantBlocksPerEntryPoint(
+        module,
+        graph,
+        isPushConstantBlockByLayout,
+        &sink);
+    auto text = sink.outputBuffer.getUnownedSlice();
+    std::cout.write(text.begin(), std::streamsize(text.getLength()));
+    b.setInsertInto(root);
+    auto* iface = b.createInterfaceType(0, nullptr);
+    auto* key = b.createStructKey();
+    b.setInsertInto(helper);
+    auto* block = b.emitBlock();
+    auto raw = [&](IROp op, std::initializer_list<IRInst*> operands)
+    {
+        auto* inst = module->_allocateInst(op, Int(operands.size()));
+        inst->insertAtEnd(block);
+        inst->typeUse.init(inst, nullptr);
+        Int n = 0;
+        for (auto arg : operands)
+            inst->getOperands()[n++].init(inst, arg);
+        return inst;
+    };
+    auto specialize = [&](IRInst* arg) { return raw(kIROp_Specialize, {mainFn, i, arg, iface}); };
+    auto* direct = specialize(iface);
+    raw(kIROp_Call, {direct});
+    raw(kIROp_Call, {direct});
+    IRInst* chain = iface;
+    for (int n = 0; n < 16; ++n)
+        chain =
+            n % 2 ? raw(kIROp_LookupWitnessMethod, {chain, key}) : raw(kIROp_BuiltinCast, {chain});
+    auto* depth16 = raw(kIROp_Specialize, {mainFn, chain});
+    auto* depth17 = raw(kIROp_Specialize, {mainFn, raw(kIROp_BuiltinCast, {chain})});
+    auto* eq = raw(kIROp_Specialize, {mainFn, raw(kIROp_TypeEqualityWitness, {iface, iface})});
+    auto* plainEq = raw(kIROp_Specialize, {mainFn, raw(kIROp_TypeEqualityWitness, {i, iface})});
+    auto* extract = raw(kIROp_Specialize, {mainFn, raw(kIROp_ExtractExistentialType, {pc})});
+    auto* witness =
+        raw(kIROp_Specialize, {mainFn, raw(kIROp_ExtractExistentialWitnessTable, {pc})});
+    auto* make = raw(kIROp_Specialize, {mainFn, raw(kIROp_MakeExistential, {pc, iface})});
+    addDecorationsForGenericsSpecializedWithExistentials(module, &sink);
+    for (auto* inst : {direct, depth16, depth17, eq, plainEq, extract, witness, make})
+    {
+        int count = 0;
+        for (auto d : inst->getDecorations())
+            count += d->getOp() == kIROp_DisallowSpecializationWithExistentialsDecoration;
+        std::cout << count;
+    }
+    std::cout << '\n';
+    struct Mutate : PerEntryPointPass
+    {
+        IRFunc* added = nullptr;
+        int visits = 0;
+
+        void processEntryPointImpl(EntryPointInfo const& info) override
+        {
+            ++visits;
+            if (!added)
+            {
+                IRBuilder builder(m_module);
+                builder.setInsertAfter(info.func);
+                added = builder.createFunc();
+                auto* d = info.decoration;
+                builder.addDecoration(
+                    added,
+                    kIROp_EntryPointDecoration,
+                    d->getOperand(0),
+                    d->getOperand(1),
+                    d->getOperand(2));
+            }
+            else if (info.func == added)
+                info.func->removeAndDeallocate();
+        }
+    } mutate;
+    mutate.processModule(module);
+    std::cout << "mutate\t" << mutate.visits << '\n';
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-params") == 0)
+        return exerciseParams();
     if (argc == 2 && std::strcmp(argv[1], "ir-size") == 0)
         return exerciseSize();
     if (argc == 2 && std::strcmp(argv[1], "ir-layout") == 0)

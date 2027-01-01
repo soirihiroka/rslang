@@ -16,12 +16,12 @@ use crate::{
         LayoutResourceKind as Kind, VarLayoutBuilder, is_ir_type_op,
     },
     ir_insts_info::IrOp,
+    ir_layout::is_metal_target,
     ir_util::{
         copy_name_hint_and_debug_with_builder, is_work_graph_record_type, struct_field_types,
     },
     rich_diagnostics::{DiagnosticValue, emit_generated},
     type_system_shared::AddressSpace,
-    type_text_util::compile_target,
 };
 
 pub fn is_resource_type(module: &IrModule, ty: Option<InstId>) -> Result<bool, IrError> {
@@ -939,11 +939,7 @@ impl<'a> TypeLegalizationContext<'a> {
         let op = inst.op();
         let original = inst.required_operand(0)?;
         let layout = inst.operands().nth(1).flatten();
-        let metal = matches!(
-            self.target,
-            compile_target::METAL | compile_target::METAL_LIB | compile_target::METAL_LIB_ASM
-        );
-        let legal = if metal
+        let legal = if is_metal_target(self.target)
             && op.main_op() == IrOp::ParameterBlockType
             && !self.policy.should_legalize_parameter_block_element_type()
         {

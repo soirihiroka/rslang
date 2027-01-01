@@ -162,6 +162,18 @@ pub mod ir_layout;
 #[path = "../source/slang/ir-passes/slang-ir-operator-shift-overflow.rs"]
 pub mod ir_operator_shift_overflow;
 
+#[path = "../source/slang/ir-passes/slang-ir-check-push-constant-blocks.rs"]
+pub mod ir_check_push_constant_blocks;
+
+#[path = "../source/slang/ir-passes/slang-ir-check-shader-parameter-type.rs"]
+pub mod ir_check_shader_parameter_type;
+
+#[path = "../source/slang/ir-passes/slang-ir-check-specialize-generic-with-existential.rs"]
+pub mod ir_check_specialize_generic_with_existential;
+
+#[path = "../source/slang/ir-passes/slang-ir-entry-point-pass.rs"]
+pub mod ir_entry_point_pass;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 
