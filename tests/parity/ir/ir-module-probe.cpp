@@ -12944,9 +12944,13 @@ static int exerciseLiveness()
             }
             if (mode == 31 || mode == 32)
             {
-                b.emitLoad(i, x);
-                IRInst* empty = nullptr;
-                result = b.emitIntrinsicInst(i, mode == 31 ? kIROp_Load : kIROp_IntCast, 1, &empty);
+                // Construct the cast with a real operand. The native builder inspects
+                // its input before liveness can observe a cleared operand slot.
+                IRInst* read = b.emitLoad(i, x);
+                IRInst* arg = mode == 31 ? nullptr : read;
+                result = b.emitIntrinsicInst(i, mode == 31 ? kIROp_Load : kIROp_IntCast, 1, &arg);
+                if (mode == 32)
+                    result->setOperand(0, nullptr);
             }
             b.emitReturn(result);
         }
