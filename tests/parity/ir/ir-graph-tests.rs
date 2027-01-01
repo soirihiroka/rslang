@@ -765,10 +765,15 @@ fn failed_rekey_restores_its_use_and_numbering_entry() {
     let root = module.root();
     let left = create(&mut module, root, IrOp::Generic, None, &[]);
     let right = create(&mut module, root, IrOp::Generic, None, &[]);
+    // A generic holds blocks. Only values inside those blocks have distinct local scopes.
+    let left_block = create(&mut module, left, IrOp::Block, None, &[]);
+    let right_block = create(&mut module, right, IrOp::Block, None, &[]);
     let old = create(&mut module, root, IrOp::IntType, None, &[]);
-    let replacement = create(&mut module, right, IrOp::UIntType, None, &[]);
-    let local = create(&mut module, left, IrOp::UIntType, None, &[]);
-    let user = create(&mut module, root, IrOp::AttributedType, None, &[local, old]);
+    let replacement = create(&mut module, right_block, IrOp::Param, None, &[]);
+    let local = create(&mut module, left_block, IrOp::Param, None, &[]);
+    let function = create(&mut module, left_block, IrOp::Func, None, &[]);
+    let body = create(&mut module, function, IrOp::Block, None, &[]);
+    let user = create(&mut module, body, IrOp::TupleType, None, &[local, old]);
     module.restore_numbering_entry(user);
     let newest = create(&mut module, root, IrOp::GlobalParam, Some(old), &[]);
     let before = module.children(root).unwrap().collect::<Vec<_>>();
@@ -777,6 +782,8 @@ fn failed_rekey_restores_its_use_and_numbering_entry() {
         module.replace_uses(old, replacement),
         Err(IrError::InvalidHoistScope)
     );
+    assert_eq!(module.inst(user).unwrap().parent(), Some(body));
+    assert_eq!(module.inst(user).unwrap().operand(1), Some(old));
     assert_eq!(module.canonical_value(user), Ok(Some(user)));
     assert_eq!(module.deduplication.replacement(old), None);
     assert_eq!(module.inst(newest).unwrap().full_type(), Some(old));

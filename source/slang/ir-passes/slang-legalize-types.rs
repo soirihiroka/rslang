@@ -938,7 +938,7 @@ impl<'a> TypeLegalizationContext<'a> {
         let inst = module.require(group)?;
         let op = inst.op();
         let original = inst.required_operand(0)?;
-        let layout = inst.operand(1);
+        let layout = inst.operands().nth(1).flatten();
         let metal = matches!(
             self.target,
             compile_target::METAL | compile_target::METAL_LIB | compile_target::METAL_LIB_ASM
