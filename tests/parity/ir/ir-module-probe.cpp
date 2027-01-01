@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-insert-debug-value-store.h"
 #include "slang/ir-passes/slang-ir-bind-existentials.h"
 #include "slang/ir-passes/slang-ir-lower-bit-cast.h"
 #include "slang/ir-passes/slang-ir-extract-value-from-type.h"
@@ -8049,6 +8050,170 @@ static int exerciseExistentialSlots()
     return 0;
 }
 
+static int exerciseDebugStores()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 5; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto v = b.getVoidType();
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto sampler = b.getType(kIROp_SamplerComparisonStateType);
+        auto opaque = b.getAttributedType(sampler, 0, nullptr);
+        auto samplers = b.getArrayTypeBase(kIROp_ArrayType, sampler, two);
+        auto buffer = b.getType(kIROp_HLSLStructuredBufferType, i);
+        auto vec = b.getVectorType(i, 2);
+        auto record = b.createStructType();
+        auto key = b.createStructKey();
+        b.createStructField(record, key, vec);
+        auto ref = b.getType(kIROp_RefParamType, record);
+        auto out = b.getType(kIROp_OutParamType, i);
+        auto inout = b.getType(kIROp_BorrowInOutParamType, i);
+        auto borrow = b.getType(kIROp_BorrowInParamType, i);
+        auto ptr = b.getType(kIROp_PtrType, i);
+        IRInst* patchArgs[] = {i, two};
+        auto patch = b.getType(kIROp_HLSLInputPatchType, 2, patchArgs);
+        auto stream = b.getType(kIROp_HLSLTriangleStreamType, sampler);
+        auto unsized = b.getType(kIROp_UnsizedArrayType, i);
+        DebugValueStoreContext ctx;
+        IRType* cases[] = {
+            v,
+            i,
+            sampler,
+            opaque,
+            samplers,
+            buffer,
+            vec,
+            record,
+            ref,
+            out,
+            inout,
+            borrow,
+            ptr,
+            patch,
+            stream,
+            unsized};
+        for (auto ty : cases)
+            std::cout << ctx.isDebuggableType(ty) << ctx.isDebugVarTypeSupported(ty);
+        std::cout << ctx.isTypeKind(nullptr) << ctx.isTypeKind(i) << ctx.isTypeKind(b.getTypeKind())
+                  << '\n';
+        auto typeGeneric = b.emitGeneric();
+        b.setInsertInto(typeGeneric);
+        b.emitBlock();
+        b.emitParam(i);
+        auto typeParam = b.emitParam(b.getTypeKind());
+        b.emitParam(b.getTypeKind());
+        b.emitReturn(record);
+        b.setInsertInto(m->getModuleInst());
+        auto tag = b.getType(kIROp_UInt16Type);
+        IRInst* substitutions[] = {one, tag, sampler};
+        auto spec = b.emitSpecializeInst(b.getTypeKind(), typeGeneric, 3, substitutions);
+        std::cout << ctx.isDebuggableType((IRType*)typeParam)
+                  << ctx.isDebuggableType((IRType*)spec)
+                  << ctx.m_mapTypeToDebugability.containsKey(tag) << '\n';
+        auto helper = b.createFunc();
+        IRType* helperTypes[] = {ptr, ptr, i};
+        helper->setFullType(b.getFuncType(3, helperTypes, v));
+        if (mode == 4)
+        {
+            auto generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            b.emitBlock();
+        }
+        auto f = b.createFunc();
+        if (mode == 4)
+        {
+            b.emitReturn(f);
+            b.setInsertInto(m->getModuleInst());
+        }
+        IRType* types[] = {i, sampler, ref, out, inout, borrow};
+        auto sig = b.getFuncType(6, types, v);
+        f->setFullType(sig);
+        auto source = b.emitDebugSource(toSlice("variable.slang"), toSlice("value"), false);
+        auto scope = b.emitDebugFunction(b.getStringValue(toSlice("f")), one, zero, source, sig);
+        if (mode != 3)
+        {
+            b.addDecoration(f, kIROp_DebugFuncDecoration, scope);
+            b.addDecoration(f, kIROp_DebugLocationDecoration, source, one, zero);
+        }
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto input = b.emitParam(i);
+        auto handle = b.emitParam(sampler);
+        auto object = b.emitParam(ref);
+        auto write = b.emitParam(out);
+        auto both = b.emitParam(inout);
+        auto read = b.emitParam(borrow);
+        b.addNameHintDecoration(input, toSlice("input"));
+        b.addNameHintDecoration(object, toSlice("object"));
+        b.addDecoration(object, kIROp_DebugLocationDecoration, source, two, one, scope);
+        auto proxy = b.emitVar(i);
+        b.addDecoration(proxy, kIROp_InParamProxyVarDecoration, input);
+        b.emitStore(proxy, input);
+        auto local = b.emitVar(i);
+        b.addNameHintDecoration(local, toSlice("local"));
+        b.addDecoration(
+            local,
+            kIROp_DebugLocationDecoration,
+            mode == 4 ? nullptr : source,
+            two,
+            mode == 4 ? nullptr : zero,
+            scope);
+        b.emitStore(local, input);
+        b.emitStore(local, nullptr);
+        auto state = b.emitVar(sampler);
+        b.addDecoration(state, kIROp_DebugLocationDecoration, source, one, one, scope);
+        b.emitStore(state, handle);
+        auto skipped = b.emitVar(samplers);
+        b.addDecoration(skipped, kIROp_DebugLocationDecoration, source, two, one, scope);
+        auto field = b.emitFieldAddress(object, key);
+        auto lane = b.emitElementAddress(field, one);
+        b.emitStore(lane, input);
+        IRInst* indices[] = {zero};
+        b.emitSwizzledStore(field, input, 1, indices);
+        b.emitStore(write, input);
+        b.emitStore(both, b.emitLoad(read));
+        IRInst* args[] = {lane, local, input};
+        b.emitCallInst(v, helper, 3, args);
+        auto ret = b.emitReturn();
+        if (mode == 1)
+            ctx.insertDebugValueStore(f);
+        else
+            insertDebugValueStore(ctx, m);
+        b.setInsertBefore(ret);
+        auto extra = b.emitDebugVar(i, source, one, zero, scope);
+        b.emitDebugDeclare(extra, proxy);
+        b.emitDebugDeclare(extra, local);
+        b.emitDebugValue(extra, input);
+        showFunction(f, sources);
+        resolveDebugDeclares(
+            m,
+            [&](IRDebugDeclare* declaration)
+            {
+                auto address = declaration->getAddress();
+                std::cout
+                    << (address == proxy    ? 'p'
+                        : address == local  ? 'l'
+                        : address == object ? 'o'
+                        : address == both   ? 'b'
+                        : address == write  ? 'w'
+                                            : 'r');
+                return mode == 0 || (mode == 2 && address != local && address != both);
+            });
+        std::cout << '\n';
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -8115,6 +8280,8 @@ int main(int argc, char** argv)
         return exerciseBitCasts();
     if (argc == 2 && std::strcmp(argv[1], "ir-bind-existentials") == 0)
         return exerciseExistentialSlots();
+    if (argc == 2 && std::strcmp(argv[1], "ir-debug-stores") == 0)
+        return exerciseDebugStores();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

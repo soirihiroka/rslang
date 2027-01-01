@@ -3803,9 +3803,9 @@ impl IrBuilder<'_> {
     pub fn emit_debug_var(
         &mut self,
         ty: InstId,
-        source: InstId,
-        line: InstId,
-        column: InstId,
+        source: impl Into<Option<InstId>>,
+        line: impl Into<Option<InstId>>,
+        column: impl Into<Option<InstId>>,
         scope: InstId,
         argument_index: Option<InstId>,
     ) -> Result<InstId, IrError> {
@@ -3813,9 +3813,9 @@ impl IrBuilder<'_> {
         self.transact(|builder| {
             let pointer = builder.get_type(IrOp::PtrType, &[Some(ty)])?;
             let args = [
-                Some(source),
-                Some(line),
-                Some(column),
+                source.into(),
+                line.into(),
+                column.into(),
                 Some(scope),
                 argument_index,
             ];
@@ -3838,8 +3838,12 @@ impl IrBuilder<'_> {
         )
     }
 
-    pub fn emit_debug_value(&mut self, variable: InstId, value: InstId) -> Result<InstId, IrError> {
-        self.emit_void(IrOp::DebugValue, [variable, value])
+    pub fn emit_debug_value(
+        &mut self,
+        variable: InstId,
+        value: impl Into<Option<InstId>>,
+    ) -> Result<InstId, IrError> {
+        self.emit_with_basic_result(IrOp::DebugValue, BaseType::Void, &[Some(variable), value.into()])
     }
 
     pub fn emit_debug_declare(

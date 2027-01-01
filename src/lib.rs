@@ -288,6 +288,9 @@ pub mod ir_lower_bit_cast;
 #[path = "../source/slang/ir-passes/slang-ir-bind-existentials.rs"]
 pub mod ir_bind_existentials;
 
+#[path = "../source/slang/ir-passes/slang-ir-insert-debug-value-store.rs"]
+pub mod ir_insert_debug_value_store;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

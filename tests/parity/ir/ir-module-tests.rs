@@ -13095,3 +13095,209 @@ fn native_and_rust_match_existential_bindings() -> Result<(), crate::ir::IrDiagn
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_debug_stores() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder,
+        ir_insert_debug_value_store::{
+            DebugValueStoreContext, insert_debug_value_store, resolve_debug_declares,
+        },
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..5 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let sampler = b.get_type(IrOp::SamplerComparisonStateType, &[])?;
+        let opaque = b.get_attributed_type(sampler, &[])?;
+        let samplers = b.get_array_type_base(IrOp::ArrayType, sampler, Some(two), None)?;
+        let buffer = b.get_type(IrOp::HLSLStructuredBufferType, &[Some(i)])?;
+        let vec = b.get_vector_type(i, 2)?;
+        let record = b.create_struct_type()?;
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(record), key, vec)?;
+        let reference = b.get_type(IrOp::RefParamType, &[Some(record)])?;
+        let out = b.get_type(IrOp::OutParamType, &[Some(i)])?;
+        let inout = b.get_type(IrOp::BorrowInOutParamType, &[Some(i)])?;
+        let borrow = b.get_type(IrOp::BorrowInParamType, &[Some(i)])?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+        let patch = b.get_type(IrOp::HLSLInputPatchType, &[i, two].map(Some))?;
+        let stream = b.get_type(IrOp::HLSLTriangleStreamType, &[Some(sampler)])?;
+        let unbounded = b.get_type(IrOp::UnsizedArrayType, &[Some(i)])?;
+        let mut ctx = DebugValueStoreContext::default();
+        for ty in [
+            v, i, sampler, opaque, samplers, buffer, vec, record, reference, out, inout, borrow,
+            ptr, patch, stream, unbounded,
+        ] {
+            write!(
+                output,
+                "{}{}",
+                u8::from(ctx.is_debuggable_type(b.module(), ty)?),
+                u8::from(ctx.is_debug_var_type_supported(b.module(), ty)?)
+            )
+            .unwrap();
+        }
+        let kind = b.get_type(IrOp::TypeKind, &[])?;
+        writeln!(
+            output,
+            "{}{}{}",
+            u8::from(ctx.is_type_kind(b.module(), None)?),
+            u8::from(ctx.is_type_kind(b.module(), Some(i))?),
+            u8::from(ctx.is_type_kind(b.module(), Some(kind))?)
+        )
+        .unwrap();
+        let type_generic = b.emit_generic()?;
+        b.set_insert_location(InsertLocation::AtEnd(type_generic));
+        b.emit_block()?;
+        b.emit_param(Some(i))?;
+        let type_param = b.emit_param(Some(kind))?;
+        b.emit_param(Some(kind))?;
+        b.emit_return_value(Some(record))?;
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let tag = b.get_type(IrOp::UInt16Type, &[])?;
+        let spec = b.emit_specialize(Some(kind), type_generic, &[one, tag, sampler].map(Some))?;
+        writeln!(
+            output,
+            "{}{}{}",
+            u8::from(ctx.is_debuggable_type(b.module(), type_param)?),
+            u8::from(ctx.is_debuggable_type(b.module(), spec)?),
+            u8::from(ctx.map_type_to_debugability.contains_key(&tag))
+        )
+        .unwrap();
+        let helper = b.create_func()?;
+        let helper_ty = b.get_func_type(v, &[ptr, ptr, i], None)?;
+        b.set_full_type(helper, helper_ty)?;
+        if mode == 4 {
+            let generic = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            b.emit_block()?;
+        }
+        let f = b.create_func()?;
+        if mode == 4 {
+            b.emit_return_value(Some(f))?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+        }
+        let sig = b.get_func_type(v, &[i, sampler, reference, out, inout, borrow], None)?;
+        b.set_full_type(f, sig)?;
+        let source = b.emit_debug_source(b"variable.slang", b"value", false)?;
+        let name = b.get_string_value(b"f")?;
+        let scope = b.emit_debug_function(name, one, zero, source, sig, None)?;
+        if mode != 3 {
+            b.add_decoration(f, IrOp::DebugFuncDecoration, &[Some(scope)])?;
+            b.add_decoration(
+                f,
+                IrOp::DebugLocationDecoration,
+                &[source, one, zero].map(Some),
+            )?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let input = b.emit_param(Some(i))?;
+        let handle = b.emit_param(Some(sampler))?;
+        let object = b.emit_param(Some(reference))?;
+        let write = b.emit_param(Some(out))?;
+        let both = b.emit_param(Some(inout))?;
+        let read = b.emit_param(Some(borrow))?;
+        b.add_name_hint_decoration(input, b"input")?;
+        b.add_name_hint_decoration(object, b"object")?;
+        b.add_decoration(
+            object,
+            IrOp::DebugLocationDecoration,
+            &[source, two, one, scope].map(Some),
+        )?;
+        let proxy = b.emit_var(i, None)?;
+        b.add_decoration(proxy, IrOp::InParamProxyVarDecoration, &[Some(input)])?;
+        b.emit_store(proxy, input)?;
+        let local = b.emit_var(i, None)?;
+        b.add_name_hint_decoration(local, b"local")?;
+        b.add_decoration(
+            local,
+            IrOp::DebugLocationDecoration,
+            &[
+                (mode != 4).then_some(source),
+                Some(two),
+                (mode != 4).then_some(zero),
+                Some(scope),
+            ],
+        )?;
+        b.emit_store(local, input)?;
+        b.emit_store(local, None)?;
+        let state = b.emit_var(sampler, None)?;
+        b.add_decoration(
+            state,
+            IrOp::DebugLocationDecoration,
+            &[source, one, one, scope].map(Some),
+        )?;
+        b.emit_store(state, handle)?;
+        let skipped = b.emit_var(samplers, None)?;
+        b.add_decoration(
+            skipped,
+            IrOp::DebugLocationDecoration,
+            &[source, two, one, scope].map(Some),
+        )?;
+        let field = b.emit_field_address(object, key)?;
+        let lane = b.emit_element_address(field, one)?;
+        b.emit_store(lane, input)?;
+        b.emit_swizzled_store(field, input, &[Some(zero)])?;
+        b.emit_store(write, input)?;
+        let value = b.emit_load(read)?;
+        b.emit_store(both, value)?;
+        b.emit_call(Some(v), helper, &[lane, local, input].map(Some))?;
+        let ret = b.emit_return()?;
+        if mode == 1 {
+            ctx.insert_debug_value_store(b.module_mut(), f)?;
+        } else {
+            insert_debug_value_store(&mut ctx, b.module_mut())?;
+        }
+        b.set_insert_location(InsertLocation::Before(ret));
+        let extra = b.emit_debug_var(i, source, one, zero, scope, None)?;
+        b.emit_debug_declare(extra, proxy)?;
+        b.emit_debug_declare(extra, local)?;
+        b.emit_debug_value(extra, input)?;
+        show_function(&m, f, &sources, &mut output);
+        resolve_debug_declares(&mut m, |m, id| {
+            let address = m.require(id).unwrap().operand(1).unwrap();
+            output.push(if address == proxy {
+                b'p'
+            } else if address == local {
+                b'l'
+            } else if address == object {
+                b'o'
+            } else if address == both {
+                b'b'
+            } else if address == write {
+                b'w'
+            } else {
+                b'r'
+            });
+            mode == 0 || (mode == 2 && address != local && address != both)
+        })?;
+        output.push(b'\n');
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-debug-stores")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
