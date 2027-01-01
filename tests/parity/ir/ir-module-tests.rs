@@ -19778,3 +19778,272 @@ fn native_and_rust_match_non_uniform_index() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_simplify_for_emit() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        capability::CapabilitySet, ir::IrBuilder, ir_simplify_for_emit::simplify_for_emit,
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..53 {
+        let format = match mode {
+            41 | 42 => t::SPIRV,
+            _ if mode % 2 == 1 => t::CUDA_SOURCE,
+            _ => t::CPP_SOURCE,
+        };
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let arr = b.get_array_type(i, Some(two), None)?;
+        let vec = b.get_vector_type(i, 2)?;
+        let small = b.get_vector_type(i, 1)?;
+        let mat = b.get_type(IrOp::MatrixType, &[i, two, two, zero].map(Some))?;
+        let record = b.create_struct_type()?;
+        let key = b.create_struct_key()?;
+        let second = b.create_struct_key()?;
+        if mode == 46 {
+            b.set_insert_location(InsertLocation::AtEnd(record));
+            b.emit_inst(IrOp::StructField, None, &[None, Some(i)])?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+        } else {
+            b.create_struct_field(Some(record), key, i)?;
+        }
+        b.create_struct_field(Some(record), second, if mode == 4 { arr } else { i })?;
+        let helper = b.create_func()?;
+        let sig = b.get_func_type(i, &[small, vec], None)?;
+        b.set_full_type(helper, sig)?;
+        if mode != 40 {
+            b.add_target_intrinsic_decoration(
+                helper,
+                &CapabilitySet::default(),
+                b"intrinsic",
+                None,
+            )?;
+        }
+        let observer = if mode >= 44 && mode <= 48 && mode != 46 {
+            let callee = b.create_func()?;
+            let pointer = b.get_type(IrOp::PtrType, &[Some(i)])?;
+            let sig = b.get_func_type(i, &[pointer], None)?;
+            b.set_full_type(callee, sig)?;
+            if mode == 45 || mode == 48 {
+                b.add_decoration(callee, IrOp::ReadNoneDecoration, &[])?;
+            }
+            Some(callee)
+        } else {
+            None
+        };
+        let external = if mode == 47 || mode == 48 {
+            Some(b.create_global_var(i, None)?)
+        } else {
+            None
+        };
+        let image = if mode >= 50 {
+            let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+            let args = [
+                i,
+                shape,
+                zero,
+                zero,
+                zero,
+                one,
+                zero,
+                b.get_int_value(u, 0)?,
+                zero,
+            ]
+            .map(Some);
+            let tex = b.get_type(IrOp::TextureType, &args)?;
+            Some((
+                b.create_global_param(Some(tex))?,
+                b.get_array_type(tex, Some(two), None)?,
+            ))
+        } else {
+            None
+        };
+        let global = if mode == 43 {
+            let input = b.create_global_param(Some(vec))?;
+            Some(b.emit_add(vec, input, one)?)
+        } else {
+            None
+        };
+        if mode == 17 {
+            let g = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(g));
+            b.emit_block()?;
+        }
+        let f = b.create_func()?;
+        if mode == 17 {
+            b.emit_return_value(Some(f))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let p = b.emit_param(Some(i))?;
+        let mut value = one;
+        if mode <= 5 || mode == 17 || mode == 46 {
+            let structure = matches!(mode, 0 | 4 | 5 | 46);
+            let ty = if structure { record } else { arr };
+            let local = b.emit_var(ty, None)?;
+            b.emit_add(i, p, one)?;
+            let extra = if mode == 4 {
+                b.emit_make_array_from_element(arr, p)?
+            } else {
+                one
+            };
+            let values = [Some(p), Some(extra)];
+            let init = if structure {
+                b.emit_make_struct(Some(ty), &values)?
+            } else if mode == 2 {
+                b.emit_make_array_from_element(ty, p)?
+            } else {
+                b.emit_make_array(Some(ty), &values)?
+            };
+            b.emit_store(local, init)?;
+            if mode == 3 {
+                let another = b.emit_var(arr, None)?;
+                b.emit_store(another, init)?;
+            }
+            if mode == 5 {
+                value = init;
+            }
+        } else if mode == 49 {
+            value = b.emit_load_as(Some(i), None)?;
+        } else if let Some((image, tex_array)) = image {
+            let ty = if mode == 52 { i } else { tex_array };
+            let local = b.emit_var(ty, None)?;
+            value = b.emit_load_as(Some(ty), local)?;
+            let void = b.get_type(IrOp::VoidType, &[])?;
+            if mode == 50 {
+                b.emit_inst(IrOp::ImageStore, Some(void), &[image, zero, one].map(Some))?;
+            } else {
+                b.emit_inst(IrOp::MetalTextureFence, Some(void), &[Some(image)])?;
+            }
+        } else if let Some(observer) = observer {
+            let arg = b.emit_var(i, None)?;
+            let read = b.emit_load_as(Some(i), external.unwrap_or(arg))?;
+            b.emit_call(Some(i), observer, &[Some(arg)])?;
+            value = b.emit_add(i, read, p)?;
+        } else if mode <= 12 {
+            let x = b.emit_var(i, None)?;
+            let y = b.emit_var(i, None)?;
+            b.emit_add(i, p, one)?;
+            b.emit_store(x, p)?;
+            let read = b.emit_load_as(Some(i), x)?;
+            if mode == 7 || mode == 11 {
+                b.emit_store(x, one)?;
+            }
+            if mode == 8 {
+                b.emit_store(y, p)?;
+            }
+            if mode == 9 {
+                let end = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                b.emit_branch(end, &[])?;
+                b.set_insert_location(InsertLocation::AtEnd(end));
+            }
+            if mode == 11 || mode == 12 {
+                b.emit_add(i, read, one)?;
+            }
+            if mode != 10 {
+                value = b.emit_add(i, read, read)?;
+            }
+        } else if mode <= 16 {
+            let obj = b.get_poison(if mode == 13 { arr } else { record })?;
+            let v = if mode == 13 {
+                b.emit_element_extract_as(Some(i), obj, one)?
+            } else {
+                b.emit_field_extract_as(i, obj, key)?
+            };
+            if mode == 15 {
+                let end = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                b.emit_branch(end, &[])?;
+                b.set_insert_location(InsertLocation::AtEnd(end));
+            }
+            if mode != 14 {
+                b.emit_add(i, p, one)?;
+            }
+            if mode != 16 {
+                value = b.emit_add(i, v, v)?;
+            }
+        } else if matches!(mode, 39 | 40 | 42) {
+            let values = [b.get_poison(small)?, b.get_poison(vec)?];
+            value = b.emit_call(Some(i), helper, &values.map(Some))?;
+        } else if mode == 43 {
+            value = global.unwrap();
+        } else {
+            let ops = [
+                IrOp::Add,
+                IrOp::Sub,
+                IrOp::Mul,
+                IrOp::Div,
+                IrOp::IRem,
+                IrOp::FRem,
+                IrOp::And,
+                IrOp::Or,
+                IrOp::BitAnd,
+                IrOp::BitOr,
+                IrOp::BitXor,
+                IrOp::Leq,
+                IrOp::Less,
+                IrOp::Geq,
+                IrOp::Greater,
+                IrOp::Eql,
+                IrOp::Neq,
+                IrOp::Lsh,
+                IrOp::Rsh,
+            ];
+            let op = if mode <= 36 {
+                ops[mode - 18]
+            } else {
+                IrOp::Add
+            };
+            let ty = if mode == 37 || mode == 38 { mat } else { vec };
+            let left = b.get_poison(ty)?;
+            let scalar = if mode == 35 || mode == 36 {
+                b.get_int_value(u, 2)?
+            } else {
+                p
+            };
+            let operands = if mode % 2 == 1 {
+                [left, scalar]
+            } else {
+                [scalar, left]
+            };
+            value = b.emit_inst(op, Some(ty), &operands.map(Some))?;
+        }
+        let sig = b.get_func_type(b.module().data_type(value)?, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        b.emit_return_value(Some(value))?;
+        simplify_for_emit(&mut m, format)?;
+        writeln!(output, "case {mode}").unwrap();
+        if let Some(id) = global {
+            show_function(&m, id, &sources, &mut output);
+        }
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-simplify-for-emit")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

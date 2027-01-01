@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-simplify-for-emit.h"
 #include "slang/ir-passes/slang-ir-float-non-uniform-resource-index.h"
 #include "slang/ir-passes/slang-ir-liveness.h"
 #include "slang/ir-passes/slang-ir-explicit-global-init.h"
@@ -13181,6 +13182,212 @@ static int exerciseNonUniformIndex()
     return 0;
 }
 
+static int exerciseSimplifyForEmit()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 53; mode++)
+    {
+        auto format = mode == 41 || mode == 42 ? CodeGenTarget::SPIRV
+                      : mode % 2               ? CodeGenTarget::CUDASource
+                                               : CodeGenTarget::CPPSource;
+        TargetRequest req(session->getBuiltinLinkage(), format);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        IRType* i = b.getIntType();
+        auto u = b.getUIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto arr = b.getArrayType(i, two);
+        auto vec = b.getVectorType(i, 2);
+        auto small = b.getVectorType(i, 1);
+        IRInst* dims[] = {i, two, two, zero};
+        auto mat = b.getType(kIROp_MatrixType, 4, dims);
+        auto record = b.createStructType();
+        auto key = b.createStructKey();
+        auto second = b.createStructKey();
+        b.createStructField(record, mode == 46 ? nullptr : key, i);
+        b.createStructField(record, second, mode == 4 ? static_cast<IRType*>(arr) : i);
+        auto helper = b.createFunc();
+        IRType* types[] = {small, vec};
+        helper->setFullType(b.getFuncType(2, types, i));
+        if (mode != 40)
+            b.addTargetIntrinsicDecoration(helper, CapabilitySet(), toSlice("intrinsic"));
+        IRFunc* observer = nullptr;
+        IRInst* external = nullptr;
+        if (mode >= 44 && mode <= 48 && mode != 46)
+        {
+            observer = b.createFunc();
+            IRType* pointer = b.getPtrType(i);
+            observer->setFullType(b.getFuncType(1, &pointer, i));
+            if (mode == 45 || mode == 48)
+                b.addDecoration(observer, kIROp_ReadNoneDecoration);
+            if (mode >= 47)
+                external = b.createGlobalVar(i);
+        }
+        IRInst* image = nullptr;
+        IRType* texArray = nullptr;
+        if (mode >= 50)
+        {
+            auto shape = b.getType(kIROp_TextureShape2DType);
+            IRInst* args[] = {i, shape, zero, zero, zero, one, zero, b.getIntValue(u, 0), zero};
+            auto tex = b.getType(kIROp_TextureType, 9, args);
+            image = b.createGlobalParam(tex);
+            texArray = b.getArrayType(tex, two);
+        }
+        IRInst* global = nullptr;
+        if (mode == 43)
+        {
+            auto input = b.createGlobalParam(vec);
+            global = b.emitAdd(vec, input, one);
+        }
+        if (mode == 17)
+        {
+            auto g = b.emitGeneric();
+            b.setInsertInto(g);
+            b.emitBlock();
+        }
+        auto f = b.createFunc();
+        if (mode == 17)
+            b.emitReturn(f);
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        IRInst* p = b.emitParam(i);
+        IRInst* value = one;
+        if (mode <= 5 || mode == 17 || mode == 46)
+        {
+            IRInst* values[] = {p, one};
+            bool structure = mode == 0 || mode == 4 || mode == 5 || mode == 46;
+            auto ty = structure ? static_cast<IRType*>(record) : arr;
+            auto local = b.emitVar(ty);
+            b.emitAdd(i, p, one);
+            if (mode == 4)
+                values[1] = b.emitMakeArrayFromElement(arr, p);
+            IRInst* init = structure   ? b.emitMakeStruct(ty, 2, values)
+                           : mode == 2 ? b.emitMakeArrayFromElement(ty, p)
+                                       : b.emitMakeArray(ty, 2, values);
+            b.emitStore(local, init);
+            if (mode == 3)
+                b.emitStore(b.emitVar(arr), init);
+            if (mode == 5)
+                value = init;
+        }
+        else if (mode == 49)
+        {
+            value = b.emitLoad(i, nullptr);
+        }
+        else if (mode >= 50)
+        {
+            IRType* ty = mode == 52 ? i : texArray;
+            auto local = b.emitVar(ty);
+            value = b.emitLoad(ty, local);
+            if (mode == 50)
+            {
+                IRInst* ops[] = {image, zero, one};
+                b.emitIntrinsicInst(b.getVoidType(), kIROp_ImageStore, 3, ops);
+            }
+            else
+                b.emitIntrinsicInst(b.getVoidType(), kIROp_MetalTextureFence, 1, &image);
+        }
+        else if (observer)
+        {
+            IRInst* arg = b.emitVar(i);
+            auto read = b.emitLoad(i, external ? external : arg);
+            b.emitCallInst(i, observer, 1, &arg);
+            value = b.emitAdd(i, read, p);
+        }
+        else if (mode <= 12)
+        {
+            auto x = b.emitVar(i);
+            auto y = b.emitVar(i);
+            b.emitAdd(i, p, one);
+            b.emitStore(x, p);
+            auto read = b.emitLoad(i, x);
+            if (mode == 7 || mode == 11)
+                b.emitStore(x, one);
+            if (mode == 8)
+                b.emitStore(y, p);
+            if (mode == 9)
+            {
+                auto end = b.emitBlock();
+                b.setInsertInto(entry);
+                b.emitBranch(end);
+                b.setInsertInto(end);
+            }
+            if (mode == 11 || mode == 12)
+                b.emitAdd(i, read, one);
+            if (mode != 10)
+                value = b.emitAdd(i, read, read);
+        }
+        else if (mode <= 16)
+        {
+            auto obj = b.getPoison(mode == 13 ? static_cast<IRType*>(arr) : record);
+            auto v =
+                mode == 13 ? b.emitElementExtract(i, obj, one) : b.emitFieldExtract(i, obj, key);
+            if (mode == 15)
+            {
+                auto end = b.emitBlock();
+                b.setInsertInto(entry);
+                b.emitBranch(end);
+                b.setInsertInto(end);
+            }
+            if (mode != 14)
+                b.emitAdd(i, p, one);
+            if (mode != 16)
+                value = b.emitAdd(i, v, v);
+        }
+        else if (mode == 39 || mode == 40 || mode == 42)
+        {
+            IRInst* values[] = {b.getPoison(small), b.getPoison(vec)};
+            value = b.emitCallInst(i, helper, 2, values);
+        }
+        else if (mode == 43)
+            value = global;
+        else
+        {
+            IROp ops[] = {
+                kIROp_Add,
+                kIROp_Sub,
+                kIROp_Mul,
+                kIROp_Div,
+                kIROp_IRem,
+                kIROp_FRem,
+                kIROp_And,
+                kIROp_Or,
+                kIROp_BitAnd,
+                kIROp_BitOr,
+                kIROp_BitXor,
+                kIROp_Leq,
+                kIROp_Less,
+                kIROp_Geq,
+                kIROp_Greater,
+                kIROp_Eql,
+                kIROp_Neq,
+                kIROp_Lsh,
+                kIROp_Rsh};
+            auto op = mode <= 36 ? ops[mode - 18] : kIROp_Add;
+            IRType* ty = mode == 37 || mode == 38 ? mat : vec;
+            auto left = b.getPoison(ty);
+            IRInst* scalar =
+                mode == 35 || mode == 36 ? static_cast<IRInst*>(b.getIntValue(u, 2)) : p;
+            IRInst* operands[] = {mode % 2 ? left : scalar, mode % 2 ? scalar : left};
+            value = b.emitIntrinsicInst(ty, op, 2, operands);
+        }
+        f->setFullType(b.getFuncType(1, &i, value->getDataType()));
+        b.emitReturn(value);
+        simplifyForEmit(m, &req);
+        std::cout << "case " << mode << "\n";
+        if (global)
+            showFunction(global, sources);
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -13305,6 +13512,8 @@ int main(int argc, char** argv)
         return exerciseLiveness();
     if (argc == 2 && std::strcmp(argv[1], "ir-non-uniform-index") == 0)
         return exerciseNonUniformIndex();
+    if (argc == 2 && std::strcmp(argv[1], "ir-simplify-for-emit") == 0)
+        return exerciseSimplifyForEmit();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

@@ -6416,8 +6416,12 @@ impl IrBuilder<'_> {
         self.emit_inst(IrOp::DiffParamRef, ty, &[Some(param)])
     }
 
-    pub fn emit_load_as(&mut self, ty: Option<InstId>, ptr: InstId) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::Load, ty, &[Some(ptr)])
+    pub fn emit_load_as(
+        &mut self,
+        ty: Option<InstId>,
+        ptr: impl Into<Option<InstId>>,
+    ) -> Result<InstId, IrError> {
+        self.emit_inst(IrOp::Load, ty, &[ptr.into()])
     }
 
     pub fn emit_load_with_alignment(
@@ -6731,7 +6735,7 @@ impl IrBuilder<'_> {
         &mut self,
         ty: InstId,
         base: InstId,
-        key: InstId,
+        key: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
         self.transact(|builder| {
             let is_pointer = |op: IrOp| op.is_in(IrOp::FirstPtrTypeBase, IrOp::LastPtrTypeBase);
@@ -6752,7 +6756,7 @@ impl IrBuilder<'_> {
                 return Err(IrError::InvalidPayload);
             }
             let result = builder.maybe_propagate_address_space(base, ty)?;
-            builder.emit_inst(IrOp::FieldAddress, Some(result), &[Some(base), Some(key)])
+            builder.emit_inst(IrOp::FieldAddress, Some(result), &[Some(base), key.into()])
         })
     }
 }
