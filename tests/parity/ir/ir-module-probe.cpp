@@ -16074,7 +16074,8 @@ static int exerciseUninitializedUses()
             auto op = mode == 73   ? kIROp_VerticesType
                       : mode == 74 ? kIROp_IndicesType
                                    : kIROp_PrimitivesType;
-            param = b.getType(kIROp_OutParamType, b.getType(op, i, b.getIntValue(3)));
+            IRInst* meshArgs[] = {i, b.getIntValue(3)};
+            param = b.getType(kIROp_OutParamType, b.getType(op, 2, meshArgs));
         }
         if (mode == 66)
         {
