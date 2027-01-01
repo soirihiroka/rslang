@@ -113,8 +113,35 @@ fn file_factory_owns_the_stream_and_autoflush_exposes_bytes() {
         if cfg!(windows) { OK } else { FAIL }
     );
     assert_eq!(helper.write(b"a\0b\n"), OK);
-    assert_eq!(fs::read(&path).unwrap(), b"a\0b\n");
+    // The factory uses fopen_s on Windows, which denies concurrent opens.
+    #[cfg(windows)]
+    assert_eq!(fs::File::open(&path).unwrap_err().raw_os_error(), Some(32));
     drop(writer);
+    assert_eq!(fs::read(&path).unwrap(), b"a\0b\n");
+
+    // Observe flushing independently of closing. Use a stream shared with
+    // readers and keep its ownership outside the writer.
+    #[cfg(windows)]
+    let file = unsafe {
+        unsafe extern "C" {
+            fn _fsopen(
+                path: *const c_char,
+                mode: *const c_char,
+                share: libc::c_int,
+            ) -> *mut libc::FILE;
+        }
+        const SH_DENYNO: libc::c_int = 0x40;
+        _fsopen(name.as_ptr(), c"wb".as_ptr(), SH_DENYNO)
+    };
+    #[cfg(not(windows))]
+    let file = unsafe { libc::fopen(name.as_ptr(), c"wb".as_ptr()) };
+    assert!(!file.is_null());
+    let shared =
+        unsafe { FileWriter::from_file(file, WriterFlag::AUTO_FLUSH | WriterFlag::IS_UNOWNED) };
+    assert_eq!(WriterHelper::new(&shared).write(b"visible"), OK);
+    assert_eq!(fs::read(&path).unwrap(), b"visible");
+    drop(shared);
+    assert_eq!(unsafe { libc::fclose(file) }, 0);
     let text = FileWriter::create_text(&name, 0).unwrap();
     assert_eq!(WriterHelper::new(&text).put(c"text"), OK);
     drop(text);
