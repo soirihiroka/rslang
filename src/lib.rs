@@ -93,6 +93,9 @@ pub mod fossil;
 #[path = "../source/core/slang-hex-dump-util.rs"]
 pub mod hex_dump_util;
 
+#[path = "../source/core/slang-http.rs"]
+pub mod http;
+
 #[path = "../source/slang/slang-hlsl-to-vulkan-layout-options.rs"]
 pub mod hlsl_to_vulkan_layout_options;
 

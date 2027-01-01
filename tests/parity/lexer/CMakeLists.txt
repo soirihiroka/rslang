@@ -5,6 +5,7 @@ add_executable(
     command-options.cpp
     core-values.cpp
     diagnostics.cpp
+    http.cpp
     include-system.cpp
     io.cpp
     json.cpp

@@ -17,6 +17,7 @@ void writeRandomCases();
 void writeDiagnosticCases();
 void writeSignalCases();
 void writeStrings();
+void writeHttp();
 void writeIncludeCases();
 void writeJsonCases();
 void writeNameConventionCases();
@@ -189,6 +190,11 @@ void printPlatformCases(const char* executable, const char* regular, const char*
 int main(int argc, char** argv)
 {
     using namespace Slang;
+    if (argc == 2 && std::string_view(argv[1]) == "http")
+    {
+        writeHttp();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "strings")
     {
         writeStrings();
