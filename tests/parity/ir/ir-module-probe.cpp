@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/emission/slang-emit-hlsl.h"
 #include "slang/ir-passes/slang-ir-obfuscate-loc.h"
 #include "slang/emission/slang-emit-source-writer.h"
 #include "slang/ir-passes/slang-ir-restructure-scoping.h"
@@ -14214,6 +14215,145 @@ static int exerciseObfuscatedLocs()
     return 0;
 }
 
+static int exerciseHlslPrelude()
+{
+    struct Probe : HLSLSourceEmitter
+    {
+        using HLSLSourceEmitter::HLSLSourceEmitter;
+        using HLSLSourceEmitter::emitNamedMemoryTypeFlagSet;
+        using HLSLSourceEmitter::emitNamedSemanticFlagSet;
+        using HLSLSourceEmitter::emitWorkGraphRecordType;
+        using HLSLSourceEmitter::getCoopMatComponentTypeName;
+        using HLSLSourceEmitter::getCoopMatMatrixUseName;
+        using HLSLSourceEmitter::getCoopMatMatrixScopeName;
+        using HLSLSourceEmitter::getCoopVecComponentType_enum;
+        using HLSLSourceEmitter::getInterpolationModifier_keyword;
+        using HLSLSourceEmitter::m_BuiltinPrelude64BitCast;
+        using HLSLSourceEmitter::m_CoopVecPrelude_sm610;
+        using HLSLSourceEmitter::m_CoopVecPrelude_sm609;
+        using HLSLSourceEmitter::m_CoopMatPrelude;
+    };
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("prelude.slang"),
+        "mat\nscope\n");
+    auto start = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    DiagnosticSink sink(&sources, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest request(linkage, CodeGenTarget::HLSL);
+    TargetProgram target(program, &request);
+    CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+    CodeGenContext context(&shared);
+    SourceWriter w(&sources, LineDirectiveMode::None, nullptr);
+    Probe::Desc desc;
+    desc.codeGenContext = &context;
+    desc.sourceWriter = &w;
+    Probe emitter(desc);
+    for (auto text :
+         {Probe::m_BuiltinPrelude64BitCast,
+          Probe::m_CoopVecPrelude_sm610,
+          Probe::m_CoopVecPrelude_sm609,
+          Probe::m_CoopMatPrelude})
+        std::cout << text << "\n";
+    for (auto op :
+         {kIROp_Int8Type,
+          kIROp_UInt8Type,
+          kIROp_Int16Type,
+          kIROp_UInt16Type,
+          kIROp_IntType,
+          kIROp_UIntType,
+          kIROp_Int64Type,
+          kIROp_UInt64Type,
+          kIROp_HalfType,
+          kIROp_FloatType,
+          kIROp_DoubleType,
+          kIROp_FloatE4M3Type,
+          kIROp_FloatE5M2Type,
+          kIROp_BFloat16Type})
+    {
+        auto text = Probe::getCoopMatComponentTypeName(op, &sink, start);
+        std::cout << (text ? text : "-") << "\n";
+    }
+    for (int i = 0; i < 3; i++)
+        std::cout << Probe::getCoopMatMatrixUseName(i) << "\n";
+    for (auto scope : {-1ll, 0ll, 1ll, 2ll, 3ll, 4ll, 5ll, 6ll, 0x100000003ll, 0x100000009ll})
+    {
+        auto text = Probe::getCoopMatMatrixScopeName(scope, &sink, start + 4);
+        std::cout << (text ? text : "-") << "\n";
+    }
+    for (bool modern : {false, true})
+        for (auto scalar :
+             {SLANG_SCALAR_TYPE_FLOAT_E4M3,
+              SLANG_SCALAR_TYPE_FLOAT_E5M2,
+              SLANG_SCALAR_TYPE_FLOAT16,
+              SLANG_SCALAR_TYPE_FLOAT32,
+              SLANG_SCALAR_TYPE_INT8,
+              SLANG_SCALAR_TYPE_INT16,
+              SLANG_SCALAR_TYPE_INT32,
+              SLANG_SCALAR_TYPE_UINT8,
+              SLANG_SCALAR_TYPE_UINT16,
+              SLANG_SCALAR_TYPE_UINT32})
+            for (int packing : {1, 0, 4, -1})
+            {
+                if (packing != 1 && scalar != SLANG_SCALAR_TYPE_INT8 &&
+                    scalar != SLANG_SCALAR_TYPE_UINT8)
+                    continue;
+                w.emit(UInt32(scalar));
+                w.emit(" ");
+                w.emit(Probe::getCoopVecComponentType_enum(scalar, packing, modern));
+                w.emit("\n");
+            }
+    for (int i = -1; i <= 6; i++)
+    {
+        w.emit(Probe::getInterpolationModifier_keyword(IRInterpolationMode(i)));
+        w.emit("\n");
+    }
+    for (uint32_t flags = 1; flags <= 15; ++flags)
+    {
+        emitter.emitNamedMemoryTypeFlagSet(flags);
+        w.emit("\n");
+    }
+    for (uint32_t flags = 0; flags < 8; ++flags)
+    {
+        emitter.emitNamedSemanticFlagSet(flags);
+        w.emit("\n");
+    }
+    auto m = IRModule::create(session);
+    IRBuilder b(m);
+    b.setInsertInto(m->getModuleInst());
+    for (auto op :
+         {kIROp_DispatchNodeInputRecordType,
+          kIROp_ThreadNodeInputRecordType,
+          kIROp_GroupNodeInputRecordsType,
+          kIROp_EmptyNodeInputType,
+          kIROp_ThreadNodeOutputRecordsType,
+          kIROp_GroupNodeOutputRecordsType,
+          kIROp_NodeOutputType,
+          kIROp_NodeOutputArrayType,
+          kIROp_EmptyNodeOutputType,
+          kIROp_EmptyNodeOutputArrayType})
+    {
+        auto empty = op == kIROp_EmptyNodeInputType || op == kIROp_EmptyNodeOutputType ||
+                     op == kIROp_EmptyNodeOutputArrayType;
+        auto ty = empty ? b.getType(op) : b.getType(op, b.getIntType());
+        emitter.emitWorkGraphRecordType(ty);
+        w.emit("\n");
+    }
+    IRInst* elements[] = {nullptr, b.getAttributedType(b.getIntType(), 0, nullptr)};
+    for (auto element : elements)
+    {
+        emitter.emitWorkGraphRecordType(b.getType(kIROp_NodeOutputType, element));
+        w.emit("\n");
+    }
+    std::cout << w.getContent().getBuffer() << sink.getErrorCount() << "\n";
+    std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -14350,6 +14490,8 @@ int main(int argc, char** argv)
         return exerciseSourceWriter();
     if (argc == 2 && std::strcmp(argv[1], "ir-obfuscate-loc") == 0)
         return exerciseObfuscatedLocs();
+    if (argc == 2 && std::strcmp(argv[1], "hlsl-prelude") == 0)
+        return exerciseHlslPrelude();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

@@ -21206,3 +21206,169 @@ fn native_and_rust_match_obfuscated_locations() -> Result<(), crate::ir::IrError
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_hlsl_prelude() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        emit_hlsl_prelude::*,
+        emit_source_writer::{LineDirectiveMode, SourceWriter},
+        ir::IrBuilder,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"prelude.slang".to_vec()),
+        b"mat\nscope\n",
+    );
+    let start = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+    let mut output = Vec::new();
+    let mut w = SourceWriter::new(Some(&sources), LineDirectiveMode::None, None);
+    for text in [
+        BUILTIN_PRELUDE64_BIT_CAST,
+        COOP_VEC_PRELUDE_SM610,
+        COOP_VEC_PRELUDE_SM609,
+        COOP_MAT_PRELUDE,
+    ] {
+        writeln!(output, "{text}").unwrap();
+    }
+    for op in [
+        IrOp::Int8Type,
+        IrOp::UInt8Type,
+        IrOp::Int16Type,
+        IrOp::UInt16Type,
+        IrOp::IntType,
+        IrOp::UIntType,
+        IrOp::Int64Type,
+        IrOp::UInt64Type,
+        IrOp::HalfType,
+        IrOp::FloatType,
+        IrOp::DoubleType,
+        IrOp::FloatE4M3Type,
+        IrOp::FloatE5M2Type,
+        IrOp::BFloat16Type,
+    ] {
+        writeln!(
+            output,
+            "{}",
+            get_coop_mat_component_type_name(op, &mut sink, start)?.unwrap_or("-")
+        )
+        .unwrap();
+    }
+    for i in 0..3 {
+        writeln!(output, "{}", get_coop_mat_matrix_use_name(i)).unwrap();
+    }
+    for scope in [-1, 0, 1, 2, 3, 4, 5, 6, 0x100000003, 0x100000009] {
+        writeln!(
+            output,
+            "{}",
+            get_coop_mat_matrix_scope_name(scope, &mut sink, start.offset(4))?.unwrap_or("-")
+        )
+        .unwrap();
+    }
+    for modern in [false, true] {
+        for scalar in [
+            ScalarType::FloatE4M3,
+            ScalarType::FloatE5M2,
+            ScalarType::Float16,
+            ScalarType::Float32,
+            ScalarType::Int8,
+            ScalarType::Int16,
+            ScalarType::Int32,
+            ScalarType::UInt8,
+            ScalarType::UInt16,
+            ScalarType::UInt32,
+        ] {
+            for packing in [1, 0, 4, -1] {
+                if packing != 1 && !matches!(scalar, ScalarType::Int8 | ScalarType::UInt8) {
+                    continue;
+                }
+                w.emit_uint32(scalar as u32);
+                w.emit(" ");
+                w.emit(get_coop_vec_component_type_enum(scalar, packing, modern));
+                w.emit("\n");
+            }
+        }
+    }
+    for i in -1..=6 {
+        w.emit(get_interpolation_modifier_keyword(i));
+        w.emit("\n");
+    }
+    for flags in 1..=15 {
+        emit_named_memory_type_flag_set(&mut w, flags);
+        w.emit("\n");
+    }
+    for flags in 0..8 {
+        emit_named_semantic_flag_set(&mut w, flags);
+        w.emit("\n");
+    }
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let int = b.get_type(IrOp::IntType, &[])?;
+    for op in [
+        IrOp::DispatchNodeInputRecordType,
+        IrOp::ThreadNodeInputRecordType,
+        IrOp::GroupNodeInputRecordsType,
+        IrOp::EmptyNodeInputType,
+        IrOp::ThreadNodeOutputRecordsType,
+        IrOp::GroupNodeOutputRecordsType,
+        IrOp::NodeOutputType,
+        IrOp::NodeOutputArrayType,
+        IrOp::EmptyNodeOutputType,
+        IrOp::EmptyNodeOutputArrayType,
+    ] {
+        let ty = if matches!(
+            op,
+            IrOp::EmptyNodeInputType | IrOp::EmptyNodeOutputType | IrOp::EmptyNodeOutputArrayType
+        ) {
+            b.get_type(op, &[])?
+        } else {
+            b.get_type(op, &[Some(int)])?
+        };
+        emit_work_graph_record_type(&mut w, b.module(), ty, |w, id| {
+            assert_eq!(id, int);
+            w.emit("int");
+            Ok(())
+        })?;
+        w.emit("\n");
+    }
+    let attributed = b.get_attributed_type(int, &[])?;
+    for element in [None, Some(attributed)] {
+        let ty = b.get_type(IrOp::NodeOutputType, &[element])?;
+        emit_work_graph_record_type(&mut w, b.module(), ty, |w, id| {
+            assert_eq!(Some(id), element);
+            // The parent C-like emitter separates an attributed declarator with a space.
+            w.emit("int ");
+            Ok(())
+        })?;
+        w.emit("\n");
+    }
+    output.extend_from_slice(w.content());
+    writeln!(output, "{}", sink.error_count()).unwrap();
+    output.extend_from_slice(sink.output());
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("hlsl-prelude")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
