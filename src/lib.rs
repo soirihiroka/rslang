@@ -279,6 +279,9 @@ pub mod ir_ssa_register_allocate;
 #[path = "../source/slang/ir-passes/slang-ir-eliminate-phis.rs"]
 pub mod ir_eliminate_phis;
 
+#[path = "../source/slang/ir-passes/slang-ir-extract-value-from-type.rs"]
+pub mod ir_extract_value_from_type;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

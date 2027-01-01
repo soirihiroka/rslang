@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-extract-value-from-type.h"
 #include "slang/ir-passes/slang-ir-ssa-register-allocate.h"
 #include "slang/ir-passes/slang-ir-eliminate-phis.h"
 #include "slang/ir-passes/slang-ir-legalize-binary-operator.h"
@@ -7694,6 +7695,83 @@ static int exercisePhiAllocation()
     return 0;
 }
 
+static int exerciseValueExtraction()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest req(linkage, CodeGenTarget::WGSL);
+    TargetProgram target(program, &req);
+    auto m = IRModule::create(session);
+    IRBuilder b(m);
+    b.setInsertInto(m->getModuleInst());
+    auto byte = b.getUInt8Type();
+    auto halfWord = b.getUInt16Type();
+    auto word = b.getUIntType();
+    auto wide = b.getUInt64Type();
+    auto fp = b.getFloatType();
+    auto two = b.getIntValue(2);
+    auto three = b.getIntValue(3);
+    auto record = b.createStructType();
+    for (IRType* ty : {(IRType*)byte, (IRType*)word, (IRType*)halfWord})
+        b.createStructField(record, b.createStructKey(), ty);
+    auto records = b.getArrayTypeBase(kIROp_ArrayType, record, two);
+    auto bytes = b.getVectorType(byte, 4);
+    auto vector = b.getVectorType(fp, 3);
+    auto array = b.getArrayTypeBase(kIROp_ArrayType, vector, two);
+    IRInst* dims[] = {fp, two, three, b.getIntValue(1)};
+    auto matrix = b.getType(kIROp_MatrixType, 4, dims);
+    dims[3] = b.getIntValue(SLANG_MATRIX_LAYOUT_COLUMN_MAJOR);
+    auto columnMajor = b.getType(kIROp_MatrixType, 4, dims);
+    auto stringType = b.getType(kIROp_StringType);
+    auto run = [&](IRType* ty, uint32_t offset, uint32_t size)
+    {
+        b.setInsertInto(m->getModuleInst());
+        auto f = b.createFunc();
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto src = b.emitParam(ty);
+        auto result = extractValueAtOffset(b, &target, src, offset, size);
+        f->setFullType(b.getFuncType(1, &ty, result ? result->getDataType() : b.getVoidType()));
+        if (result)
+            b.emitReturn(result);
+        else
+            b.emitReturn();
+        showFunction(f, sources);
+    };
+    run(byte, 0, 1);
+    run(halfWord, 0, 2);
+    run(word, 0, 1);
+    run(word, 1, 1);
+    run(word, 1, 3);
+    run(word, 4, 1);
+    run(wide, 0, 8);
+    run(wide, 5, 1);
+    run(wide, 2, 4);
+    run(wide, 6, 2);
+    run(record, 0, 4);
+    run(record, 1, 2);
+    run(record, 3, 1);
+    run(record, 4, 4);
+    run(record, 6, 4);
+    run(records, 10, 4);
+    run(records, 12, 8);
+    run(bytes, 0, 4);
+    run(vector, 1, 8);
+    run(array, 11, 4);
+    run(matrix, 12, 4);
+    run(matrix, 8, 8);
+    run(matrix, 20, 4);
+    run(matrix, 21, 4);
+    run(columnMajor, 12, 4);
+    run(stringType, 0, 4);
+    showFunction(m->getModuleInst(), sources);
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -7754,6 +7832,8 @@ int main(int argc, char** argv)
         return exerciseBinaryOps();
     if (argc == 2 && std::strcmp(argv[1], "ir-phi-registers") == 0)
         return exercisePhiAllocation();
+    if (argc == 2 && std::strcmp(argv[1], "ir-value-extraction") == 0)
+        return exerciseValueExtraction();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

@@ -232,7 +232,7 @@ impl TypeLayoutRules {
         target: Option<LayoutTarget>,
         ty: InstId,
     ) -> LayoutResult {
-        LayoutContext::new(module, target, self).calculate(ty)
+        LayoutContext::new(&mut IrBuilder::new(module), target, self).calculate(ty)
     }
 }
 
@@ -292,16 +292,16 @@ pub fn find_offset_decoration_for_layout(
     decoration(m, field, IrOp::OffsetDecoration, rule)
 }
 
-struct LayoutContext<'a> {
-    m: &'a mut IrModule,
+struct LayoutContext<'a, 'm> {
+    b: &'a mut IrBuilder<'m>,
     target: Option<LayoutTarget>,
     rules: TypeLayoutRules,
     active: HashSet<InstId>,
 }
-impl<'a> LayoutContext<'a> {
-    fn new(m: &'a mut IrModule, target: Option<LayoutTarget>, rules: TypeLayoutRules) -> Self {
+impl<'a, 'm> LayoutContext<'a, 'm> {
+    fn new(b: &'a mut IrBuilder<'m>, target: Option<LayoutTarget>, rules: TypeLayoutRules) -> Self {
         Self {
-            m,
+            b,
             target,
             rules,
             active: HashSet::new(),
@@ -318,21 +318,21 @@ impl<'a> LayoutContext<'a> {
     // observes the alignment left in its element query's output.
     fn get_into(&mut self, ty: InstId, out: &mut SizeAndAlignment) -> LayoutResult<()> {
         let rule = self.rules.rule_name;
-        if let Some(d) = find_size_and_alignment_decoration_for_layout(self.m, ty, rule)? {
-            let d = self.m.require(d)?;
+        if let Some(d) = find_size_and_alignment_decoration_for_layout(self.b.module(), ty, rule)? {
+            let d = self.b.module().require(d)?;
             *out = SizeAndAlignment::new(
-                self.m.int_value(d.required_operand(1)?)?,
-                self.m.int_value(d.required_operand(2)?)? as i32,
+                self.b.module().int_value(d.required_operand(1)?)?,
+                self.b.module().int_value(d.required_operand(2)?)? as i32,
             );
             return Ok(());
         }
-        if is_type_recursive(self.m, ty)? {
+        if is_type_recursive(self.b.module(), ty)? {
             *out = SizeAndAlignment::new(0, 0);
             return Err(LayoutError::RecursiveType);
         }
         let result = self.calculate(ty)?;
-        if self.m.reaches_ancestor(ty, self.m.root()) {
-            let mut b = IrBuilder::new(self.m);
+        if self.b.module().reaches_ancestor(ty, self.b.module().root()) {
+            let b = &mut *self.b;
             let int = b.get_type(IrOp::IntType, &[])?;
             let wide = b.get_type(IrOp::Int64Type, &[])?;
             let key = b.get_int_value(int, rule as i64)?;
@@ -359,10 +359,11 @@ impl<'a> LayoutContext<'a> {
 
     fn array(&mut self, element: Option<InstId>, count: Option<InstId>) -> LayoutResult {
         let count = self
-            .m
+            .b
+            .module()
             .match_id_through_attributed_type(count, |op| op.main_op() == IrOp::IntLit)?
             .ok_or(LayoutError::Unavailable)?;
-        let count = self.m.int_value(count)?;
+        let count = self.b.module().int_value(count)?;
         if count == 0 {
             return Ok(SizeAndAlignment::default());
         }
@@ -378,12 +379,13 @@ impl<'a> LayoutContext<'a> {
     fn aggregate(&mut self, ty: InstId, structure: bool) -> LayoutResult {
         let mut fields = Vec::new();
         if structure {
-            for item in struct_fields(self.m, ty)? {
+            for item in struct_fields(self.b.module(), ty)? {
                 fields.push(item.map(|(field, element)| (Some(field), element)));
             }
         } else {
             fields.extend(
-                self.m
+                self.b
+                    .module()
                     .require(ty)?
                     .operands()
                     .map(|element| Ok((None, element))),
@@ -402,18 +404,20 @@ impl<'a> LayoutContext<'a> {
             let item = self.get(element)?;
             final_array = structure && item.size == SizeAndAlignment::INDETERMINATE_SIZE;
             let explicit = if let Some(field) = field {
-                let key = self.m.require(field)?.required_operand(0)?;
-                self.m.find_decoration_matching(key, |op| {
+                let key = self.b.module().require(field)?.required_operand(0)?;
+                self.b.module().find_decoration_matching(key, |op| {
                     op.main_op() == IrOp::VkStructOffsetDecoration
                 })?
             } else {
                 None
             };
             let offset = if let Some(d) = explicit {
-                self.m.int_value(self.m.require(d)?.required_operand(0)?)?
+                self.b
+                    .module()
+                    .int_value(self.b.module().require(d)?.required_operand(0)?)?
             } else {
                 self.rules.adjust_offset(
-                    self.m,
+                    self.b.module(),
                     layout.size,
                     item.size,
                     previous,
@@ -423,9 +427,9 @@ impl<'a> LayoutContext<'a> {
             layout.size = align(offset, item.alignment);
             layout.alignment = layout.alignment.max(item.alignment);
             if let Some(field) = field
-                && self.m.reaches_ancestor(ty, self.m.root())
+                && self.b.module().reaches_ancestor(ty, self.b.module().root())
             {
-                let mut b = IrBuilder::new(self.m);
+                let b = &mut *self.b;
                 let name = b.get_default_int_value(self.rules.rule_name as i64)?;
                 let offset = b.get_default_int_value(layout.size)?;
                 b.add_decoration(field, IrOp::OffsetDecoration, &[Some(name), Some(offset)])?;
@@ -436,7 +440,8 @@ impl<'a> LayoutContext<'a> {
             previous = if structure {
                 Some(element)
             } else {
-                self.m
+                self.b
+                    .module()
                     .match_id_through_attributed_type(Some(element), is_ir_type_op)?
             };
             previous_alignment = item.alignment;
@@ -445,7 +450,7 @@ impl<'a> LayoutContext<'a> {
     }
 
     fn layout_type(&mut self, ty: InstId) -> LayoutResult {
-        let inst = self.m.require(ty)?;
+        let inst = self.b.module().require(ty)?;
         let op = inst.op();
         let rule = self.rules.rule_name;
         let builtin = match op {
@@ -468,7 +473,7 @@ impl<'a> LayoutContext<'a> {
             IrOp::StructType | IrOp::TupleType => self.aggregate(ty, op == IrOp::StructType),
             IrOp::ArrayType => {
                 let element = inst.operands().next().ok_or(IrError::InvalidOperand)?;
-                self.array(element, self.m.array_element_count(ty)?)
+                self.array(element, self.b.module().array_element_count(ty)?)
             }
             IrOp::AtomicType | IrOp::EnumType => self.calculate(inst.required_operand(0)?),
             IrOp::UnsizedArrayType => {
@@ -485,10 +490,10 @@ impl<'a> LayoutContext<'a> {
                 let count = inst.operands().nth(1).ok_or(IrError::InvalidOperand)?;
                 let element = self.get(inst.required_operand(0)?)?;
                 let count = count.ok_or(LayoutError::Indeterminate)?;
-                if self.m.require(count)?.op() != IrOp::IntLit {
+                if self.b.module().require(count)?.op() != IrOp::IntLit {
                     return Err(LayoutError::Indeterminate);
                 }
-                let count = self.m.int_value(count)?;
+                let count = self.b.module().int_value(count)?;
                 if op == IrOp::MetalPackedVectorType {
                     Ok(SizeAndAlignment::new(
                         element.stride().wrapping_mul(count),
@@ -499,7 +504,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             IrOp::AnyValueType => {
-                let size = self.m.int_value(inst.required_operand(0)?)?;
+                let size = self.b.module().int_value(inst.required_operand(0)?)?;
                 Ok(self
                     .rules
                     .align_composite_element(SizeAndAlignment::new(size, 4)))
@@ -508,8 +513,8 @@ impl<'a> LayoutContext<'a> {
                 Ok(SizeAndAlignment::new(RTTI_HANDLE_SIZE as i64, 4))
             }
             IrOp::InterfaceType => {
-                let size =
-                    get_interface_any_value_size(self.m, ty)?.wrapping_add(RTTI_HEADER_SIZE as i64);
+                let size = get_interface_any_value_size(self.b.module(), ty)?
+                    .wrapping_add(RTTI_HEADER_SIZE as i64);
                 Ok(self
                     .rules
                     .align_composite_element(SizeAndAlignment::new(align(size, 4), 4)))
@@ -518,17 +523,17 @@ impl<'a> LayoutContext<'a> {
                 let Some(layout) = inst.operands().nth(3).ok_or(IrError::InvalidOperand)? else {
                     return Err(LayoutError::Indeterminate);
                 };
-                if self.m.require(layout)?.op() != IrOp::IntLit {
+                if self.b.module().require(layout)?.op() != IrOp::IntLit {
                     return Err(LayoutError::Indeterminate);
                 }
                 let column_major =
-                    self.m.int_value(layout)? == i64::from(MATRIX_LAYOUT_COLUMN_MAJOR);
+                    self.b.module().int_value(layout)? == i64::from(MATRIX_LAYOUT_COLUMN_MAJOR);
                 let vector = [
                     inst.operand(0),
                     inst.operand(if column_major { 1 } else { 2 }),
                 ];
                 let count = inst.operand(if column_major { 2 } else { 1 });
-                let vector = IrBuilder::new(self.m).get_type(IrOp::VectorType, &vector)?;
+                let vector = self.b.get_type(IrOp::VectorType, &vector)?;
                 self.array(Some(vector), count)
             }
             IrOp::IntPtrType
@@ -563,7 +568,7 @@ impl<'a> LayoutContext<'a> {
             IrOp::DescriptorHandleType => {
                 let request = self.target.ok_or(LayoutError::Unavailable)?;
                 if is_descriptor_handle_represented_as_uint64(
-                    self.m,
+                    self.b.module(),
                     Some(ty),
                     request.bindless_texture_nv,
                 )? {
@@ -571,17 +576,22 @@ impl<'a> LayoutContext<'a> {
                 } else if resources_are_bindless(request.target) {
                     self.calculate(inst.required_operand(0)?)
                 } else {
-                    let mut b = IrBuilder::new(self.m);
-                    b.set_insert_location(InsertLocation::Before(ty));
-                    let uint = b.get_type(IrOp::UIntType, &[])?;
-                    let vector = b.get_vector_type(uint, 2)?;
+                    let vector = self
+                        .b
+                        .with_insert_location(InsertLocation::Before(ty), |b| {
+                            let uint = b.get_type(IrOp::UIntType, &[])?;
+                            b.get_vector_type(uint, 2)
+                        })?;
                     self.get(vector)
                 }
             }
             IrOp::AttributedType => {
                 for attr in inst.operands().skip(1) {
                     if !matches!(
-                        self.m.require(attr.ok_or(IrError::InvalidOperand)?)?.op(),
+                        self.b
+                            .module()
+                            .require(attr.ok_or(IrError::InvalidOperand)?)?
+                            .op(),
                         IrOp::NoDiffAttr | IrOp::UNormAttr | IrOp::SNormAttr
                     ) {
                         return Err(IrError::InvalidInstruction.into());
@@ -589,14 +599,14 @@ impl<'a> LayoutContext<'a> {
                 }
                 self.get(inst.required_operand(0)?)
             }
-            _ if is_unsized_buffer_type(self.m, ty)? => {
+            _ if is_unsized_buffer_type(self.b.module(), ty)? => {
                 let size = self
                     .target
                     .filter(|t| cpu_or_cuda(t.target))
                     .map_or(8, |t| t.pointer_size);
                 Ok(SizeAndAlignment::scalar(size))
             }
-            _ if self.m.structured_buffer_type(Some(ty))?.is_some() => {
+            _ if self.b.module().structured_buffer_type(Some(ty))?.is_some() => {
                 let cpu = cpu_or_cuda(self.target.ok_or(LayoutError::Unavailable)?.target);
                 Ok(SizeAndAlignment::new(if cpu { 16 } else { 8 }, 8))
             }
@@ -619,7 +629,7 @@ pub fn get_size_and_alignment(
     rules: TypeLayoutRules,
     ty: InstId,
 ) -> LayoutResult {
-    LayoutContext::new(module, target, rules).get(ty)
+    LayoutContext::new(&mut IrBuilder::new(module), target, rules).get(ty)
 }
 
 fn cached_offset(m: &IrModule, field: InstId, rule: Rule) -> Result<Option<i64>, IrError> {
@@ -634,6 +644,16 @@ pub fn get_offset(
     rules: TypeLayoutRules,
     field: InstId,
 ) -> LayoutResult<i64> {
+    offset_in_builder(&mut IrBuilder::new(module), target, rules, field)
+}
+
+fn offset_in_builder(
+    b: &mut IrBuilder<'_>,
+    target: Option<LayoutTarget>,
+    rules: TypeLayoutRules,
+    field: InstId,
+) -> LayoutResult<i64> {
+    let module = b.module();
     if let Some(offset) = cached_offset(module, field, rules.rule_name)? {
         return Ok(offset);
     }
@@ -641,8 +661,40 @@ pub fn get_offset(
     let structure = module
         .match_id_through_attributed_type(parent, |op| op.main_op() == IrOp::StructType)?
         .ok_or(LayoutError::Unavailable)?;
-    get_size_and_alignment(module, target, rules, structure)?;
-    cached_offset(module, field, rules.rule_name)?.ok_or(LayoutError::Unavailable)
+    LayoutContext::new(b, target, rules).get(structure)?;
+    cached_offset(b.module(), field, rules.rule_name)?.ok_or(LayoutError::Unavailable)
+}
+
+// Passes that emit instructions while consulting layout must journal cache
+// decorations and types in the same transaction as the instructions.
+pub(crate) fn natural_layout_in_builder(
+    b: &mut IrBuilder<'_>,
+    target: LayoutTarget,
+    ty: InstId,
+) -> LayoutResult {
+    b.with_fresh_context(|b| {
+        LayoutContext::new(
+            b,
+            Some(target),
+            TypeLayoutRules::get(Rule::Natural).unwrap(),
+        )
+        .get(ty)
+    })
+}
+
+pub(crate) fn natural_offset_in_builder(
+    b: &mut IrBuilder<'_>,
+    target: LayoutTarget,
+    field: InstId,
+) -> LayoutResult<i64> {
+    b.with_fresh_context(|b| {
+        offset_in_builder(
+            b,
+            Some(target),
+            TypeLayoutRules::get(Rule::Natural).unwrap(),
+            field,
+        )
+    })
 }
 
 pub fn get_natural_size_and_alignment(

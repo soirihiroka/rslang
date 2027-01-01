@@ -12589,3 +12589,142 @@ fn phi_assignment_failure_restores_prior_branches() -> Result<(), crate::ir::IrE
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_value_extraction() -> Result<(), crate::ir_layout::LayoutError> {
+    use crate::{
+        compiler_options::CompilerOptionSet, ir::IrBuilder,
+        ir_extract_value_from_type::extract_value_at_offset, ir_layout::LayoutTarget,
+        type_text_util::compile_target as target,
+    };
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    let layout = LayoutTarget::new(target::WGSL, &CompilerOptionSet::default());
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let byte = b.get_type(IrOp::UInt8Type, &[])?;
+    let half_word = b.get_type(IrOp::UInt16Type, &[])?;
+    let word = b.get_type(IrOp::UIntType, &[])?;
+    let wide = b.get_type(IrOp::UInt64Type, &[])?;
+    let fp = b.get_type(IrOp::FloatType, &[])?;
+    let two = b.get_default_int_value(2)?;
+    let three = b.get_default_int_value(3)?;
+    let record = b.create_struct_type()?;
+    for ty in [byte, word, half_word] {
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(record), key, ty)?;
+    }
+    let records = b.get_array_type_base(IrOp::ArrayType, record, Some(two), None)?;
+    let bytes = b.get_vector_type(byte, 4)?;
+    let vector = b.get_vector_type(fp, 3)?;
+    let array = b.get_array_type_base(IrOp::ArrayType, vector, Some(two), None)?;
+    let one = b.get_default_int_value(1)?;
+    let matrix = b.get_type(IrOp::MatrixType, &[fp, two, three, one].map(Some))?;
+    let column = b.get_default_int_value(i64::from(crate::compiler_options::MATRIX_LAYOUT_COLUMN_MAJOR))?;
+    let column_major = b.get_type(IrOp::MatrixType, &[fp, two, three, column].map(Some))?;
+    for (ty, offset, size) in [
+        (byte, 0, 1),
+        (half_word, 0, 2),
+        (word, 0, 1),
+        (word, 1, 1),
+        (word, 1, 3),
+        (word, 4, 1),
+        (wide, 0, 8),
+        (wide, 5, 1),
+        (wide, 2, 4),
+        (wide, 6, 2),
+        (record, 0, 4),
+        (record, 1, 2),
+        (record, 3, 1),
+        (record, 4, 4),
+        (record, 6, 4),
+        (records, 10, 4),
+        (records, 12, 8),
+        (bytes, 0, 4),
+        (vector, 1, 8),
+        (array, 11, 4),
+        (matrix, 12, 4),
+        (matrix, 8, 8),
+        (matrix, 20, 4),
+        (matrix, 21, 4),
+        (column_major, 12, 4),
+        (b.get_type(IrOp::StringType, &[])?, 0, 4),
+    ] {
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let f = b.create_func()?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let src = b.emit_param(Some(ty))?;
+        let result = extract_value_at_offset(&mut b, layout, src, offset, size)?;
+        let ret = if let Some(id) = result {
+            b.module().data_type(id)?.unwrap()
+        } else {
+            b.get_type(IrOp::VoidType, &[])?
+        };
+        let sig = b.get_func_type(ret, &[ty], None)?;
+        b.set_full_type(f, sig)?;
+        if result.is_some() {
+            b.emit_return_value(result)?;
+        } else {
+            b.emit_return()?;
+        }
+        show_function(b.module(), f, &sources, &mut output);
+    }
+    show_function(&m, root, &sources, &mut output);
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-value-extraction")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn extraction_rollback_includes_layout_cache() -> Result<(), crate::ir_layout::LayoutError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        ir::{IrBuilder, IrError},
+        ir_extract_value_from_type::extract_value_at_offset,
+        ir_layout::{LayoutError, LayoutTarget},
+        type_text_util::compile_target as target,
+    };
+    let layout = LayoutTarget::new(target::WGSL, &CompilerOptionSet::default());
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let ty = b.get_type(IrOp::UIntType, &[])?;
+    let record = b.create_struct_type()?;
+    let key = b.create_struct_key()?;
+    let field = b.create_struct_field(Some(record), key, ty)?;
+    let f = b.create_func()?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    let block = b.emit_block()?;
+    let src = b.emit_param(Some(record))?;
+    let globals = b.module().children(root)?.collect::<Vec<_>>();
+    let result = b.transact_result(|b| {
+        assert!(extract_value_at_offset(b, layout, src, 1, 2)?.is_some());
+        assert!(b.module().decorations(field)?.next().is_some());
+        Err::<(), _>(LayoutError::Ir(IrError::InvalidControlFlow))
+    });
+    assert_eq!(result, Err(LayoutError::Ir(IrError::InvalidControlFlow)));
+    assert!(b.module().children(root)?.eq(globals));
+    assert!(b.module().children(block)?.eq([src]));
+    for id in [ty, record, field] {
+        assert!(b.module().decorations(id)?.next().is_none());
+    }
+    assert!(extract_value_at_offset(&mut b, layout, src, 1, 2)?.is_some());
+    Ok(())
+}
