@@ -14449,7 +14449,8 @@ fn native_and_rust_match_cfg_simplification() -> Result<(), crate::ir::IrError> 
         let mut candidate = None;
         if mode <= 4 || mode == 23 {
             b.set_insert_location(InsertLocation::AtEnd(start));
-            b.emit_if_else((mode != 23).then_some(cond), a, c, end)?;
+            let condition = if mode == 23 { b.get_poison(boolean)? } else { cond };
+            b.emit_if_else(condition, a, c, end)?;
             for (block, t, f, val) in [(a, yes, no, zero), (c, no, yes, one)] {
                 b.set_insert_location(InsertLocation::AtEnd(block));
                 if mode == 2 {
@@ -15052,5 +15053,43 @@ fn native_and_rust_match_redundancy() -> Result<(), crate::ir::IrError> {
         String::from_utf8(output).unwrap(),
         String::from_utf8(native.stdout).unwrap()
     );
+    Ok(())
+}
+
+#[test]
+fn cfg_null_condition_preserves_direct_phi_and_negates_the_null_slot() -> Result<(), crate::ir::IrError> {
+    use crate::{ir::IrBuilder, ir_simplify_cfg::simplify_cfg};
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let boolean = b.get_type(IrOp::BoolType, &[])?;
+    let yes = b.get_bool_value(true)?;
+    let no = b.get_bool_value(false)?;
+    let f = b.create_func()?;
+    let sig = b.get_func_type(boolean, &[], None)?;
+    b.set_full_type(f, sig)?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    let start = b.emit_block()?;
+    let left = b.emit_block()?;
+    let right = b.emit_block()?;
+    let end = b.emit_block()?;
+    b.set_insert_location(InsertLocation::AtEnd(start));
+    b.emit_if_else(None, left, right, end)?;
+    for (block, direct, inverse) in [(left, yes, no), (right, no, yes)] {
+        b.set_insert_location(InsertLocation::AtEnd(block));
+        b.emit_branch(end, &[Some(direct), Some(inverse)])?;
+    }
+    b.set_insert_location(InsertLocation::AtEnd(end));
+    let direct = b.emit_param(Some(boolean))?;
+    let inverse = b.emit_param(Some(boolean))?;
+    let ret = b.emit_return_value(Some(inverse))?;
+    assert!(simplify_cfg(&mut m, Default::default())?);
+    assert!(m.block_params(end)?.eq([direct]));
+    assert!(m.inst(inverse).is_none());
+    let negated = m.require(m.require(ret)?.required_operand(0)?)?;
+    assert_eq!(negated.op(), IrOp::Not);
+    assert_eq!(negated.full_type(), Some(boolean));
+    assert!(negated.operands().eq([None]));
     Ok(())
 }

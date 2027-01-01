@@ -9076,7 +9076,7 @@ static int exerciseSimplifyCfg(int mode)
         if (mode <= 4 || mode == 23)
         {
             b.setInsertInto(start);
-            b.emitIfElse(mode == 23 ? nullptr : cond, a, c, end);
+            b.emitIfElse(mode == 23 ? b.getPoison(boolean) : cond, a, c, end);
             for (int arm = 0; arm < 2; arm++)
             {
                 b.setInsertInto(arm ? c : a);

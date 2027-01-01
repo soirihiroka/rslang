@@ -58,6 +58,8 @@ Run [generate-rich-diagnostics.lua](tools/generate-rich-diagnostics.lua) with Lu
 
 Literate Slang, archive compression, and the embedded SPIR-V grammar use the pinned Slang revisions of [cmark-gfm](external/cmark), [LZ4](external/lz4), [miniz](external/miniz), and [SPIRV-Headers](external/spirv-headers). Initialize them with `git submodule update --init` when cloning without submodules. Cargo builds the Markdown and compression libraries with CMake and a C/C++ toolchain.
 
+The control-flow comparison uses a typed boolean poison value for an undefined condition. The [pinned native simplifier crashed](https://github.com/soirihiroka/rslang/actions/runs/53139861954) when given a malformed `IfElse` with a null condition and inverted boolean arguments at the join. A Rust-only regression checks the null operand behavior. The loop predicate comparison supplies a module-owned dominator tree because the native helper's null-tree path stores a raw pointer to a temporary owner.
+
 The loop inversion comparison preserves a known limitation of the pinned pass. In the early-exit case (mode 3), the first trip can leave the body before evaluating the original header addition. The exit edge still uses that addition, so its definition does not dominate the use. This fixture checks agreement with upstream and does not establish SSA validity.
 
 [GitHub Actions](https://github.com/soirihiroka/rslang/actions) builds and tests the repository. See [AGENTS.md](AGENTS.md) for the build and commit workflow.
