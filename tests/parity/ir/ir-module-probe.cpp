@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-liveness.h"
 #include "slang/ir-passes/slang-ir-explicit-global-init.h"
 #include "slang/ir-passes/slang-ir-constexpr.h"
 #include "slang/ir-passes/slang-ir-check-unsupported-inst.h"
@@ -12773,6 +12774,193 @@ static int exerciseExplicitGlobalInit()
     return 0;
 }
 
+static int exerciseLiveness()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 34; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        IRType* i = b.getIntType();
+        auto ptr = b.getPtrType(i);
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto flag = b.getBoolValue(true);
+        auto record = b.createStructType();
+        auto key = b.createStructKey();
+        b.createStructField(record, key, b.getArrayType(i, b.getIntValue(2)));
+        auto helper = b.createFunc();
+        IRType* args[] = {ptr, ptr};
+        helper->setFullType(b.getFuncType(2, args, i));
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, mode == 29 ? static_cast<IRType*>(ptr) : i));
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        bool aggregate = mode == 10 || mode == 11 || mode == 13;
+        IRInst* x = nullptr;
+        if (mode != 30)
+            x = b.emitVar(aggregate ? static_cast<IRType*>(record) : i);
+        if ((mode >= 15 && mode <= 19) || mode == 30)
+        {
+            auto a = b.emitBlock();
+            auto c = b.emitBlock();
+            auto join = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitIfElse(flag, a, c, join);
+            b.setInsertInto(a);
+            if (mode == 30)
+                x = b.emitVar(i);
+            if (mode != 18)
+                b.emitLoad(i, x);
+            b.emitBranch(join);
+            b.setInsertInto(c);
+            if (mode == 16)
+                b.emitLoad(i, x);
+            if (mode == 17)
+                b.emitStore(x, one);
+            if (mode == 19)
+                b.emitLiveRangeStart(x);
+            b.emitBranch(join);
+            b.setInsertInto(join);
+            if (mode == 18)
+                b.emitLoad(i, x);
+            b.emitReturn(one);
+        }
+        else if ((mode >= 20 && mode <= 25) || mode == 28)
+        {
+            auto head = b.emitBlock();
+            auto body = b.emitBlock();
+            auto latch = b.emitBlock();
+            auto exit = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitLoop(head, exit, latch);
+            b.setInsertInto(head);
+            b.emitIfElse(flag, body, exit, body);
+            b.setInsertInto(body);
+            if (mode == 20)
+                b.emitLoad(i, x);
+            if (mode == 21)
+                b.emitStore(x, zero);
+            if (mode == 22)
+                b.emitLiveRangeStart(x);
+            if (mode == 23)
+            {
+                auto y = b.emitVar(i);
+                b.emitLoad(i, y);
+            }
+            if (mode == 28)
+            {
+                auto inner = b.emitBlock();
+                auto cont = b.emitBlock();
+                b.setInsertInto(body);
+                b.emitLoop(inner, latch, cont);
+                b.setInsertInto(inner);
+                b.emitIfElse(flag, cont, latch, cont);
+                b.setInsertInto(cont);
+                b.emitLoad(i, x);
+                b.emitBranch(inner);
+            }
+            else
+                b.emitBranch(latch);
+            b.setInsertInto(latch);
+            b.emitBranch(head);
+            b.setInsertInto(exit);
+            if (mode == 24)
+                b.emitLoad(i, x);
+            if (mode == 25)
+                b.emitReturn(b.emitLoad(i, x));
+            else
+                b.emitReturn(one);
+        }
+        else
+        {
+            IRInst* result = one;
+            if (mode == 3)
+                b.emitStore(x, one);
+            if (mode >= 4 && mode <= 7)
+            {
+                auto val = b.emitLoad(i, x);
+                if (mode == 5)
+                    b.emitStore(x, zero);
+                if (mode == 6)
+                    result = val;
+                if (mode == 7)
+                {
+                    IRInst* arg = val;
+                    result = b.emitIntrinsicInst(i, kIROp_IntCast, 1, &arg);
+                }
+            }
+            if (mode == 8)
+            {
+                IRInst* params[] = {x, x};
+                b.emitCallInst(i, helper, 2, params);
+            }
+            if (mode == 9)
+                b.emitLoad(i, b.emitGetAddress(ptr, x));
+            if (aggregate)
+            {
+                auto address = b.emitElementAddress(b.emitFieldAddress(x, key), zero);
+                auto val = b.emitLoad(i, address);
+                if (mode == 11)
+                    result = val;
+                if (mode == 13)
+                {
+                    b.emitLiveRangeStart(x);
+                    b.emitLoad(i, address);
+                }
+            }
+            if (mode == 12 || mode == 26 || mode == 27)
+            {
+                IRInst* y = nullptr;
+                if (mode == 27)
+                    y = b.emitVar(i);
+                b.emitLoad(i, x);
+                b.emitStore(x, one);
+                b.emitLiveRangeStart(x);
+                b.emitLoad(i, x);
+                if (y)
+                {
+                    b.emitLiveRangeStart(y);
+                    b.emitLoad(i, y);
+                }
+            }
+            if (mode == 14)
+            {
+                b.emitLoad(i, x);
+                b.emitLiveRangeEnd(x);
+            }
+            if (mode == 29)
+                result = x;
+            if (mode == 33)
+            {
+                b.emitLoad(i, x);
+                IRInst* empty = nullptr;
+                b.emitIntrinsicInst(b.getVoidType(), kIROp_LiveRangeEnd, 1, &empty);
+            }
+            if (mode == 31 || mode == 32)
+            {
+                b.emitLoad(i, x);
+                IRInst* empty = nullptr;
+                result = b.emitIntrinsicInst(i, mode == 31 ? kIROp_Load : kIROp_IntCast, 1, &empty);
+            }
+            b.emitReturn(result);
+        }
+        LivenessUtil::addVariableRangeStarts(
+            m,
+            mode == 0 ? LivenessMode::Disabled : LivenessMode::Enabled);
+        if (mode == 26)
+            LivenessUtil::addVariableRangeStarts(m, LivenessMode::Enabled);
+        LivenessUtil::addRangeEnds(m, mode <= 1 ? LivenessMode::Disabled : LivenessMode::Enabled);
+        std::cout << "case " << mode << "\n";
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -12893,6 +13081,8 @@ int main(int argc, char** argv)
         return exerciseConstExpr();
     if (argc == 2 && std::strcmp(argv[1], "ir-explicit-global-init") == 0)
         return exerciseExplicitGlobalInit();
+    if (argc == 2 && std::strcmp(argv[1], "ir-liveness") == 0)
+        return exerciseLiveness();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

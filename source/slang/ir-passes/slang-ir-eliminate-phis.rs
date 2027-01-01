@@ -14,13 +14,7 @@ use crate::{
 use indexmap::IndexMap;
 use std::collections::HashMap;
 
-/// From slang-ir-liveness.h.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i32)]
-pub enum LivenessMode {
-    Disabled,
-    Enabled,
-}
+pub use crate::ir_liveness::LivenessMode;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PhiEliminationOptions {
