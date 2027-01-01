@@ -438,6 +438,9 @@ pub mod ir_use_uninitialized_values;
 #[path = "../source/slang/ir-passes/slang-ir-legalize-resource-globals.rs"]
 pub mod ir_legalize_resource_globals;
 
+#[path = "../source/slang/ir-passes/slang-ir-byte-address-legalize.rs"]
+pub mod ir_byte_address_legalize;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

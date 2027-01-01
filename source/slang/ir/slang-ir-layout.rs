@@ -656,7 +656,7 @@ pub fn get_offset(
     offset_in_builder(&mut IrBuilder::new(module), target, rules, field)
 }
 
-fn offset_in_builder(
+pub(crate) fn offset_in_builder(
     b: &mut IrBuilder<'_>,
     target: Option<LayoutTarget>,
     rules: TypeLayoutRules,

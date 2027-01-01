@@ -24533,3 +24533,310 @@ fn native_and_rust_match_resource_globals() -> Result<(), crate::ir::IrDiagnosti
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_byte_address_legalization() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        compiler_options::{
+            CompilerOptionSet, MATRIX_LAYOUT_COLUMN_MAJOR, MATRIX_LAYOUT_ROW_MAJOR,
+        },
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_byte_address_legalize::{
+            ByteAddressBufferLegalizationOptions, legalize_byte_address_buffer_ops,
+        },
+        ir_layout::LayoutTarget,
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"buffer.slang".to_vec()),
+        b"offset\nstore\n",
+    );
+    let start = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let mut output = Vec::new();
+    for policy in 0..6 {
+        for mode in 0..if policy == 3 { 61 } else { 30 } {
+            writeln!(output, "case {policy} {mode}").unwrap();
+            let format = if mode == 47 {
+                t::CUDA_SOURCE
+            } else if policy == 2 {
+                t::WGSL
+            } else if policy == 4 || mode == 48 {
+                t::HOST_LLVM_IR
+            } else {
+                t::SPIRV
+            };
+            let mut target = LayoutTarget::new(format, &CompilerOptionSet::default());
+            target.bindless_texture_nv = matches!(mode, 55 | 56);
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let opt = ByteAddressBufferLegalizationOptions {
+                scalarize_vector_load_store: matches!(policy, 1 | 2),
+                use_bit_cast_from_uint: matches!(policy, 1 | 2),
+                translate_to_structured_buffer_ops: (policy == 3 && !matches!(mode, 46 | 51 | 52))
+                    || policy == 5,
+                lower_basic_type_ops: matches!(policy, 1 | 2),
+                load_half_from_32_bit_words: policy == 2,
+                minimum_store_scalar_size: if policy == 2 { 4 } else { 0 },
+                treat_get_equivalent_structured_buffer_as_get_this: mode == 45,
+            };
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let u = b.get_type(IrOp::UIntType, &[])?;
+            let f = b.get_type(IrOp::FloatType, &[])?;
+            let h = b.get_type(IrOp::HalfType, &[])?;
+            let two = b.get_default_int_value(2)?;
+            let three = b.get_default_int_value(3)?;
+            let ty = match mode {
+                0 => u,
+                1 => b.get_type(IrOp::IntType, &[])?,
+                2 => b.get_type(IrOp::Int8Type, &[])?,
+                3 => b.get_type(IrOp::UInt16Type, &[])?,
+                4 => h,
+                5 => b.get_type(IrOp::BoolType, &[])?,
+                6 => b.get_type(IrOp::Int64Type, &[])?,
+                7 | 8 => b.get_type(IrOp::DoubleType, &[])?,
+                9 => b.get_type(IrOp::RawPointerType, &[])?,
+                10..=13 => b.get_vector_type(f, mode - 8)?,
+                14 => {
+                    let flag = b.get_type(IrOp::BoolType, &[])?;
+                    b.get_vector_type(flag, 3)?
+                }
+                15 => b.get_vector_type(h, 3)?,
+                16 | 17 => b.get_array_type(f, Some(three), None)?,
+                18..=20 => {
+                    let layout = b.get_default_int_value(i64::from(if mode == 18 {
+                        MATRIX_LAYOUT_ROW_MAJOR
+                    } else {
+                        MATRIX_LAYOUT_COLUMN_MAJOR
+                    }))?;
+                    b.get_type(
+                        IrOp::MatrixType,
+                        &[if mode == 20 { h } else { f }, three, two, layout].map(Some),
+                    )?
+                }
+                21 | 22 => {
+                    let s = b.create_struct_type()?;
+                    let key = b.create_struct_key()?;
+                    b.create_struct_field(Some(s), key, u)?;
+                    let key = b.create_struct_key()?;
+                    let vec = b.get_vector_type(f, 3)?;
+                    b.create_struct_field(Some(s), key, vec)?;
+                    let key = b.create_struct_key()?;
+                    let array =
+                        b.get_array_type(if mode == 21 { h } else { f }, Some(two), None)?;
+                    b.create_struct_field(Some(s), key, array)?;
+                    s
+                }
+                23 | 24 => b.get_vector_type(f, 4)?,
+                28 => b.get_type(IrOp::UInt64Type, &[])?,
+                29 => b.get_type(IrOp::PtrType, &[Some(u)])?,
+                30 | 55 | 56 => {
+                    let s = b.get_type(
+                        if mode == 56 {
+                            IrOp::HLSLByteAddressBufferType
+                        } else {
+                            IrOp::SamplerStateType
+                        },
+                        &[],
+                    )?;
+                    b.get_type(IrOp::DescriptorHandleType, &[Some(s)])?
+                }
+                _ => f,
+            };
+            let raw = b.get_type(
+                match mode {
+                    31 => IrOp::HLSLByteAddressBufferType,
+                    32 => IrOp::HLSLRasterizerOrderedByteAddressBufferType,
+                    33 => IrOp::HLSLUnsizedByteAddressBufferType,
+                    34 | 47 | 48 => IrOp::HLSLUnsizedRWByteAddressBufferType,
+                    _ => IrOp::HLSLRWByteAddressBufferType,
+                },
+                &[],
+            )?;
+            let mut container = raw;
+            if matches!(mode, 53 | 54) {
+                container = b.get_array_type_base(IrOp::UnsizedArrayType, raw, None, None)?;
+            }
+            if matches!(mode, 35 | 36 | 52 | 41) {
+                container = b.get_array_type(raw, Some(two), None)?;
+            }
+            if matches!(mode, 36 | 52) {
+                container = b.get_array_type(container, Some(three), None)?;
+            }
+            let layout = b.get_type(IrOp::DefaultBufferLayoutType, &[])?;
+            let view = b.get_type(
+                if matches!(mode, 47 | 48) {
+                    IrOp::HLSLUnsizedRWStructuredBufferType
+                } else {
+                    IrOp::HLSLRWStructuredBufferType
+                },
+                &[f, layout].map(Some),
+            )?;
+            if mode == 49 {
+                container = view;
+            }
+            let global = b.create_global_param(Some(container))?;
+            b.add_name_hint_decoration(global, b"buffer")?;
+            if matches!(mode, 40 | 41) {
+                let one = b.get_default_int_value(1)?;
+                b.add_decoration(global, IrOp::MemoryQualifierSetDecoration, &[Some(one)])?;
+                b.add_decoration(global, IrOp::KeepAliveDecoration, &[])?;
+                let name = b.get_string_value(b"exported")?;
+                b.add_decoration(global, IrOp::ExportDecoration, &[Some(name)])?;
+            }
+            let retained = if matches!(mode, 59 | 60) {
+                let marker = if mode == 59 {
+                    b.add_decoration(global, IrOp::KeepAliveDecoration, &[])?
+                } else {
+                    b.module()
+                        .find_decoration(global, IrOp::NameHintDecoration)?
+                        .unwrap()
+                };
+                let other = b.create_global_var(u, None)?;
+                Some((
+                    b.add_decoration(other, IrOp::DependsOnDecoration, &[Some(marker)])?,
+                    marker,
+                ))
+            } else {
+                None
+            };
+            let func = b.create_func()?;
+            let formal = if matches!(mode, 42 | 46) { raw } else { u };
+            let void = b.get_type(IrOp::VoidType, &[])?;
+            let sig = b.get_func_type(void, &[formal], None)?;
+            b.set_full_type(func, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(func));
+            b.emit_block()?;
+            let param = b.emit_param(Some(formal))?;
+            let mut buf = global;
+            if matches!(mode, 35 | 36 | 52 | 53) {
+                let one = b.get_default_int_value(1)?;
+                buf = b.emit_element_extract(buf, one)?;
+            }
+            if matches!(mode, 36 | 52) {
+                let one = b.get_default_int_value(1)?;
+                buf = b.emit_element_extract(buf, one)?;
+            }
+            if mode == 37 {
+                buf = b.emit_inst(IrOp::CastDynamicResource, Some(raw), &[Some(param)])?;
+            }
+            if matches!(mode, 38 | 57 | 58) {
+                buf = b.emit_inst(
+                    IrOp::SPIRVLoadDescriptorFromHeap,
+                    Some(raw),
+                    &[
+                        (mode != 57).then_some(global),
+                        (mode != 58).then_some(param),
+                    ],
+                )?;
+            }
+            if mode == 39 {
+                buf = b.emit_inst(
+                    IrOp::LoadResourceDescriptorFromHeap,
+                    Some(raw),
+                    &[Some(param)],
+                )?;
+            }
+            if matches!(mode, 42 | 46) {
+                buf = param;
+            }
+            if mode == 43 {
+                let dest = b.get_type(IrOp::HLSLUnsizedRWByteAddressBufferType, &[])?;
+                buf = b.emit_inst(IrOp::SizedBufferToUnsizedBuffer, Some(dest), &[Some(buf)])?;
+            }
+            if (44..=49).contains(&mode) || matches!(mode, 51 | 52) {
+                buf = b.emit_inst(
+                    IrOp::GetEquivalentStructuredBuffer,
+                    Some(view),
+                    &[Some(buf)],
+                )?;
+            }
+            if !matches!(mode, 41 | 54) {
+                let offset = match mode {
+                    8 | 23 | 24 => param,
+                    _ => b.get_int_value(
+                        u,
+                        match mode {
+                            2 => 1,
+                            4 => 2,
+                            7 | 12 | 16 | 28 => 0,
+                            _ => 4,
+                        },
+                    )?,
+                };
+                let alignment = b.get_int_value(
+                    u,
+                    match mode {
+                        24 => 16,
+                        25 => 3,
+                        26 => 2,
+                        27 => 8,
+                        _ => 0,
+                    },
+                )?;
+                b.set_inst_source_loc(offset, start)?;
+                let args = [buf, offset, alignment].map(Some);
+                let val = b.emit_inst(IrOp::ByteAddressBufferLoad, Some(ty), &args)?;
+                if !matches!(mode, 31 | 33) {
+                    let store =
+                        b.emit_byte_address_buffer_store(buf, offset, Some(alignment), val)?;
+                    b.set_inst_source_loc(store, SourceLoc::from_raw(start.raw() + 7))?;
+                }
+                if matches!(mode, 40 | 50) {
+                    b.emit_inst(IrOp::ByteAddressBufferLoad, Some(u), &args)?;
+                }
+            }
+            b.emit_return()?;
+            legalize_byte_address_buffer_ops(&mut m, target, false, policy == 5, &mut sink, opt)
+                .unwrap_or_else(|e| panic!("policy {policy} mode {mode} {e:?}"));
+            if let Some((edge, marker)) = retained {
+                writeln!(
+                    output,
+                    "{}",
+                    u8::from(m.require(edge)?.operand(0) == Some(marker))
+                )
+                .unwrap();
+            }
+            writeln!(output, "{}", sink.error_count()).unwrap();
+            output.extend_from_slice(sink.output());
+            for inst in m.children(root)? {
+                if matches!(
+                    m.require(inst)?.op(),
+                    IrOp::Func | IrOp::GlobalParam | IrOp::StructType
+                ) {
+                    show_function(&m, inst, &sources, &mut output);
+                }
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-byte-address")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

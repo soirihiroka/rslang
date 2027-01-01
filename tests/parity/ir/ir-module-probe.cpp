@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-byte-address-legalize.h"
 #include "slang/ir-passes/slang-ir-legalize-resource-globals.h"
 #include "slang/ir-passes/slang-ir-use-uninitialized-values.h"
 #include "slang/ir-passes/slang-ir-synthesize-active-mask.h"
@@ -16810,6 +16811,260 @@ static int exerciseResourceGlobals()
     return 0;
 }
 
+static int exerciseByteAddress()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("buffer.slang"),
+        "offset\nstore\n");
+    auto start = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (int policy = 0; policy < 6; policy++)
+        for (int mode = 0; mode < (policy == 3 ? 61 : 30); mode++)
+        {
+            std::cout << "case " << policy << " " << mode << "\n" << std::flush;
+            auto format = mode == 47                  ? CodeGenTarget::CUDASource
+                          : policy == 2               ? CodeGenTarget::WGSL
+                          : policy == 4 || mode == 48 ? CodeGenTarget::HostLLVMIR
+                                                      : CodeGenTarget::SPIRV;
+            TargetRequest request(linkage, format);
+            request.getOptionSet().set(CompilerOptionName::VulkanUseGLLayout, policy == 5);
+            if (mode == 55 || mode == 56)
+                request.setTargetCaps(CapabilitySet(Slang::CapabilityName::spvBindlessTextureNV));
+            TargetProgram target(program, &request);
+            DiagnosticSink sink(&sources, nullptr);
+            ByteAddressBufferLegalizationOptions opt;
+            opt.scalarizeVectorLoadStore = policy == 1 || policy == 2;
+            opt.useBitCastFromUInt = policy == 1 || policy == 2;
+            opt.translateToStructuredBufferOps =
+                (policy == 3 && mode != 46 && mode != 51 && mode != 52) || policy == 5;
+            opt.lowerBasicTypeOps = policy == 1 || policy == 2;
+            opt.loadHalfFrom32BitWords = policy == 2;
+            opt.minimumStoreScalarSize = policy == 2 ? 4 : 0;
+            opt.treatGetEquivalentStructuredBufferAsGetThis = mode == 45;
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType* u = b.getUIntType();
+            IRType* f = b.getFloatType();
+            IRType* h = b.getType(kIROp_HalfType);
+            IRType* ty = f;
+            auto two = b.getIntValue(2);
+            auto three = b.getIntValue(3);
+            switch (mode)
+            {
+            case 0:
+                ty = u;
+                break;
+            case 1:
+                ty = b.getIntType();
+                break;
+            case 2:
+                ty = b.getType(kIROp_Int8Type);
+                break;
+            case 3:
+                ty = b.getType(kIROp_UInt16Type);
+                break;
+            case 4:
+                ty = h;
+                break;
+            case 5:
+                ty = b.getType(kIROp_BoolType);
+                break;
+            case 6:
+                ty = b.getType(kIROp_Int64Type);
+                break;
+            case 7:
+            case 8:
+                ty = b.getType(kIROp_DoubleType);
+                break;
+            case 9:
+                ty = b.getType(kIROp_RawPointerType);
+                break;
+            case 10:
+            case 11:
+            case 12:
+            case 13:
+                ty = b.getVectorType(f, mode - 8);
+                break;
+            case 14:
+                ty = b.getVectorType(b.getBoolType(), 3);
+                break;
+            case 15:
+                ty = b.getVectorType(h, 3);
+                break;
+            case 16:
+            case 17:
+                ty = b.getArrayType(f, three);
+                break;
+            case 18:
+            case 19:
+            case 20:
+                {
+                    IRInst* shape[] = {
+                        mode == 20 ? h : f,
+                        three,
+                        two,
+                        b.getIntValue(
+                            mode == 18 ? SLANG_MATRIX_LAYOUT_ROW_MAJOR
+                                       : SLANG_MATRIX_LAYOUT_COLUMN_MAJOR)};
+                    ty = b.getType(kIROp_MatrixType, 4, shape);
+                    break;
+                }
+            case 21:
+            case 22:
+                {
+                    auto s = b.createStructType();
+                    b.createStructField(s, b.createStructKey(), u);
+                    b.createStructField(s, b.createStructKey(), b.getVectorType(f, 3));
+                    b.createStructField(
+                        s,
+                        b.createStructKey(),
+                        b.getArrayType(mode == 21 ? h : f, two));
+                    ty = s;
+                    break;
+                }
+            case 23:
+            case 24:
+                ty = b.getVectorType(f, 4);
+                break;
+            case 28:
+                ty = b.getType(kIROp_UInt64Type);
+                break;
+            case 29:
+                ty = b.getType(kIROp_PtrType, u);
+                break;
+            case 30:
+            case 55:
+            case 56:
+                ty = b.getType(
+                    kIROp_DescriptorHandleType,
+                    b.getType(
+                        mode == 56 ? kIROp_HLSLByteAddressBufferType : kIROp_SamplerStateType));
+                break;
+            }
+            auto raw = b.getType(
+                mode == 31   ? kIROp_HLSLByteAddressBufferType
+                : mode == 32 ? kIROp_HLSLRasterizerOrderedByteAddressBufferType
+                : mode == 33 ? kIROp_HLSLUnsizedByteAddressBufferType
+                : mode == 34 || mode == 47 || mode == 48 ? kIROp_HLSLUnsizedRWByteAddressBufferType
+                                                         : kIROp_HLSLRWByteAddressBufferType);
+            IRType* container = raw;
+            if (mode == 53 || mode == 54)
+                container = b.getArrayTypeBase(kIROp_UnsizedArrayType, raw, nullptr);
+            if (mode == 35 || mode == 36 || mode == 52 || mode == 41)
+                container = b.getArrayType(raw, two);
+            if (mode == 36 || mode == 52)
+                container = b.getArrayType(container, three);
+            IRInst* viewArgs[] = {f, b.getType(kIROp_DefaultBufferLayoutType)};
+            auto view = b.getType(
+                mode == 47 || mode == 48 ? kIROp_HLSLUnsizedRWStructuredBufferType
+                                         : kIROp_HLSLRWStructuredBufferType,
+                2,
+                viewArgs);
+            if (mode == 49)
+                container = view;
+            auto global = b.createGlobalParam(container);
+            b.addNameHintDecoration(global, toSlice("buffer"));
+            if (mode == 40 || mode == 41)
+            {
+                b.addDecoration(global, kIROp_MemoryQualifierSetDecoration, b.getIntValue(1));
+                b.addDecoration(global, kIROp_KeepAliveDecoration);
+                b.addExportDecoration(global, toSlice("exported"));
+            }
+            IRInst* retained = nullptr;
+            IRInst* edge = nullptr;
+            if (mode == 59 || mode == 60)
+            {
+                if (mode == 59)
+                    retained = b.addDecoration(global, kIROp_KeepAliveDecoration);
+                else
+                    retained = global->findDecoration<IRNameHintDecoration>();
+                edge = b.addDecoration(b.createGlobalVar(u), kIROp_DependsOnDecoration, retained);
+            }
+            auto func = b.createFunc();
+            IRType* formal = (mode == 42 || mode == 46) ? raw : u;
+            func->setFullType(b.getFuncType(1, &formal, b.getVoidType()));
+            b.setInsertInto(func);
+            b.emitBlock();
+            auto param = b.emitParam(formal);
+            IRInst* buf = global;
+            if (mode == 35 || mode == 36 || mode == 52 || mode == 53)
+                buf = b.emitElementExtract(buf, b.getIntValue(1));
+            if (mode == 36 || mode == 52)
+                buf = b.emitElementExtract(buf, b.getIntValue(1));
+            if (mode == 37)
+            {
+                IRInst* arg = param;
+                buf = b.emitIntrinsicInst(raw, kIROp_CastDynamicResource, 1, &arg);
+            }
+            if (mode == 38 || mode == 57 || mode == 58)
+                buf = b.emitLoadDescriptorFromHeap(
+                    raw,
+                    mode == 57 ? nullptr : global,
+                    mode == 58 ? nullptr : param);
+            if (mode == 39)
+            {
+                IRInst* arg = param;
+                buf = b.emitIntrinsicInst(raw, kIROp_LoadResourceDescriptorFromHeap, 1, &arg);
+            }
+            if (mode == 42 || mode == 46)
+                buf = param;
+            if (mode == 43)
+                buf = b.emitIntrinsicInst(
+                    b.getType(kIROp_HLSLUnsizedRWByteAddressBufferType),
+                    kIROp_SizedBufferToUnsizedBuffer,
+                    1,
+                    &buf);
+            if ((mode >= 44 && mode <= 49) || mode == 51 || mode == 52)
+                buf = b.emitIntrinsicInst(view, kIROp_GetEquivalentStructuredBuffer, 1, &buf);
+            if (mode != 41 && mode != 54)
+            {
+                IRInst* offset =
+                    mode == 8 || mode == 23 || mode == 24
+                        ? static_cast<IRInst*>(param)
+                        : b.getIntValue(
+                              u,
+                              mode == 2                                             ? 1
+                              : mode == 4                                           ? 2
+                              : mode == 7 || mode == 12 || mode == 16 || mode == 28 ? 0
+                                                                                    : 4);
+                auto alignment = b.getIntValue(
+                    u,
+                    mode == 24   ? 16
+                    : mode == 25 ? 3
+                    : mode == 26 ? 2
+                    : mode == 27 ? 8
+                                 : 0);
+                offset->sourceLoc = start;
+                IRInst* args[] = {buf, offset, alignment};
+                auto val = b.emitIntrinsicInst(ty, kIROp_ByteAddressBufferLoad, 3, args);
+                if (mode != 31 && mode != 33)
+                {
+                    auto store = b.emitByteAddressBufferStore(buf, offset, alignment, val);
+                    store->sourceLoc = SourceLoc::fromRaw(start.getRaw() + 7);
+                }
+                if (mode == 40 || mode == 50)
+                    b.emitIntrinsicInst(u, kIROp_ByteAddressBufferLoad, 3, args);
+            }
+            b.emitReturn();
+            legalizeByteAddressBufferOps(m, session, &target, &sink, opt);
+            if (edge)
+                std::cout << (edge->getOperand(0) == retained) << "\n";
+            std::cout << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            for (auto inst : m->getGlobalInsts())
+                if (as<IRFunc>(inst) || as<IRGlobalParam>(inst) || as<IRStructType>(inst))
+                    showFunction(inst, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -16968,6 +17223,8 @@ int main(int argc, char** argv)
         return exerciseUninitializedUses();
     if (argc == 2 && std::strcmp(argv[1], "ir-resource-globals") == 0)
         return exerciseResourceGlobals();
+    if (argc == 2 && std::strcmp(argv[1], "ir-byte-address") == 0)
+        return exerciseByteAddress();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
