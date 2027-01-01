@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-check-unsupported-inst.h"
 #include "slang/ir-passes/slang-ir-lower-result-type.h"
 #include "slang/ir-passes/slang-ir-lower-reinterpret.h"
 #include "slang/ir-passes/slang-ir-any-value-marshalling.h"
@@ -12199,6 +12200,210 @@ static int exercisePackedLowering()
     return 0;
 }
 
+static int exerciseUnsupportedInst()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("unsupported.slang"),
+        String("data\nload\ncall\nval\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int offset)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + offset); };
+    auto linkage = session->getBuiltinLinkage();
+    CodeGenTarget formats[] = {
+        CodeGenTarget::DXIL,
+        CodeGenTarget::DXBytecodeAssembly,
+        CodeGenTarget::HLSL,
+        CodeGenTarget::Metal,
+        CodeGenTarget::MetalLibAssembly,
+        CodeGenTarget::SPIRV,
+        CodeGenTarget::WGSL,
+        CodeGenTarget::GLSL,
+        CodeGenTarget::CPPSource,
+        CodeGenTarget::PTX,
+        CodeGenTarget::ShaderLLVMIR,
+        CodeGenTarget::PyTorchCppBinding};
+    for (int mode = 0; mode < 28; mode++)
+    {
+        auto format = mode < 12    ? formats[mode]
+                      : mode == 27 ? CodeGenTarget::SPIRV
+                                   : CodeGenTarget::Metal;
+        TargetRequest target(linkage, format);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto emit = [&](IROp op, IRType* type, std::initializer_list<IRInst*> args)
+        { return b.emitIntrinsicInst(type, op, UInt(args.size()), args.begin()); };
+        IRType* i = b.getIntType();
+        IRType* fl = b.getFloatType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto texture = [&](IRType* element, bool array, bool ms)
+        {
+            IRInst* args[] = {
+                element,
+                b.getType(kIROp_TextureShape2DType),
+                array ? one : zero,
+                ms ? one : zero,
+                zero,
+                one,
+                zero,
+                b.getIntValue(b.getUIntType(), 0),
+                zero};
+            return b.getType(kIROp_TextureType, 9, args);
+        };
+        auto simple = b.getFuncType(0, nullptr, i);
+        if (mode < 12)
+        {
+            auto sampler = b.getType(kIROp_SamplerStateType);
+            auto tex = texture(fl, false, true);
+            tex->sourceLoc = loc(0);
+            auto array = b.getArrayType(sampler, two);
+            auto nested = b.getArrayType(array, two);
+            auto record = b.createStructType();
+            auto key = b.createStructKey();
+            key->sourceLoc = loc(5);
+            b.createStructField(record, key, simple);
+            b.createStructField(record, b.createStructKey(), nested);
+            IRInst* fields[] = {i, record};
+            auto tuple = b.getType(kIROp_TupleType, 2, fields);
+            auto invalid = b.getVectorType(record, IRIntegerValue(2));
+            invalid->sourceLoc = loc(10);
+            b.createGlobalVar(simple)->sourceLoc = loc(15);
+            IRType* str = b.getType(kIROp_StringType);
+            auto callee = b.createFunc();
+            callee->setFullType(b.getFuncType(1, &str, i));
+            IRType* nativeString = b.getType(kIROp_NativeStringType);
+            auto nativeCallee = b.createFunc();
+            nativeCallee->setFullType(b.getFuncType(1, &nativeString, i));
+            auto extra = b.createStructType();
+            b.createStructField(extra, nullptr, i);
+            if (mode == 0 || mode == 6)
+            {
+                auto generic = b.emitGeneric();
+                b.setInsertInto(generic);
+                b.emitBlock();
+            }
+            auto f = b.createFunc();
+            IRType* fn = simple;
+            f->setFullType(b.getFuncType(1, &fn, i));
+            if (mode == 0 || mode == 6)
+                b.emitReturn(f);
+            b.setInsertInto(f);
+            b.emitBlock();
+            b.emitParam(simple)->sourceLoc = loc(0);
+            b.emitVar(simple)->sourceLoc = loc(5);
+            b.emitVar(sampler)->sourceLoc = loc(0);
+            b.emitVar(tex)->sourceLoc = loc(0);
+            b.emitVar(array)->sourceLoc = loc(5);
+            b.emitVar(nested)->sourceLoc = loc(10);
+            b.emitVar(tuple)->sourceLoc = loc(5);
+            auto rate = b.getGroupSharedRate();
+            b.emitVar(b.getRateQualifiedType(rate, array))->sourceLoc = loc(15);
+            b.emitVar(b.getArrayType(b.getRateQualifiedType(rate, sampler), two));
+            b.emitVar(b.getRateQualifiedType(rate, nested));
+            auto local = b.emitVar(sampler);
+            b.emitLoad(local)->sourceLoc = loc(15);
+            b.emitVar(sampler);
+            b.emitVar(sampler);
+            emit(kIROp_DefaultConstruct, record, {})->sourceLoc = loc(15);
+            emit(kIROp_GetArrayLength, i, {local})->sourceLoc = loc(10);
+            IRInst* s = emit(kIROp_DefaultConstruct, str, {});
+            s->sourceLoc = loc(5);
+            b.emitCallInst(i, callee, 1, &s)->sourceLoc = loc(10);
+            IRInst* literal = b.getStringValue(toSlice("literal"));
+            b.emitCallInst(i, nativeCallee, 1, &literal)->sourceLoc = loc(15);
+            b.emitReturn(one);
+        }
+        else if (mode < 23)
+        {
+            IRType* elem = mode == 16 ? b.getType(kIROp_HalfType) : fl;
+            IRInst* image = nullptr;
+            if (mode >= 19)
+                image = b.createGlobalParam(texture(
+                    mode == 20 ? b.getVectorType(fl, IRIntegerValue(2)) : fl,
+                    mode >= 21,
+                    false));
+            auto f = b.createFunc();
+            f->setFullType(simple);
+            b.setInsertInto(f);
+            b.emitBlock();
+            IRInst* ptr;
+            if (image)
+            {
+                IRInst* coord = zero;
+                if (mode == 22)
+                    coord = b.getPoison(b.getVectorType(i, IRIntegerValue(3)));
+                ptr = emit(kIROp_ImageSubscript, b.getPtrType(elem), {image, coord, nullptr});
+                ptr->sourceLoc = loc(5);
+            }
+            else
+                ptr = b.emitVar(
+                    elem,
+                    mode == 12   ? AddressSpace::Global
+                    : mode == 13 ? AddressSpace::UserPointer
+                                 : AddressSpace::GroupShared);
+            auto value = b.getPoison(elem);
+            IRInst* op;
+            if (mode == 15)
+                op = emit(kIROp_AtomicMin, elem, {ptr, value});
+            else if (mode == 17)
+                op = emit(kIROp_AtomicCompareExchange, elem, {ptr, value, value});
+            else if (mode == 18)
+                op = emit(kIROp_AtomicAdd, elem, {ptr, value});
+            else
+                op = emit(kIROp_AtomicLoad, elem, {ptr});
+            op->sourceLoc = loc(10);
+            b.emitReturn(one);
+        }
+        else
+        {
+            auto eight = b.getIntValue(8);
+            auto subgroup = b.getIntValue((IRIntegerValue)MemoryScope::Subgroup);
+            IRInst* args[] = {
+                mode == 25 ? i : fl,
+                mode == 24 ? one : subgroup,
+                mode == 23 || mode == 27 ? two : eight,
+                eight,
+                zero};
+            auto ty = b.getType(kIROp_CoopMatrixType, 5, args);
+            ty->sourceLoc = loc(5);
+            auto f = b.createFunc();
+            f->setFullType(simple);
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto p = b.getPoison(ty);
+            emit(kIROp_CoopMatMulAdd, ty, {p, p, p, b.getBoolValue(mode == 26)})->sourceLoc =
+                loc(10);
+            b.emitReturn(one);
+        }
+        for (bool locals : {true, false})
+        {
+            DiagnosticSink sink(&sources, nullptr);
+            bool aborted = false;
+            try
+            {
+                if (locals)
+                    checkUnsupportedResourceLocals(m, &target, &sink);
+                else
+                    checkUnsupportedInst(m, &target, &sink);
+            }
+            catch (const AbortCompilationException&)
+            {
+                aborted = true;
+            }
+            std::cout << "case " << mode << " " << locals << " " << aborted << " "
+                      << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -12313,6 +12518,8 @@ int main(int argc, char** argv)
         return exerciseAnyValueMarshalling();
     if (argc == 2 && std::strcmp(argv[1], "ir-packed-lowering") == 0)
         return exercisePackedLowering();
+    if (argc == 2 && std::strcmp(argv[1], "ir-unsupported-inst") == 0)
+        return exerciseUnsupportedInst();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

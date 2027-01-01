@@ -372,6 +372,9 @@ pub mod ir_lower_result_type;
 #[path = "../source/slang/ir-passes/slang-ir-lower-reinterpret.rs"]
 pub mod ir_lower_reinterpret;
 
+#[path = "../source/slang/ir-passes/slang-ir-check-unsupported-inst.rs"]
+pub mod ir_check_unsupported_inst;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

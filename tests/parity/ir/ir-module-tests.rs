@@ -18466,3 +18466,277 @@ fn native_and_rust_match_packed_lowering() -> Result<(), crate::ir::IrDiagnostic
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_unsupported_instructions() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrDiagnosticError, IrError},
+        ir_check_unsupported_inst::*,
+        type_system_shared::{AddressSpace, MemoryScope},
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"unsupported.slang".to_vec()),
+        b"data\nload\ncall\nval\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |offset| view.read().unwrap().range().loc_at(offset).unwrap();
+    let formats = [
+        t::DXIL,
+        t::DXBC_ASM,
+        t::HLSL,
+        t::METAL,
+        t::METAL_LIB_ASM,
+        t::SPIRV,
+        t::WGSL,
+        t::GLSL,
+        t::CPP_SOURCE,
+        t::PTX,
+        t::SHADER_LLVM_IR,
+        t::CPP_PYTORCH_BINDING,
+    ];
+    for mode in 0..28 {
+        let target = if mode < 12 {
+            formats[mode]
+        } else if mode == 27 {
+            t::SPIRV
+        } else {
+            t::METAL
+        };
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let fl = b.get_type(IrOp::FloatType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let texture =
+            |b: &mut IrBuilder<'_>, element, array: bool, ms: bool| -> Result<InstId, IrError> {
+                let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+                let u = b.get_type(IrOp::UIntType, &[])?;
+                let flag = b.get_int_value(u, 0)?;
+                b.get_type(
+                    IrOp::TextureType,
+                    &[
+                        element,
+                        shape,
+                        if array { one } else { zero },
+                        if ms { one } else { zero },
+                        zero,
+                        one,
+                        zero,
+                        flag,
+                        zero,
+                    ]
+                    .map(Some),
+                )
+            };
+        let simple = b.get_func_type(i, &[], None)?;
+        if mode < 12 {
+            let sampler = b.get_type(IrOp::SamplerStateType, &[])?;
+            let tex = texture(&mut b, fl, false, true)?;
+            b.set_inst_source_loc(tex, loc(0))?;
+            let array = b.get_array_type(sampler, Some(two), None)?;
+            let nested = b.get_array_type(array, Some(two), None)?;
+            let record = b.create_struct_type()?;
+            let key = b.create_struct_key()?;
+            b.set_inst_source_loc(key, loc(5))?;
+            b.create_struct_field(Some(record), key, simple)?;
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(record), key, nested)?;
+            let tuple = b.get_type(IrOp::TupleType, &[i, record].map(Some))?;
+            let invalid = b.get_vector_type(record, 2)?;
+            b.set_inst_source_loc(invalid, loc(10))?;
+            let global = b.create_global_var(simple, None)?;
+            b.set_inst_source_loc(global, loc(15))?;
+            let string = b.get_type(IrOp::StringType, &[])?;
+            let callee = b.create_func()?;
+            let sig = b.get_func_type(i, &[string], None)?;
+            b.set_full_type(callee, sig)?;
+            let native_string = b.get_type(IrOp::NativeStringType, &[])?;
+            let native_callee = b.create_func()?;
+            let sig = b.get_func_type(i, &[native_string], None)?;
+            b.set_full_type(native_callee, sig)?;
+            let extra = b.create_struct_type()?;
+            b.set_insert_location(InsertLocation::AtEnd(extra));
+            b.emit_inst(IrOp::StructField, None, &[None, Some(i)])?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            if matches!(mode, 0 | 6) {
+                let generic = b.emit_generic()?;
+                b.set_insert_location(InsertLocation::AtEnd(generic));
+                b.emit_block()?;
+            }
+            let f = b.create_func()?;
+            let sig = b.get_func_type(i, &[simple], None)?;
+            b.set_full_type(f, sig)?;
+            if matches!(mode, 0 | 6) {
+                b.emit_return_value(Some(f))?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.emit_param(Some(simple))?;
+            b.set_inst_source_loc(p, loc(0))?;
+            for (ty, n) in [
+                (simple, 5),
+                (sampler, 0),
+                (tex, 0),
+                (array, 5),
+                (nested, 10),
+                (tuple, 5),
+            ] {
+                let v = b.emit_var(ty, None)?;
+                b.set_inst_source_loc(v, loc(n))?;
+            }
+            let rate = b.get_type(IrOp::GroupSharedRate, &[])?;
+            let rated = b.get_rate_qualified_type(rate, array)?;
+            let v = b.emit_var(rated, None)?;
+            b.set_inst_source_loc(v, loc(15))?;
+            let rated_sampler = b.get_rate_qualified_type(rate, sampler)?;
+            let array_rated = b.get_array_type(rated_sampler, Some(two), None)?;
+            b.emit_var(array_rated, None)?;
+            let rated_nested = b.get_rate_qualified_type(rate, nested)?;
+            b.emit_var(rated_nested, None)?;
+            let local = b.emit_var(sampler, None)?;
+            let load = b.emit_load(local)?;
+            b.set_inst_source_loc(load, loc(15))?;
+            b.emit_var(sampler, None)?;
+            b.emit_var(sampler, None)?;
+            let def = b.emit_default_construct_raw(record)?;
+            b.set_inst_source_loc(def, loc(15))?;
+            let length = b.emit_inst(IrOp::GetArrayLength, Some(i), &[Some(local)])?;
+            b.set_inst_source_loc(length, loc(10))?;
+            let s = b.emit_default_construct_raw(string)?;
+            b.set_inst_source_loc(s, loc(5))?;
+            let call = b.emit_call(Some(i), callee, &[Some(s)])?;
+            b.set_inst_source_loc(call, loc(10))?;
+            let literal = b.get_string_value(b"literal")?;
+            let call = b.emit_call(Some(i), native_callee, &[Some(literal)])?;
+            b.set_inst_source_loc(call, loc(15))?;
+            b.emit_return_value(Some(one))?;
+        } else if mode < 23 {
+            let elem = if mode == 16 {
+                b.get_type(IrOp::HalfType, &[])?
+            } else {
+                fl
+            };
+            let image = if mode >= 19 {
+                let pixel = if mode == 20 {
+                    b.get_vector_type(fl, 2)?
+                } else {
+                    fl
+                };
+                let tex = texture(&mut b, pixel, mode >= 21, false)?;
+                Some(b.create_global_param(Some(tex))?)
+            } else {
+                None
+            };
+            let f = b.create_func()?;
+            b.set_full_type(f, simple)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let ptr = if let Some(image) = image {
+                let coord = if mode == 22 {
+                    let vector = b.get_vector_type(i, 3)?;
+                    b.get_poison(vector)?
+                } else {
+                    zero
+                };
+                let ptr = b.get_type(IrOp::PtrType, &[Some(elem)])?;
+                let sub = b.emit_inst(
+                    IrOp::ImageSubscript,
+                    Some(ptr),
+                    &[Some(image), Some(coord), None],
+                )?;
+                b.set_inst_source_loc(sub, loc(5))?;
+                sub
+            } else {
+                let space = match mode {
+                    12 => AddressSpace::Global,
+                    13 => AddressSpace::UserPointer,
+                    _ => AddressSpace::GroupShared,
+                };
+                b.emit_var(elem, Some(space))?
+            };
+            let value = b.get_poison(elem)?;
+            let op = match mode {
+                15 => b.emit_inst(IrOp::AtomicMin, Some(elem), &[ptr, value].map(Some))?,
+                17 => b.emit_inst(
+                    IrOp::AtomicCompareExchange,
+                    Some(elem),
+                    &[ptr, value, value].map(Some),
+                )?,
+                18 => b.emit_inst(IrOp::AtomicAdd, Some(elem), &[ptr, value].map(Some))?,
+                _ => b.emit_inst(IrOp::AtomicLoad, Some(elem), &[Some(ptr)])?,
+            };
+            b.set_inst_source_loc(op, loc(10))?;
+            b.emit_return_value(Some(one))?;
+        } else {
+            let eight = b.get_default_int_value(8)?;
+            let subgroup = b.get_default_int_value(MemoryScope::Subgroup as i64)?;
+            let args = [
+                if mode == 25 { i } else { fl },
+                if mode == 24 { one } else { subgroup },
+                if mode == 23 || mode == 27 { two } else { eight },
+                eight,
+                zero,
+            ]
+            .map(Some);
+            let ty = b.get_type(IrOp::CoopMatrixType, &args)?;
+            b.set_inst_source_loc(ty, loc(5))?;
+            let f = b.create_func()?;
+            b.set_full_type(f, simple)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.get_poison(ty)?;
+            let flag = b.get_bool_value(mode == 26)?;
+            let op = b.emit_inst(IrOp::CoopMatMulAdd, Some(ty), &[p, p, p, flag].map(Some))?;
+            b.set_inst_source_loc(op, loc(10))?;
+            b.emit_return_value(Some(one))?;
+        }
+        for locals in [true, false] {
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let result = if locals {
+                check_unsupported_resource_locals(&m, target, &mut sink)
+            } else {
+                check_unsupported_inst(&m, target, &mut sink)
+            };
+            let aborted = match result {
+                Ok(()) => false,
+                Err(IrDiagnosticError::Emission(_)) => true,
+                Err(e) => return Err(e),
+            };
+            writeln!(
+                output,
+                "case {mode} {} {} {}",
+                u8::from(locals),
+                u8::from(aborted),
+                sink.error_count()
+            )
+            .unwrap();
+            output.extend_from_slice(sink.output());
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-unsupported-inst")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
