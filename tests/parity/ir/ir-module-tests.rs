@@ -23079,3 +23079,308 @@ fn native_and_rust_match_binding_queries() -> Result<(), crate::ir::IrDiagnostic
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ray_payloads() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        ir::{
+            IrBuilder, LayoutOffset, LayoutResourceKind, TypeLayoutBuilder, TypeLayoutShape,
+            VarLayoutBuilder,
+        },
+        ir_ray_tracing_legalize::legalize_ray_tracing_payloads,
+        ir_util::KnownBuiltinDeclName as Builtin,
+        profile::{Profile, Stage},
+        type_text_util::compile_target as t,
+    };
+    use spirv::Op;
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for format in [t::HLSL, t::DXIL, t::SPIRV, t::GLSL, t::CUDA_SOURCE] {
+        let name: &[u8] = match format {
+            t::SPIRV => b"spirv",
+            t::GLSL => b"glsl",
+            t::CUDA_SOURCE => b"cuda",
+            _ => b"hlsl",
+        };
+        let caps = CapabilitySet::from_capability(CapabilityName::lookup(name));
+        for mode in 0..55 {
+            writeln!(output, "case {format} {mode}").unwrap();
+            let profile = Profile::look_up(if format == t::DXIL {
+                b"sm_6_7"
+            } else {
+                b"sm_6_6"
+            });
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let zero = b.get_default_int_value(0)?;
+            let empty = b.create_struct_type()?;
+            b.add_name_hint_decoration(empty, b"Empty")?;
+            let record = b.create_struct_type()?;
+            b.add_name_hint_decoration(record, b"Data")?;
+            let key = b.create_struct_key()?;
+            b.add_name_hint_decoration(key, b"member")?;
+            b.create_struct_field(Some(record), key, i)?;
+            if (10..=14).contains(&mode) {
+                b.add_decoration(record, IrOp::RayPayloadDecoration, &[])?;
+                let value = b.get_string_value(b"caller")?;
+                if mode == 11 || mode == 13 {
+                    b.add_decoration(key, IrOp::StageReadAccessDecoration, &[Some(value)])?;
+                }
+                if mode == 12 || mode == 13 {
+                    b.add_decoration(key, IrOp::StageWriteAccessDecoration, &[Some(value)])?;
+                }
+            }
+            let simple = b.get_func_type(i, &[], None)?;
+            let caller = b.create_func()?;
+            b.set_full_type(caller, simple)?;
+            b.add_decoration(caller, IrOp::KeepAliveDecoration, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(caller));
+            let entry = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            if mode < 17 || (48..=50).contains(&mode) {
+                let stage = match mode {
+                    1 | 4 | 6 => Stage::Callable,
+                    7 | 8 => Stage::ClosestHit,
+                    9 => Stage::Vertex,
+                    16 | 48 | 49 => Stage::AnyHit,
+                    _ => Stage::Miss,
+                };
+                let attr = matches!(mode, 7 | 8 | 16 | 48 | 49);
+                let value = match mode {
+                    0..=2 | 14 => empty,
+                    5 | 6 | 8 | 10..=13 | 15 => record,
+                    _ => i,
+                };
+                let ptr = b.get_type(
+                    if mode == 48 {
+                        IrOp::ByValueBorrowInParamType
+                    } else if mode == 49 {
+                        IrOp::PtrType
+                    } else if attr {
+                        IrOp::BorrowInParamType
+                    } else {
+                        IrOp::BorrowInOutParamType
+                    },
+                    &[Some(value)],
+                )?;
+                let ptr = if mode == 50 {
+                    use crate::type_system_shared::{AccessQualifier, AddressSpace};
+                    let layout = b.get_type(IrOp::Std430BufferLayoutType, &[])?;
+                    b.get_pointer_type(
+                        IrOp::BorrowInOutParamType,
+                        value,
+                        AccessQualifier::ReadWrite,
+                        AddressSpace::StorageBuffer,
+                        Some(layout),
+                    )?
+                } else {
+                    ptr
+                };
+                let two = matches!(mode, 2 | 14 | 15);
+                let extra = if mode == 14 {
+                    record
+                } else if mode == 15 {
+                    empty
+                } else {
+                    value
+                };
+                let args = [ptr, b.get_type(IrOp::OutParamType, &[Some(extra)])?];
+                let f = b.create_func()?;
+                let sig = b.get_func_type(i, &args[..if two { 2 } else { 1 }], None)?;
+                b.set_full_type(f, sig)?;
+                let name = b.get_string_value(b"ray")?;
+                let stage = b.get_default_int_value(i64::from(stage.raw()))?;
+                b.add_decoration(
+                    f,
+                    IrOp::EntryPointDecoration,
+                    &[stage, name, name].map(Some),
+                )?;
+                b.set_insert_location(InsertLocation::AtEnd(f));
+                b.emit_block()?;
+                let p = b.emit_param(Some(ptr))?;
+                if two {
+                    b.emit_param(Some(args[1]))?;
+                }
+                if attr {
+                    let ty = TypeLayoutBuilder::new(TypeLayoutShape::Plain).build(&mut b)?;
+                    let mut var = VarLayoutBuilder::new(ty);
+                    var.find_or_add_resource_info(LayoutResourceKind::HitAttributes)?
+                        .offset = LayoutOffset::from_raw(0);
+                    let layout = var.build(&mut b)?;
+                    b.add_layout_decoration(p, Some(layout))?;
+                }
+                let old = b.emit_load(p)?;
+                if !attr {
+                    b.emit_store(p, old)?;
+                }
+                b.emit_return_value(Some(zero))?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                let mut inputs = vec![Some(b.emit_var(value, None)?)];
+                if two {
+                    inputs.push(Some(b.emit_var(extra, None)?));
+                }
+                b.emit_call(Some(i), f, &inputs)?;
+                if mode == 3 || mode == 16 {
+                    b.emit_call(Some(i), f, &inputs)?;
+                }
+            } else if mode < 28 {
+                let callable = mode <= 19;
+                let report = mode == 20 || mode == 21;
+                let value = match mode {
+                    17 | 22 | 27 => empty,
+                    19 | 21 | 24 | 26 => record,
+                    _ => i,
+                };
+                let ptr = b.get_type(IrOp::BorrowInOutParamType, &[Some(value)])?;
+                let params = [i, if report { i } else { ptr }, value];
+                let len = if report { 3 } else { 2 };
+                let f = b.create_func()?;
+                let sig = b.get_func_type(i, &params[..len], None)?;
+                b.set_full_type(f, sig)?;
+                b.add_target_intrinsic_decoration(f, &CapabilitySet::default(), b"native", None)?;
+                if callable {
+                    b.add_known_builtin_decoration(f, Builtin::CallShader)?;
+                }
+                if report {
+                    b.add_known_builtin_decoration(f, Builtin::ReportHit)?;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(f));
+                b.emit_block()?;
+                for &ty in &params[..len] {
+                    b.emit_param(Some(ty))?;
+                }
+                b.emit_return_value(Some(zero))?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                let local = b.emit_var(value, None)?;
+                let mut args = [Some(zero), Some(local), None];
+                if report {
+                    args[1] = Some(zero);
+                    args[2] = Some(b.emit_load(local)?);
+                } else if !callable {
+                    let op = if (25..=27).contains(&mode) {
+                        IrOp::ForceVarIntoStructTemporarily
+                    } else {
+                        IrOp::ForceVarIntoRayPayloadStructTemporarily
+                    };
+                    let ty = b.module().require(local)?.full_type();
+                    args[1] = Some(b.emit_inst(op, ty, &[Some(local)])?);
+                }
+                b.emit_call(Some(i), f, &args[..len])?;
+                if mode == 23 {
+                    b.emit_call(Some(i), f, &args[..2])?;
+                }
+            } else {
+                let value = if mode == 45 { record } else { empty };
+                let global = b.create_global_var(value, None)?;
+                let decor = match mode {
+                    29 => IrOp::VulkanRayPayloadInDecoration,
+                    30 | 52 => IrOp::VulkanCallablePayloadDecoration,
+                    31 => IrOp::VulkanCallablePayloadInDecoration,
+                    _ => IrOp::VulkanRayPayloadDecoration,
+                };
+                if mode != 46 {
+                    b.add_decoration(global, decor, &[Some(zero)])?;
+                }
+                b.add_name_hint_decoration(global, b"logical")?;
+                b.add_decoration(caller, IrOp::DependsOnDecoration, &[Some(global)])?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                b.emit_load(global)?;
+                b.emit_inst(
+                    IrOp::GetVulkanRayTracingPayloadLocation,
+                    Some(i),
+                    &[Some(global)],
+                )?;
+                if mode >= 32 {
+                    let logical = if mode == 44 || mode == 47 {
+                        b.emit_var(value, None)?
+                    } else {
+                        global
+                    };
+                    let ops = [
+                        Op::TraceRayKHR,
+                        Op::ExecuteCallableKHR,
+                        Op::TraceRayMotionNV,
+                        Op::HitObjectTraceRayNV,
+                        Op::HitObjectTraceRayEXT,
+                        Op::HitObjectTraceReorderExecuteEXT,
+                        Op::HitObjectTraceRayMotionNV,
+                        Op::HitObjectTraceRayMotionEXT,
+                        Op::HitObjectTraceMotionReorderExecuteEXT,
+                        Op::HitObjectExecuteShaderNV,
+                        Op::HitObjectExecuteShaderEXT,
+                        Op::HitObjectReorderExecuteShaderEXT,
+                    ];
+                    let n = if mode < 44 {
+                        mode - 32
+                    } else {
+                        usize::from(mode == 47 || mode == 52)
+                    };
+                    let assembly = b.emit_spirv_asm(Some(i))?;
+                    b.set_insert_location(InsertLocation::AtEnd(assembly));
+                    let word = b.get_default_int_value(ops[n] as i64)?;
+                    let code = b.emit_spirv_asm_operand_literal(word)?;
+                    let code = match mode {
+                        51 => {
+                            let en = b.emit_spirv_asm_operand_enum(word)?;
+                            b.emit_global_value_ref(en)?
+                        }
+                        53 => b.emit_spirv_asm_operand_truncate()?,
+                        54 => {
+                            let nop = b.get_default_int_value(Op::Nop as i64)?;
+                            b.emit_spirv_asm_operand_literal(nop)?
+                        }
+                        _ => code,
+                    };
+                    let operand = b.emit_spirv_asm_operand_inst(logical)?;
+                    let operand = if mode == 52 {
+                        b.emit_spirv_asm_operand_ray_callable_from_location(zero)?
+                    } else {
+                        operand
+                    };
+                    b.emit_spirv_asm_inst(code, &[Some(operand); 13])?;
+                    if mode == 44 {
+                        b.emit_spirv_asm_inst(code, &[Some(operand); 13])?;
+                    }
+                    b.set_insert_location(InsertLocation::AtEnd(entry));
+                }
+            }
+            b.emit_return_value(Some(zero))?;
+            legalize_ray_tracing_payloads(&mut m, format, profile, &caps)
+                .unwrap_or_else(|err| panic!("target {format} mode {mode} {err:?}"));
+            for inst in m.children(root)? {
+                if matches!(
+                    m.require(inst)?.op(),
+                    IrOp::Func | IrOp::StructType | IrOp::StructKey | IrOp::GlobalVar
+                ) {
+                    show_function(&m, inst, &sources, &mut output);
+                }
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-ray-payloads")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

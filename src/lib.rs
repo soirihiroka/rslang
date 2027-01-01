@@ -426,6 +426,9 @@ pub mod ir_fuse_satcoop;
 #[path = "../source/slang/ir-passes/slang-ir-lower-binding-query.rs"]
 pub mod ir_lower_binding_query;
 
+#[path = "../source/slang/ir-passes/slang-ir-ray-tracing-legalize.rs"]
+pub mod ir_ray_tracing_legalize;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-ray-tracing-legalize.h"
 #include "slang/ir-passes/slang-ir-lower-binding-query.h"
 #include "slang/ir-passes/slang-ir-fuse-satcoop.h"
 #include "slang/ir-passes/slang-ir-lower-out-parameters.h"
@@ -15620,6 +15621,231 @@ static int exerciseBindingQueries()
     return 0;
 }
 
+static int exerciseRayPayloads()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (auto format :
+         {CodeGenTarget::HLSL,
+          CodeGenTarget::DXIL,
+          CodeGenTarget::SPIRV,
+          CodeGenTarget::GLSL,
+          CodeGenTarget::CUDASource})
+        for (int mode = 0; mode < 55; mode++)
+        {
+            std::cout << "case " << int(format) << " " << mode << "\n" << std::flush;
+            TargetRequest request(linkage, format);
+            request.getOptionSet().setProfile(
+                Profile::lookUp(format == CodeGenTarget::DXIL ? "sm_6_7" : "sm_6_6"));
+            TargetProgram target(program, &request);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType* i = b.getIntType();
+            auto zero = b.getIntValue(0);
+            auto empty = b.createStructType();
+            b.addNameHintDecoration(empty, toSlice("Empty"));
+            auto record = b.createStructType();
+            b.addNameHintDecoration(record, toSlice("Data"));
+            auto key = b.createStructKey();
+            b.addNameHintDecoration(key, toSlice("member"));
+            b.createStructField(record, key, i);
+            if (mode >= 10 && mode <= 14)
+            {
+                b.addRayPayloadDecoration(record);
+                auto value = b.getStringValue(toSlice("caller"));
+                if (mode == 11 || mode == 13)
+                    b.addDecoration(key, kIROp_StageReadAccessDecoration, value);
+                if (mode == 12 || mode == 13)
+                    b.addDecoration(key, kIROp_StageWriteAccessDecoration, value);
+            }
+            auto simple = b.getFuncType(0, nullptr, i);
+            auto caller = b.createFunc();
+            caller->setFullType(simple);
+            b.addDecoration(caller, kIROp_KeepAliveDecoration);
+            b.setInsertInto(caller);
+            auto entry = b.emitBlock();
+            b.setInsertInto(root);
+            if (mode < 17 || (mode >= 48 && mode <= 50))
+            {
+                auto stage = mode == 1 || mode == 4 || mode == 6      ? Stage::Callable
+                             : mode == 7 || mode == 8                 ? Stage::ClosestHit
+                             : mode == 9                              ? Stage::Vertex
+                             : mode == 16 || mode == 48 || mode == 49 ? Stage::AnyHit
+                                                                      : Stage::Miss;
+                bool attr = mode == 7 || mode == 8 || mode == 16 || mode == 48 || mode == 49;
+                IRType* value = i;
+                if (mode == 0 || mode == 1 || mode == 2 || mode == 14)
+                    value = empty;
+                if (mode == 5 || mode == 6 || mode == 8 || mode == 10 || mode == 11 || mode == 12 ||
+                    mode == 13 || mode == 15)
+                    value = record;
+                IRType* ptr = b.getType(
+                    mode == 48   ? kIROp_ByValueBorrowInParamType
+                    : mode == 49 ? kIROp_PtrType
+                    : attr       ? kIROp_BorrowInParamType
+                                 : kIROp_BorrowInOutParamType,
+                    value);
+                if (mode == 50)
+                    ptr = b.getPtrType(
+                        kIROp_BorrowInOutParamType,
+                        value,
+                        AddressSpace::StorageBuffer,
+                        b.getType(kIROp_Std430BufferLayoutType));
+                bool two = mode == 2 || mode == 14 || mode == 15;
+                IRType* extra = mode == 14   ? static_cast<IRType*>(record)
+                                : mode == 15 ? static_cast<IRType*>(empty)
+                                             : value;
+                IRType* args[] = {ptr, b.getType(kIROp_OutParamType, extra)};
+                auto f = b.createFunc();
+                f->setFullType(b.getFuncType(two ? 2 : 1, args, i));
+                auto name = b.getStringValue(toSlice("ray"));
+                b.addDecoration(
+                    f,
+                    kIROp_EntryPointDecoration,
+                    b.getIntValue((IRIntegerValue)stage),
+                    name,
+                    name);
+                b.setInsertInto(f);
+                b.emitBlock();
+                auto p = b.emitParam(ptr);
+                if (two)
+                    b.emitParam(args[1]);
+                if (attr)
+                {
+                    IRTypeLayout::Builder type(&b);
+                    IRVarLayout::Builder var(&b, type.build());
+                    var.findOrAddResourceInfo(LayoutResourceKind::HitAttributes)->offset =
+                        LayoutOffset(0);
+                    b.addLayoutDecoration(p, var.build());
+                }
+                auto old = b.emitLoad(p);
+                if (!attr)
+                    b.emitStore(p, old);
+                b.emitReturn(zero);
+                b.setInsertInto(entry);
+                IRInst* callArgs[] = {b.emitVar(value), nullptr};
+                if (two)
+                    callArgs[1] = b.emitVar(extra);
+                b.emitCallInst(i, f, two ? 2 : 1, callArgs);
+                if (mode == 3 || mode == 16)
+                    b.emitCallInst(i, f, two ? 2 : 1, callArgs);
+            }
+            else if (mode < 28)
+            {
+                bool callable = mode <= 19;
+                bool report = mode == 20 || mode == 21;
+                IRType* value = i;
+                if (mode == 17 || mode == 22 || mode == 27)
+                    value = empty;
+                if (mode == 19 || mode == 21 || mode == 24 || mode == 26)
+                    value = record;
+                auto ptr = b.getType(kIROp_BorrowInOutParamType, value);
+                IRType* params[] = {i, report ? i : ptr, value};
+                auto f = b.createFunc();
+                f->setFullType(b.getFuncType(report ? 3 : 2, params, i));
+                b.addTargetIntrinsicDecoration(f, CapabilitySet(), toSlice("native"));
+                if (callable)
+                    b.addKnownBuiltinDecoration(f, KnownBuiltinDeclName::CallShader);
+                if (report)
+                    b.addKnownBuiltinDecoration(f, KnownBuiltinDeclName::ReportHit);
+                b.setInsertInto(f);
+                b.emitBlock();
+                b.emitParam(i);
+                b.emitParam(params[1]);
+                if (report)
+                    b.emitParam(value);
+                b.emitReturn(zero);
+                b.setInsertInto(entry);
+                IRInst* local = b.emitVar(value);
+                IRInst* args[] = {zero, local, nullptr};
+                if (report)
+                {
+                    args[1] = zero;
+                    args[2] = b.emitLoad(local);
+                }
+                else if (!callable)
+                {
+                    auto op = mode == 25 || mode == 26 || mode == 27
+                                  ? kIROp_ForceVarIntoStructTemporarily
+                                  : kIROp_ForceVarIntoRayPayloadStructTemporarily;
+                    args[1] = b.emitIntrinsicInst(local->getFullType(), op, 1, &local);
+                }
+                b.emitCallInst(i, f, report ? 3 : 2, args);
+                if (mode == 23)
+                    b.emitCallInst(i, f, 2, args);
+            }
+            else
+            {
+                IRType* value = mode == 45 ? record : empty;
+                auto global = b.createGlobalVar(value);
+                auto decor = mode == 29                 ? kIROp_VulkanRayPayloadInDecoration
+                             : mode == 30 || mode == 52 ? kIROp_VulkanCallablePayloadDecoration
+                             : mode == 31               ? kIROp_VulkanCallablePayloadInDecoration
+                                                        : kIROp_VulkanRayPayloadDecoration;
+                if (mode != 46)
+                    b.addDecoration(global, decor, zero);
+                b.addNameHintDecoration(global, toSlice("logical"));
+                b.addDependsOnDecoration(caller, global);
+                b.setInsertInto(entry);
+                b.emitLoad(global);
+                IRInst* logical = global;
+                b.emitIntrinsicInst(i, kIROp_GetVulkanRayTracingPayloadLocation, 1, &logical);
+                if (mode >= 32)
+                {
+                    if (mode == 44 || mode == 47)
+                        logical = b.emitVar(value);
+                    SpvOp ops[] = {
+                        SpvOpTraceRayKHR,
+                        SpvOpExecuteCallableKHR,
+                        SpvOpTraceRayMotionNV,
+                        SpvOpHitObjectTraceRayNV,
+                        SpvOpHitObjectTraceRayEXT,
+                        SpvOpHitObjectTraceReorderExecuteEXT,
+                        SpvOpHitObjectTraceRayMotionNV,
+                        SpvOpHitObjectTraceRayMotionEXT,
+                        SpvOpHitObjectTraceMotionReorderExecuteEXT,
+                        SpvOpHitObjectExecuteShaderNV,
+                        SpvOpHitObjectExecuteShaderEXT,
+                        SpvOpHitObjectReorderExecuteShaderEXT};
+                    int n = mode < 44 ? mode - 32 : mode == 47 || mode == 52 ? 1 : 0;
+                    auto assembly = b.emitSPIRVAsm(i);
+                    b.setInsertInto(assembly);
+                    IRInst* code = b.emitSPIRVAsmOperandLiteral(b.getIntValue(ops[n]));
+                    if (mode == 51)
+                        code =
+                            b.emitGlobalValueRef(b.emitSPIRVAsmOperandEnum(b.getIntValue(ops[n])));
+                    if (mode == 53)
+                        code = b.emitSPIRVAsmOperandTruncate();
+                    if (mode == 54)
+                        code = b.emitSPIRVAsmOperandLiteral(b.getIntValue(SpvOpNop));
+                    IRInst* operand = b.emitSPIRVAsmOperandInst(logical);
+                    if (mode == 52)
+                        operand = b.emitSPIRVAsmOperandRayCallableFromLocation(zero);
+                    List<IRInst*> operands;
+                    for (int j = 0; j < 13; j++)
+                        operands.add(operand);
+                    b.emitSPIRVAsmInst(code, operands);
+                    if (mode == 44)
+                        b.emitSPIRVAsmInst(code, operands);
+                    b.setInsertInto(entry);
+                }
+            }
+            b.emitReturn(zero);
+            legalizeRayTracingPayloads(m, &target);
+            for (auto inst : m->getGlobalInsts())
+                if (as<IRFunc>(inst) || as<IRStructType>(inst) || as<IRStructKey>(inst) ||
+                    as<IRGlobalVar>(inst))
+                    showFunction(inst, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -15770,6 +15996,8 @@ int main(int argc, char** argv)
         return exerciseCooperation();
     if (argc == 2 && std::strcmp(argv[1], "ir-binding-queries") == 0)
         return exerciseBindingQueries();
+    if (argc == 2 && std::strcmp(argv[1], "ir-ray-payloads") == 0)
+        return exerciseRayPayloads();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

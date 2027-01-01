@@ -23,28 +23,9 @@ enum Dependence {
 }
 
 fn assembly(m: &IrModule, id: InstId) -> Result<Dependence, IrError> {
-    let mut opcode = m.require(id)?.checked_operand(0)?;
-    if let Some(global) =
-        m.match_through_attributed_type(opcode, |op| op.main_op() == IrOp::GlobalValueRef)?
-    {
-        opcode = global.checked_operand(0)?;
-    }
-    let operand = m
-        .match_through_attributed_type(opcode, |op| {
-            matches!(
-                op.main_op(),
-                IrOp::SPIRVAsmOperandEnum
-                    | IrOp::SPIRVAsmOperandLiteral
-                    | IrOp::SPIRVAsmOperandTruncate
-            )
-        })?
-        .ok_or(IrError::InvalidOperand)?;
-    if operand.op() == IrOp::SPIRVAsmOperandTruncate {
+    let Some(word) = m.spirv_assembly_opcode_word(id)? else {
         return Ok(Dependence::Independent);
-    }
-    let word = m
-        .int_literal_value(operand.checked_operand(0)?)?
-        .ok_or(IrError::InvalidOperand)? as u32;
+    };
     Ok(match Op::from_u32(word) {
         Some(
             Op::ImageSampleImplicitLod

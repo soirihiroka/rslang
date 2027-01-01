@@ -4935,6 +4935,34 @@ impl IrModule {
         Ok(Some(VectorShape { ty, element, count }))
     }
 
+    /// Decode a literal or enum opcode, including a global value reference.
+    /// The truncate pseudo-instruction has no opcode word.
+    pub(crate) fn spirv_assembly_opcode_word(&self, id: InstId) -> Result<Option<u32>, IrError> {
+        let mut opcode = self.require(id)?.checked_operand(0)?;
+        if let Some(global) =
+            self.match_through_attributed_type(opcode, |op| op.main_op() == IrOp::GlobalValueRef)?
+        {
+            opcode = global.checked_operand(0)?;
+        }
+        let operand = self
+            .match_through_attributed_type(opcode, |op| {
+                matches!(
+                    op.main_op(),
+                    IrOp::SPIRVAsmOperandEnum
+                        | IrOp::SPIRVAsmOperandLiteral
+                        | IrOp::SPIRVAsmOperandTruncate
+                )
+            })?
+            .ok_or(IrError::InvalidOperand)?;
+        if operand.op() == IrOp::SPIRVAsmOperandTruncate {
+            return Ok(None);
+        }
+        let word = self
+            .int_literal_value(operand.checked_operand(0)?)?
+            .ok_or(IrError::InvalidOperand)? as u32;
+        Ok(Some(word))
+    }
+
     pub(crate) fn int_literal_value(&self, id: Option<InstId>) -> Result<Option<i64>, IrError> {
         let literal = self.match_through_attributed_type(id, |op| op.main_op() == IrOp::IntLit)?;
         match literal.map(IrInst::payload) {
