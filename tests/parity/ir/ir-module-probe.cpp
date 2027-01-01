@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-ssa-register-allocate.h"
+#include "slang/ir-passes/slang-ir-eliminate-phis.h"
 #include "slang/ir-passes/slang-ir-legalize-binary-operator.h"
 #include "slang/ir-passes/slang-ir-propagate-func-properties.h"
 #include "slang/ir-passes/slang-ir-cleanup-void.h"
@@ -7565,6 +7567,133 @@ static int exerciseBinaryOps()
     return 0;
 }
 
+static int exercisePhiAllocation()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file =
+        sources.createSourceFileWithString(PathInfo::makeFromString("phi.slang"), String("phi\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    for (int mode = 0; mode <= 12; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto vec = b.getVectorType(i, 2);
+        auto ptr = b.getType(kIROp_PtrType, i);
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto f = b.createFunc();
+        IRType* params[] = {i, i, vec, ptr};
+        f->setFullType(b.getFuncType(4, params, i));
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        auto a = b.emitParam(i);
+        auto c = b.emitParam(i);
+        auto original = b.emitParam(vec);
+        auto address = b.emitParam(ptr);
+        List<IRInst*> tracked;
+        if (mode == 8)
+            b.emitReturn(a);
+        else if (mode > 8)
+        {
+            auto left = b.emitBlock();
+            auto right = b.emitBlock();
+            auto join = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitIfElse(b.getBoolValue(true), left, right, join);
+            for (auto block : {left, right})
+            {
+                b.setInsertInto(block);
+                auto update = b.emitUpdateElement(original, zero, block == left ? a : c);
+                if (mode == 12 && block == left)
+                    update->setOperand(0, nullptr);
+                tracked.add(update);
+                b.emitBranch(join, 1, &update);
+            }
+            b.setInsertInto(join);
+            auto merged = b.emitParam(vec);
+            tracked.add(merged);
+            b.emitReturn(b.emitElementExtract(merged, zero));
+        }
+        else
+        {
+            auto header = b.emitBlock();
+            auto latch = b.emitBlock();
+            auto exit = b.emitBlock();
+            b.setInsertInto(entry);
+            IRInst* undef =
+                mode & 1 ? (IRInst*)b.getPoison(i) : (IRInst*)b.emitLoadFromUninitializedMemory(i);
+            IRInst* start[] = {a, address, c, original, undef, mode < 4 ? nullptr : one};
+            b.emitLoop(header, exit, latch, 6, start);
+            b.setInsertInto(header);
+            auto x = b.emitParam(i);
+            auto p = b.emitParam(ptr);
+            auto y = b.emitParam(i);
+            auto v = b.emitParam(vec);
+            auto z = b.emitParam(i);
+            auto keep = b.emitParam(i);
+            b.addNameHintDecoration(x, toSlice("first"));
+            b.addNameHintDecoration(y, toSlice("second"));
+            b.addNameHintDecoration(v, toSlice("data"));
+            x->sourceLoc = view->getRange().begin;
+            p->sourceLoc = view->getRange().begin;
+            for (IRInst* item : {x, p, y, v, z, keep})
+                tracked.add(item);
+            auto sum = b.emitAdd(i, x, y);
+            b.emitBranch(b.getBoolValue(false), latch, exit);
+            b.setInsertInto(latch);
+            auto update = b.emitUpdateElement(v, zero, x);
+            auto next = b.emitUpdateElement(update, one, y);
+            b.addNameHintDecoration(next, toSlice("data"));
+            tracked.add(update);
+            tracked.add(next);
+            IRInst* back[] = {y, p, x, next, x, keep};
+            b.emitBranch(header, 6, back);
+            b.setInsertInto(exit);
+            auto scalar = b.emitElementExtract(v, one);
+            auto fromPtr = b.emitLoad(p);
+            auto result = b.emitAdd(i, sum, z);
+            result = b.emitAdd(i, result, keep);
+            result = b.emitAdd(i, result, scalar);
+            b.emitReturn(b.emitAdd(i, result, fromPtr));
+        }
+        PhiEliminationOptions options;
+        options.useRegisterAllocation = (mode & 1) == 0;
+        options.preserveScalarAndCompositePhis = (mode & 2) != 0;
+        auto live = (mode & 4) ? LivenessMode::Enabled : LivenessMode::Disabled;
+        auto oldDom = computeDominatorTree(f);
+        auto dom = oldDom;
+        auto regs = allocateRegistersForFunc(f, dom, options);
+        std::cout << mode << ' ' << (dom == oldDom) << ' ' << regs.mapInstToRegister.getCount();
+        for (auto& group : regs.mapTypeToRegisterList)
+        {
+            std::cout << " |" << int(group.key->getOp());
+            for (auto reg : group.value)
+            {
+                std::cout << " [";
+                for (auto inst : reg->insts)
+                {
+                    RefPtr<RegisterInfo> found;
+                    regs.mapInstToRegister.tryGetValue(inst, found);
+                    std::cout << tracked.indexOf(inst) << ':' << (found == reg) << ',';
+                }
+                std::cout << ']';
+            }
+        }
+        std::cout << '\n';
+        if (mode & 4)
+            eliminatePhisInFunc(live, m, f, options);
+        else
+            eliminatePhis(m, live, options);
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -7623,6 +7752,8 @@ int main(int argc, char** argv)
         return exerciseFuncProperties();
     if (argc == 2 && std::strcmp(argv[1], "ir-binary-ops") == 0)
         return exerciseBinaryOps();
+    if (argc == 2 && std::strcmp(argv[1], "ir-phi-registers") == 0)
+        return exercisePhiAllocation();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

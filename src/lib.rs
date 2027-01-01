@@ -273,6 +273,12 @@ pub mod ir_propagate_func_properties;
 #[path = "../source/slang/ir-passes/slang-ir-legalize-binary-operator.rs"]
 pub mod ir_legalize_binary_operator;
 
+#[path = "../source/slang/ir-passes/slang-ir-ssa-register-allocate.rs"]
+pub mod ir_ssa_register_allocate;
+
+#[path = "../source/slang/ir-passes/slang-ir-eliminate-phis.rs"]
+pub mod ir_eliminate_phis;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

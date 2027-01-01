@@ -12363,3 +12363,229 @@ fn native_and_rust_match_binary_legalization() -> Result<(), crate::ir::IrDiagno
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_phi_register_allocation() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder,
+        ir_dominators::compute_dominator_tree,
+        ir_eliminate_phis::{
+            LivenessMode, PhiEliminationOptions, eliminate_phis, eliminate_phis_in_func,
+        },
+        ir_ssa_register_allocate::allocate_registers_for_func,
+    };
+    use std::{io::Write as _, sync::Arc};
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources
+        .create_source_file_with_string(PathInfo::from_string(b"phi.slang".to_vec()), b"phi\n");
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    for mode in 0..=12 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let vec = b.get_vector_type(i, 2)?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[i, i, vec, ptr], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let a = b.emit_param(Some(i))?;
+        let c = b.emit_param(Some(i))?;
+        let original = b.emit_param(Some(vec))?;
+        let address = b.emit_param(Some(ptr))?;
+        let mut tracked = Vec::new();
+        if mode == 8 {
+            b.emit_return_value(Some(a))?;
+        } else if mode > 8 {
+            let left = b.emit_block()?;
+            let right = b.emit_block()?;
+            let join = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            let cond = b.get_bool_value(true)?;
+            b.emit_if_else(cond, left, right, join)?;
+            for block in [left, right] {
+                b.set_insert_location(InsertLocation::AtEnd(block));
+                let value = if block == left { a } else { c };
+                let update = if mode == 12 && block == left {
+                    b.emit_inst(
+                        IrOp::UpdateElement,
+                        Some(vec),
+                        &[None, Some(value), Some(zero)],
+                    )?
+                } else {
+                    b.emit_update_element(original, zero, value)?
+                };
+                tracked.push(update);
+                b.emit_branch(join, &[Some(update)])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(join));
+            let merged = b.emit_param(Some(vec))?;
+            tracked.push(merged);
+            let result = b.emit_element_extract(merged, zero)?;
+            b.emit_return_value(Some(result))?;
+        } else {
+            let header = b.emit_block()?;
+            let latch = b.emit_block()?;
+            let exit = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            let undef = if mode & 1 != 0 {
+                b.get_poison(i)?
+            } else {
+                b.emit_load_from_uninitialized_memory(i)?
+            };
+            b.emit_loop(
+                header,
+                exit,
+                latch,
+                &[
+                    Some(a),
+                    Some(address),
+                    Some(c),
+                    Some(original),
+                    Some(undef),
+                    (mode >= 4).then_some(one),
+                ],
+            )?;
+            b.set_insert_location(InsertLocation::AtEnd(header));
+            let x = b.emit_param(Some(i))?;
+            let p = b.emit_param(Some(ptr))?;
+            let y = b.emit_param(Some(i))?;
+            let v = b.emit_param(Some(vec))?;
+            let z = b.emit_param(Some(i))?;
+            let keep = b.emit_param(Some(i))?;
+            b.add_name_hint_decoration(x, b"first")?;
+            b.add_name_hint_decoration(y, b"second")?;
+            b.add_name_hint_decoration(v, b"data")?;
+            b.set_inst_source_loc(x, loc)?;
+            b.set_inst_source_loc(p, loc)?;
+            tracked.extend([x, p, y, v, z, keep]);
+            let sum = b.emit_add(i, x, y)?;
+            let cond = b.get_bool_value(false)?;
+            b.emit_conditional_branch(cond, latch, exit)?;
+            b.set_insert_location(InsertLocation::AtEnd(latch));
+            let update = b.emit_update_element(v, zero, x)?;
+            let next = b.emit_update_element(update, one, y)?;
+            b.add_name_hint_decoration(next, b"data")?;
+            tracked.extend([update, next]);
+            b.emit_branch(header, &[y, p, x, next, x, keep].map(Some))?;
+            b.set_insert_location(InsertLocation::AtEnd(exit));
+            let scalar = b.emit_element_extract(v, one)?;
+            let from_ptr = b.emit_load(p)?;
+            let result = b.emit_add(i, sum, z)?;
+            let result = b.emit_add(i, result, keep)?;
+            let result = b.emit_add(i, result, scalar)?;
+            let result = b.emit_add(i, result, from_ptr)?;
+            b.emit_return_value(Some(result))?;
+        }
+        let options = PhiEliminationOptions {
+            use_register_allocation: mode & 1 == 0,
+            preserve_scalar_and_composite_phis: mode & 2 != 0,
+        };
+        let live = if mode & 4 != 0 {
+            LivenessMode::Enabled
+        } else {
+            LivenessMode::Disabled
+        };
+        let old_dom = Arc::new(compute_dominator_tree(&m, f)?.unwrap());
+        let mut dom = Some(old_dom.clone());
+        let regs = allocate_registers_for_func(&m, f, &mut dom, options)?;
+        write!(
+            output,
+            "{} {} {}",
+            mode,
+            u8::from(Arc::ptr_eq(dom.as_ref().unwrap(), &old_dom)),
+            regs.map_inst_to_register.len()
+        )
+        .unwrap();
+        for (&ty, group) in &regs.map_type_to_register_list {
+            write!(output, " |{}", m.require(ty)?.op().raw()).unwrap();
+            for reg in group {
+                write!(output, " [").unwrap();
+                for inst in &reg.insts {
+                    let index = tracked.iter().position(|id| id == inst).unwrap();
+                    let found = &regs.map_inst_to_register[inst];
+                    write!(output, "{}:{},", index, u8::from(Arc::ptr_eq(reg, found))).unwrap();
+                }
+                write!(output, "]").unwrap();
+            }
+        }
+        writeln!(output).unwrap();
+        if mode & 4 != 0 {
+            eliminate_phis_in_func(&mut m, f, live, options)?;
+        } else {
+            eliminate_phis(&mut m, live, options)?;
+        }
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-phi-registers")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn phi_assignment_failure_restores_prior_branches() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_eliminate_phis::{LivenessMode, PhiEliminationOptions, eliminate_phis},
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let sig = b.get_func_type(i, &[], None)?;
+    let one = b.get_default_int_value(1)?;
+    let mut saved = Vec::new();
+    for valid in [true, false] {
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let target = b.emit_block()?;
+        let param = b.emit_param(Some(i))?;
+        b.add_name_hint_decoration(param, b"saved")?;
+        let ret = b.emit_return_value(Some(param))?;
+        b.set_insert_location(InsertLocation::AtEnd(entry));
+        let args = [Some(one)];
+        let branch = b.emit_branch(target, if valid { &args } else { &[] })?;
+        saved.push((entry, branch, valid, target, param, ret));
+    }
+    for options in [PhiEliminationOptions::default(), PhiEliminationOptions::fast()] {
+        assert_eq!(
+            eliminate_phis(&mut m, LivenessMode::Enabled, options),
+            Err(IrError::InvalidControlFlow)
+        );
+        for &(entry, branch, valid, target, param, ret) in &saved {
+            assert!(m.children(entry)?.eq([branch]));
+            assert!(m.children(target)?.eq([param, ret]));
+            assert_eq!(m.branch_arguments(branch)?.len(), usize::from(valid));
+            if valid {
+                assert_eq!(m.require(branch)?.operand(1), Some(one));
+            }
+            assert_eq!(m.name_hint(param)?, Some(b"saved".as_slice()));
+            assert_eq!(m.require(ret)?.operand(0), Some(param));
+        }
+    }
+    Ok(())
+}
