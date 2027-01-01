@@ -207,6 +207,18 @@ pub mod ir_string_hash;
 #[path = "../source/slang/ir-passes/slang-ir-vk-invert-y.rs"]
 pub mod ir_vk_invert_y;
 
+#[path = "../source/slang/ir-passes/slang-ir-fix-entrypoint-callsite.rs"]
+pub mod ir_fix_entrypoint_callsite;
+
+#[path = "../source/slang/ir-passes/slang-ir-hlsl-legalize.rs"]
+pub mod ir_hlsl_legalize;
+
+#[path = "../source/slang/ir-passes/slang-ir-lower-matrix-swizzle-store.rs"]
+pub mod ir_lower_matrix_swizzle_store;
+
+#[path = "../source/slang/ir-passes/slang-ir-util-hlsl.rs"]
+pub mod ir_util_hlsl;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 

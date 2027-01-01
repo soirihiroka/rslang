@@ -7720,12 +7720,26 @@ fn native_and_rust_match_generic_dedup_and_target_switches() {
 }
 
 #[cfg(target_os = "linux")]
+fn show_function(m: &IrModule, func: InstId, sources: &SourceManager, output: &mut Vec<u8>) {
+    use crate::ir::{IrDumpInputs, IrDumpMode, IrDumpOptions};
+    let options = IrDumpOptions {
+        mode: IrDumpMode::Detailed,
+        flags: IrDumpOptions::SOURCE_LOCATIONS,
+    };
+    let inputs = IrDumpInputs {
+        source_manager: Some(sources),
+        disassemble_spirv: None,
+    };
+    m.dump_ir_inst(func, options, inputs, output).unwrap();
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires pinned native IR module probe"]
 fn native_and_rust_match_function_rewrites_and_string_hashes() -> Result<(), crate::ir::IrError> {
     use crate::{
         diagnostic_sink::DiagnosticSink,
-        ir::{IrBuilder, IrDumpInputs, IrDumpMode, IrDumpOptions},
+        ir::IrBuilder,
         ir_init_local_var::{initialize_local_variables, initialize_out_parameters},
         ir_legalize_array_return_type::legalize_array_return_type,
         ir_string_hash::{
@@ -7753,18 +7767,6 @@ fn native_and_rust_match_function_rewrites_and_string_hashes() -> Result<(), cra
     let view = sources.create_source_view(file, None, SourceLoc::default());
     let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
     let mut output = Vec::new();
-    let show = |m: &IrModule, func, output: &mut Vec<u8>| {
-        let options = IrDumpOptions {
-            mode: IrDumpMode::Detailed,
-            flags: IrDumpOptions::SOURCE_LOCATIONS,
-        };
-        let inputs = IrDumpInputs {
-            source_manager: Some(&sources),
-            disassemble_spirv: None,
-        };
-        m.dump_ir_inst(func, options, inputs, output).unwrap();
-    };
-
     // tests/diagnostics/get-string-hash-non-literal.slang after lowering.
     {
         let mut m = IrModule::new();
@@ -7867,7 +7869,7 @@ fn native_and_rust_match_function_rewrites_and_string_hashes() -> Result<(), cra
         b.emit_return_value(Some(ret))?;
         initialize_out_parameters(&mut m, f)?;
         initialize_local_variables(&mut m, f)?;
-        show(&m, f, &mut output);
+        show_function(&m, f, &sources, &mut output);
     }
     {
         let mut m = IrModule::new();
@@ -7906,8 +7908,8 @@ fn native_and_rust_match_function_rewrites_and_string_hashes() -> Result<(), cra
         }
         b.emit_return()?;
         legalize_array_return_type(&mut m)?;
-        show(&m, func, &mut output);
-        show(&m, caller, &mut output);
+        show_function(&m, func, &sources, &mut output);
+        show_function(&m, caller, &sources, &mut output);
     }
     {
         let mut m = IrModule::new();
@@ -7946,7 +7948,288 @@ fn native_and_rust_match_function_rewrites_and_string_hashes() -> Result<(), cra
         b.emit_return()?;
         invert_y_of_position_output(&mut m)?;
         rcp_w_of_position_input(&mut m)?;
-        show(&m, f, &mut output);
+        show_function(&m, f, &sources, &mut output);
+    }
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_hlsl_validation_entry_calls_and_swizzles() -> Result<(), crate::ir::IrError>
+{
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_fix_entrypoint_callsite::fix_entry_point_callsites,
+        ir_hlsl_legalize::{
+            validate_barrier_flags_for_hlsl, validate_group_shared_params_for_hlsl,
+        },
+        ir_lower_matrix_swizzle_store::lower_matrix_swizzle_stores,
+        ir_util_hlsl::{
+            get_barrier_flag_value_inst, get_known_barrier_memory_type_flags,
+            get_known_barrier_semantic_flags, is_barrier_flag_value_cast,
+            is_valid_barrier_memory_type_flags, is_valid_barrier_semantic_flags,
+        },
+        type_system_shared::AddressSpace,
+    };
+    use std::{env, io::Write as _, process::Command};
+
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-hlsl")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"barrier.slang".to_vec()),
+        b"export void exportedWrite(groupshared uint scratch)\nBarrier(0xdead,0x81)\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    let mut output = Vec::new();
+
+    let name = |b: &mut IrBuilder<'_>, inst, text: &[u8]| -> Result<(), IrError> {
+        let name = b.get_string_value(text)?;
+        b.add_decoration(inst, IrOp::NameHintDecoration, &[Some(name)])?;
+        Ok(())
+    };
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let group_rate = b.get_type(IrOp::GroupSharedRate, &[])?;
+        let group = b.get_rate_qualified_type(group_rate, i)?;
+        let caps = CapabilitySet::from_capability(CapabilityName::lookup(b"hlsl"));
+        write!(
+            output,
+            "{}\t{}\t",
+            get_known_barrier_memory_type_flags(),
+            get_known_barrier_semantic_flags()
+        )
+        .unwrap();
+        for n in 0..256 {
+            write!(
+                output,
+                "{}{}",
+                u8::from(is_valid_barrier_memory_type_flags(n)),
+                u8::from(is_valid_barrier_semantic_flags(n))
+            )
+            .unwrap();
+        }
+        output.push(b'\n');
+        let barrier = |b: &mut IrBuilder<'_>, op, value, offset| -> Result<(), IrError> {
+            let inst = b.emit_inst(op, Some(i), &[Some(value)])?;
+            b.module_mut().set_source_loc(inst, loc(offset))
+        };
+        let memory = IrOp::GetEnumBarrierMemoryTypeFlags;
+        let semantic = IrOp::GetEnumBarrierSemanticFlags;
+        let zero = b.get_int_value(i, 0)?;
+        barrier(&mut b, memory, zero, 60)?;
+        barrier(&mut b, semantic, zero, 67)?;
+        let wide = b.get_type(IrOp::Int64Type, &[])?;
+        let wide_one = b.get_int_value(wide, 0x100000001)?;
+        barrier(&mut b, memory, wide_one, 60)?;
+        for k in 0..4 {
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let f = b.create_func()?;
+            let ty = b.get_func_type(v, &[group], None)?;
+            b.set_data_type(f, ty)?;
+            name(&mut b, f, b"exportedWrite")?;
+            if k == 0 {
+                b.add_decoration(f, IrOp::NoRefInlineDecoration, &[])?;
+                let export = b.add_decoration(f, IrOp::HLSLExportDecoration, &[])?;
+                b.module_mut().set_source_loc(export, loc(0))?;
+            }
+            if k == 1 {
+                b.add_decoration(f, IrOp::NoRefInlineDecoration, &[])?;
+            }
+            if k == 3 {
+                b.add_target_intrinsic_decoration(f, &caps, b"native", None)?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.emit_param(Some(group))?;
+            b.module_mut().set_source_loc(p, loc(43))?;
+            name(&mut b, p, b"scratch")?;
+            if k == 2 {
+                b.add_decoration(p, IrOp::HLSLMeshPayloadDecoration, &[])?;
+            }
+            if k == 0 {
+                let literal = b.get_int_value(i, 0xdead)?;
+                let first = b.emit_out_implicit_cast(i, literal)?;
+                let second = b.emit_in_out_implicit_cast(i, first)?;
+                let check = |m: &IrModule, from, to| {
+                    is_barrier_flag_value_cast(m, second, Some(from), Some(to)).map(u8::from)
+                };
+                write!(
+                    output,
+                    "{}{}",
+                    u8::from(get_barrier_flag_value_inst(b.module(), second)? == literal),
+                    check(b.module(), i, i)?
+                )
+                .unwrap();
+                barrier(&mut b, memory, second, 60)?;
+                write!(
+                    output,
+                    "{}{}{}",
+                    check(b.module(), i, i)?,
+                    check(b.module(), ptr, i)?,
+                    check(b.module(), i, ptr)?
+                )
+                .unwrap();
+                b.emit_add(i, second, first)?;
+                writeln!(output, "{}", check(b.module(), i, i)?).unwrap();
+                let bits = b.get_int_value(i, 0x81)?;
+                let mask = b.emit_out_implicit_cast(i, bits)?;
+                barrier(&mut b, semantic, mask, 67)?;
+            }
+            b.emit_return()?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let generic = b.emit_generic()?;
+        b.set_insert_location(InsertLocation::AtEnd(generic));
+        b.emit_block()?;
+        let inner = b.create_func()?;
+        let ty = b.get_func_type(v, &[], None)?;
+        b.set_data_type(inner, ty)?;
+        b.emit_return_value(Some(inner))?;
+        b.set_insert_location(InsertLocation::AtEnd(inner));
+        b.emit_block()?;
+        let bits = b.get_int_value(i, 0x81)?;
+        let invalid = b.emit_out_implicit_cast(i, bits)?;
+        barrier(&mut b, memory, invalid, 60)?;
+        b.emit_return()?;
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        validate_barrier_flags_for_hlsl(&m, &mut sink).unwrap();
+        validate_group_shared_params_for_hlsl(&m, &caps, &mut sink).unwrap();
+        writeln!(output, "{}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        assert_eq!(sink.error_count(), 6);
+        for code in ["E31116", "E31117", "E30708"] {
+            assert!(String::from_utf8_lossy(&output).contains(code));
+        }
+    }
+    for kernel in [false, true] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let one = b.get_int_value(i, 1)?;
+        let borrow = b.get_borrow_in_param_type(i, AddressSpace::Generic, false)?;
+        let signature = b.get_func_type(v, &[borrow], None)?;
+        let entry = b.create_func()?;
+        b.set_data_type(entry, signature)?;
+        if kernel {
+            b.add_decoration(entry, IrOp::CudaKernelDecoration, &[])?;
+        } else {
+            let main = b.get_string_value(b"main")?;
+            let example = b.get_string_value(b"example")?;
+            b.add_decoration(
+                entry,
+                IrOp::EntryPointDecoration,
+                &[one, main, example].map(Some),
+            )?;
+        }
+        b.add_decoration(entry, IrOp::NumThreadsDecoration, &[Some(one); 3])?;
+        b.add_decoration(entry, IrOp::KeepAliveDecoration, &[])?;
+        b.add_decoration(entry, IrOp::PublicDecoration, &[])?;
+        name(&mut b, entry, b"main")?;
+        let idle = b.create_func()?;
+        b.set_data_type(idle, signature)?;
+        b.add_decoration(idle, IrOp::CudaKernelDecoration, &[])?;
+        let helper = b.create_func()?;
+        let higher = b.get_func_type(v, &[signature], None)?;
+        b.set_data_type(helper, higher)?;
+        let caller = b.create_func()?;
+        let ty = b.get_func_type(v, &[], None)?;
+        b.set_data_type(caller, ty)?;
+        b.set_insert_location(InsertLocation::AtEnd(entry));
+        b.emit_block()?;
+        b.emit_param(Some(borrow))?;
+        b.emit_return()?;
+        b.set_insert_location(InsertLocation::AtEnd(caller));
+        b.emit_block()?;
+        let indirect = b.emit_call(Some(v), helper, &[Some(entry)])?;
+        let value_call = b.emit_call(Some(v), entry, &[Some(one)])?;
+        let ptr = b.emit_var(i, None)?;
+        let pointer_call = b.emit_call(Some(v), entry, &[Some(ptr)])?;
+        let mismatched = b.emit_call(Some(v), entry, &[])?;
+        b.emit_return()?;
+        fix_entry_point_callsites(&mut m)?;
+        let copy = m.require(value_call)?.required_operand(0)?;
+        let count = m
+            .children(root)?
+            .filter(|&id| m.require(id).unwrap().op() == IrOp::Func)
+            .count();
+        write!(output, "{count}").unwrap();
+        for check in [
+            copy != entry,
+            m.require(pointer_call)?.operand(0) == Some(copy),
+            m.require(mismatched)?.operand(0) == Some(copy),
+            m.require(indirect)?.operand(0) == Some(helper),
+            m.require(indirect)?.operand(1) == Some(entry),
+            m.require(pointer_call)?.operand(1) == Some(ptr),
+            m.require(m.require(value_call)?.required_operand(1)?)?.op() == IrOp::Var,
+            m.find_decoration(entry, IrOp::KeepAliveDecoration)?
+                .is_some(),
+        ] {
+            assert!(check);
+            write!(output, "{}", u8::from(check)).unwrap();
+        }
+        assert_eq!(count, 5);
+        output.push(b'\n');
+        show_function(&m, copy, &sources, &mut output);
+        show_function(&m, caller, &sources, &mut output);
+    }
+    for nested in [false, true] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let four = b.get_int_value(i, 4)?;
+        let one = b.get_int_value(i, 1)?;
+        let matrix = b.get_type(IrOp::MatrixType, &[i, four, four, one].map(Some))?;
+        let vec = b.get_vector_type(i, 4)?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let signature = b.get_func_type(v, &[vec, i], None)?;
+        if nested {
+            let generic = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            b.emit_block()?;
+        }
+        let f = b.create_func()?;
+        b.set_data_type(f, signature)?;
+        if nested {
+            b.emit_return_value(Some(f))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let source = b.emit_param(Some(vec))?;
+        let scalar = b.emit_param(Some(i))?;
+        let dest = b.emit_var(matrix, None)?;
+        b.emit_matrix_swizzle_store(dest, source, &[(2, 3), (0, 2), (2, 1), (1, 0)])?;
+        b.emit_matrix_swizzle_store(dest, scalar, &[(2, 3)])?;
+        b.emit_matrix_swizzle_store(dest, scalar, &[(3, 3), (3, 2)])?;
+        b.emit_return()?;
+        lower_matrix_swizzle_stores(&mut m)?;
+        show_function(&m, f, &sources, &mut output);
     }
     assert_eq!(
         String::from_utf8(output).unwrap(),

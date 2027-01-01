@@ -15,10 +15,13 @@
 #include "slang/ir-passes/slang-ir-dominators.h"
 #include "slang/ir-passes/slang-ir-entry-point-pass.h"
 #include "slang/ir-passes/slang-ir-entry-point-raw-ptr-params.h"
+#include "slang/ir-passes/slang-ir-fix-entrypoint-callsite.h"
+#include "slang/ir-passes/slang-ir-hlsl-legalize.h"
 #include "slang/ir-passes/slang-ir-init-local-var.h"
 #include "slang/ir-passes/slang-ir-legalize-array-return-type.h"
 #include "slang/ir-passes/slang-ir-legalize-mesh-outputs.h"
 #include "slang/ir-passes/slang-ir-legalize-uniform-buffer-load.h"
+#include "slang/ir-passes/slang-ir-lower-matrix-swizzle-store.h"
 #include "slang/ir-passes/slang-ir-mesh-output-reads.h"
 #include "slang/ir-passes/slang-ir-missing-return.h"
 #include "slang/ir-passes/slang-ir-operator-shift-overflow.h"
@@ -32,6 +35,7 @@
 #include "slang/ir-passes/slang-ir-strip-legalization-insts.h"
 #include "slang/ir-passes/slang-ir-strip.h"
 #include "slang/ir-passes/slang-ir-user-type-hint.h"
+#include "slang/ir-passes/slang-ir-util-hlsl.h"
 #include "slang/ir-passes/slang-ir-vk-invert-y.h"
 #include "slang/ir-passes/slang-legalize-types.h"
 #include "slang/ir/slang-ir-clone.h"
@@ -4130,6 +4134,17 @@ static int exerciseSwitch()
     return 0;
 }
 
+static void showFunction(IRInst* func, SourceManager& sources)
+{
+    IRDumpOptions options;
+    options.mode = IRDumpOptions::Mode::Detailed;
+    options.flags = IRDumpOptions::Flag::SourceLocations;
+    StringBuilder output;
+    StringWriter writer(&output);
+    dumpIR(func, options, &sources, &writer);
+    std::cout.write(output.getBuffer(), output.getLength());
+}
+
 static int exerciseFunctions()
 {
     RefPtr<Session> session = new Session();
@@ -4142,17 +4157,6 @@ static int exerciseFunctions()
     auto* view = sources.createSourceView(file, nullptr, SourceLoc());
     auto loc = [&](int offset)
     { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + offset); };
-    auto show = [&](IRInst* func)
-    {
-        IRDumpOptions options;
-        options.mode = IRDumpOptions::Mode::Detailed;
-        options.flags = IRDumpOptions::Flag::SourceLocations;
-        StringBuilder output;
-        StringWriter writer(&output);
-        dumpIR(func, options, &sources, &writer);
-        std::cout.write(output.getBuffer(), output.getLength());
-    };
-
     // tests/diagnostics/get-string-hash-non-literal.slang lowers a static string to a load.
     {
         auto module = IRModule::create(session);
@@ -4222,7 +4226,7 @@ static int exerciseFunctions()
         b.emitReturn(ret);
         initializeOutParameters(module, f);
         initializeLocalVariables(module, f);
-        show(f);
+        showFunction(f, sources);
     }
     {
         auto module = IRModule::create(session);
@@ -4255,8 +4259,8 @@ static int exerciseFunctions()
             b.emitStore(dest, b.emitCallInst(array, fn, 2, values));
         b.emitReturn();
         legalizeArrayReturnType(module);
-        show(fn);
-        show(caller);
+        showFunction(fn, sources);
+        showFunction(caller, sources);
     }
     {
         auto module = IRModule::create(session);
@@ -4287,13 +4291,218 @@ static int exerciseFunctions()
         b.emitReturn();
         invertYOfPositionOutput(module);
         rcpWOfPositionInput(module);
-        show(f);
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
+static int exerciseHlsl()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("barrier.slang"),
+        String("export void exportedWrite(groupshared uint scratch)\nBarrier(0xdead,0x81)\n"));
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int n) { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + n); };
+
+    // tests/workgraphs/diag-barrier-flags-invalid.slang and
+    // tests/diagnostics/groupshared-param/hlsl-call-boundary.slang.
+    {
+        auto module = IRModule::create(session);
+        auto* root = module->getModuleInst();
+        IRBuilder b(module);
+        b.setInsertInto(root);
+        auto* i = b.getIntType();
+        auto* ptr = b.getPtrType(i);
+        auto* v = b.getVoidType();
+        auto* group = b.getRateQualifiedType(b.getGroupSharedRate(), i);
+        CapabilitySet caps(Slang::CapabilityName::hlsl);
+        std::cout << getKnownBarrierMemoryTypeFlags() << '\t' << getKnownBarrierSemanticFlags()
+                  << '\t';
+        for (uint32_t n = 0; n < 256; ++n)
+            std::cout << isValidBarrierMemoryTypeFlags(n) << isValidBarrierSemanticFlags(n);
+        std::cout << '\n';
+        auto barrier = [&](IROp op, IRInst* value, int offset)
+        {
+            auto* inst = b.emitIntrinsicInst(i, op, 1, &value);
+            inst->sourceLoc = loc(offset);
+        };
+        barrier(kIROp_GetEnumBarrierMemoryTypeFlags, b.getIntValue(i, 0), 60);
+        barrier(kIROp_GetEnumBarrierSemanticFlags, b.getIntValue(i, 0), 67);
+        barrier(
+            kIROp_GetEnumBarrierMemoryTypeFlags,
+            b.getIntValue(b.getType(kIROp_Int64Type), 0x100000001ll),
+            60);
+        for (int k = 0; k < 4; ++k)
+        {
+            b.setInsertInto(root);
+            auto* f = b.createFunc();
+            IRType* params[] = {group};
+            f->setFullType(b.getFuncType(1, params, v));
+            b.addNameHintDecoration(f, toSlice("exportedWrite"));
+            if (k == 0)
+            {
+                b.addDecoration(f, kIROp_NoRefInlineDecoration);
+                b.addDecoration(f, kIROp_HLSLExportDecoration);
+                f->findDecoration<IRHLSLExportDecoration>()->sourceLoc = loc(0);
+            }
+            if (k == 1)
+                b.addDecoration(f, kIROp_NoRefInlineDecoration);
+            if (k == 3)
+                b.addTargetIntrinsicDecoration(f, caps, toSlice("native"));
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto* p = b.emitParam(group);
+            p->sourceLoc = loc(43);
+            b.addNameHintDecoration(p, toSlice("scratch"));
+            if (k == 2)
+                b.addDecoration(p, kIROp_HLSLMeshPayloadDecoration);
+            if (k == 0)
+            {
+                auto* literal = b.getIntValue(i, 0xdead);
+                auto* first = b.emitOutImplicitCast(i, literal);
+                auto* second = b.emitInOutImplicitCast(i, first);
+                std::cout << (getBarrierFlagValueInst(second) == literal)
+                          << isBarrierFlagValueCast(second, i, i);
+                barrier(kIROp_GetEnumBarrierMemoryTypeFlags, second, 60);
+                std::cout << isBarrierFlagValueCast(second, i, i)
+                          << isBarrierFlagValueCast(second, ptr, i)
+                          << isBarrierFlagValueCast(second, i, ptr);
+                b.emitAdd(i, second, first);
+                std::cout << isBarrierFlagValueCast(second, i, i) << '\n';
+                auto* mask = b.emitOutImplicitCast(i, b.getIntValue(i, 0x81));
+                barrier(kIROp_GetEnumBarrierSemanticFlags, mask, 67);
+            }
+            b.emitReturn();
+        }
+        b.setInsertInto(root);
+        auto* generic = b.emitGeneric();
+        b.setInsertInto(generic);
+        b.emitBlock();
+        auto* inner = b.createFunc();
+        inner->setFullType(b.getFuncType(0, nullptr, v));
+        b.emitReturn(inner);
+        b.setInsertInto(inner);
+        b.emitBlock();
+        auto* invalid = b.emitOutImplicitCast(i, b.getIntValue(i, 0x81));
+        barrier(kIROp_GetEnumBarrierMemoryTypeFlags, invalid, 60);
+        b.emitReturn();
+        DiagnosticSink sink(&sources, nullptr);
+        validateBarrierFlagsForHLSL(module, &sink);
+        validateGroupSharedParamsForHLSL(module, caps, &sink);
+        std::cout << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+    }
+    for (bool kernel : {false, true})
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* i = b.getIntType();
+        auto* v = b.getVoidType();
+        auto* one = b.getIntValue(i, 1);
+        auto* borrow = b.getBorrowInParamType(i, AddressSpace::Generic);
+        IRType* types[] = {borrow};
+        auto* signature = b.getFuncType(1, types, v);
+        auto* entry = b.createFunc();
+        entry->setFullType(signature);
+        if (kernel)
+            b.addDecoration(entry, kIROp_CudaKernelDecoration);
+        else
+            b.addDecoration(
+                entry,
+                kIROp_EntryPointDecoration,
+                one,
+                b.getStringValue(toSlice("main")),
+                b.getStringValue(toSlice("example")));
+        b.addDecoration(entry, kIROp_NumThreadsDecoration, one, one, one);
+        b.addDecoration(entry, kIROp_KeepAliveDecoration);
+        b.addDecoration(entry, kIROp_PublicDecoration);
+        b.addNameHintDecoration(entry, toSlice("main"));
+        auto* idle = b.createFunc();
+        idle->setFullType(signature);
+        b.addDecoration(idle, kIROp_CudaKernelDecoration);
+        auto* helper = b.createFunc();
+        IRType* higher[] = {signature};
+        helper->setFullType(b.getFuncType(1, higher, v));
+        auto* caller = b.createFunc();
+        caller->setFullType(b.getFuncType(0, nullptr, v));
+        b.setInsertInto(entry);
+        b.emitBlock();
+        b.emitParam(borrow);
+        b.emitReturn();
+        b.setInsertInto(caller);
+        b.emitBlock();
+        IRInst* higherArgs[] = {entry};
+        auto* indirect = b.emitCallInst(v, helper, 1, higherArgs);
+        IRInst* values[] = {one};
+        auto* valueCall = b.emitCallInst(v, entry, 1, values);
+        IRInst* pointers[] = {b.emitVar(i)};
+        auto* pointerCall = b.emitCallInst(v, entry, 1, pointers);
+        auto* mismatched = b.emitCallInst(v, entry, 0, nullptr);
+        b.emitReturn();
+        fixEntryPointCallsites(module);
+        auto* copy = valueCall->getOperand(0);
+        int functions = 0;
+        for (auto inst : module->getGlobalInsts())
+            if (as<IRFunc>(inst))
+                ++functions;
+        std::cout << functions << (copy != entry) << (copy == pointerCall->getOperand(0))
+                  << (copy == mismatched->getOperand(0)) << (indirect->getOperand(0) == helper)
+                  << (indirect->getOperand(1) == entry)
+                  << (pointerCall->getOperand(1) == pointers[0])
+                  << (valueCall->getOperand(1)->getOp() == kIROp_Var)
+                  << bool(entry->findDecoration<IRKeepAliveDecoration>()) << '\n';
+        showFunction(copy, sources);
+        showFunction(caller, sources);
+    }
+    for (bool nested : {false, true})
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* i = b.getIntType();
+        auto* four = b.getIntValue(i, 4);
+        IRInst* shape[] = {i, four, four, b.getIntValue(i, 1)};
+        auto* matrix = b.getType(kIROp_MatrixType, 4, shape);
+        auto* vec = b.getVectorType(i, 4);
+        IRType* types[] = {vec, i};
+        auto* signature = b.getFuncType(2, types, b.getVoidType());
+        if (nested)
+        {
+            auto* generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            b.emitBlock();
+        }
+        auto* f = b.createFunc();
+        f->setFullType(signature);
+        if (nested)
+            b.emitReturn(f);
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto* source = b.emitParam(vec);
+        auto* scalar = b.emitParam(i);
+        auto* dest = b.emitVar(matrix);
+        uint32_t rows[] = {2, 0, 2, 1};
+        uint32_t cols[] = {3, 2, 1, 0};
+        b.emitMatrixSwizzleStore(dest, source, 4, rows, cols);
+        b.emitMatrixSwizzleStore(dest, scalar, 1, rows, cols);
+        uint32_t scalarRows[] = {3, 3};
+        b.emitMatrixSwizzleStore(dest, scalar, 2, scalarRows, cols);
+        b.emitReturn();
+        lowerMatrixSwizzleStores(module);
+        showFunction(f, sources);
     }
     return 0;
 }
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
+        return exerciseHlsl();
     if (argc == 2 && std::strcmp(argv[1], "ir-functions") == 0)
         return exerciseFunctions();
     if (argc == 2 && std::strcmp(argv[1], "ir-switch") == 0)

@@ -4286,6 +4286,22 @@ impl IrModule {
         .ok_or(IrError::InvalidPayload)
     }
 
+    /// Resolve a global function or the direct function result of a single
+    /// generic. These passes do not descend through nested generic results.
+    pub(crate) fn global_function_or_generic_result(
+        &self,
+        global: InstId,
+    ) -> Result<Option<InstId>, IrError> {
+        let candidate = if let Some(generic) =
+            self.match_id_through_attributed_type(Some(global), |op| op.main_op() == IrOp::Generic)?
+        {
+            self.generic_return_value(generic)?
+        } else {
+            Some(global)
+        };
+        self.match_id_through_attributed_type(candidate, |op| op.main_op() == IrOp::Func)
+    }
+
     pub fn generic_return_value(&self, generic: InstId) -> Result<Option<InstId>, IrError> {
         let inst = self
             .match_through_attributed_type(Some(generic), |op| op == IrOp::Generic)?
@@ -4837,7 +4853,7 @@ impl IrModule {
         Ok(Some(VectorShape { ty, element, count }))
     }
 
-    fn int_literal_value(&self, id: Option<InstId>) -> Result<Option<i64>, IrError> {
+    pub(crate) fn int_literal_value(&self, id: Option<InstId>) -> Result<Option<i64>, IrError> {
         let literal = self.match_through_attributed_type(id, |op| op.main_op() == IrOp::IntLit)?;
         match literal.map(IrInst::payload) {
             Some(InstPayload::Integer(value)) => Ok(Some(*value as i64)),
