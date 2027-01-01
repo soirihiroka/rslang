@@ -11,6 +11,8 @@
 #include <string_view>
 
 void writeCoreValueCases();
+void writeIntegerCases();
+void writeRandomCases();
 void writeDiagnosticCases();
 void writeIncludeCases();
 void writeJsonCases();
@@ -271,6 +273,16 @@ int main(int argc, char** argv)
         return printPerfectHashCases();
     if (argc == 2 && std::string_view(argv[1]) == "primitive-types")
         return printPrimitiveTypes();
+    if (argc == 2 && std::string_view(argv[1]) == "math-int-ops")
+    {
+        writeIntegerCases();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "random-generator")
+    {
+        writeRandomCases();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "core-values")
     {
         writeCoreValueCases();

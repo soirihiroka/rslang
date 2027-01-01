@@ -285,6 +285,12 @@ pub mod riff;
 #[path = "../source/core/slang-riff-file-system.rs"]
 pub mod riff_file_system;
 
+#[path = "../source/core/slang-math-int-ops.rs"]
+pub mod math_int_ops;
+
+#[path = "../source/core/slang-random-generator.rs"]
+pub mod random_generator;
+
 #[path = "../source/core/slang-semantic-version.rs"]
 pub mod semantic_version;
 
