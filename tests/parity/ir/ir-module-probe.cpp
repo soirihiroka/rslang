@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-binding-query.h"
 #include "slang/ir-passes/slang-ir-fuse-satcoop.h"
 #include "slang/ir-passes/slang-ir-lower-out-parameters.h"
 #include "slang/ir-passes/slang-ir-specialize-resources.h"
@@ -15407,6 +15408,218 @@ static int exerciseCooperation()
     return 0;
 }
 
+static int exerciseBindingQueries()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("binding.slang"),
+        "param\nindex\nspace\n");
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    using Kind = LayoutResourceKind;
+    for (int mode = 0; mode < 33; mode++)
+    {
+        std::cout << "case " << mode << "\n" << std::flush;
+        DiagnosticSink sink(&sources, nullptr);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        auto root = m->getModuleInst();
+        b.setInsertInto(root);
+        IRType* i = b.getIntType();
+        IRType* u = b.getUIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto n = b.getIntValue(u, 2);
+        IRType* s = b.getType(kIROp_SamplerStateType);
+        Kind kinds[] = {
+            Kind::ShaderResource,
+            Kind::UnorderedAccess,
+            Kind::ConstantBuffer,
+            Kind::SamplerState,
+            Kind::DescriptorTableSlot};
+        auto kind = mode < 5 ? kinds[mode] : Kind::SamplerState;
+        if (mode == 11)
+        {
+            s = b.getType(kIROp_ConstantBufferType, i);
+            kind = Kind::ConstantBuffer;
+        }
+        if (mode >= 12 && mode <= 15)
+        {
+            IRInst* args[] = {
+                i,
+                b.getType(mode == 15 ? kIROp_TextureShapeBufferType : kIROp_TextureShape2DType),
+                mode == 14 ? one : zero,
+                zero,
+                zero,
+                mode == 13 ? one : zero,
+                zero,
+                b.getIntValue(u, 0),
+                zero};
+            s = b.getType(kIROp_TextureType, 9, args);
+            kind = mode == 13 ? Kind::UnorderedAccess : Kind::ShaderResource;
+        }
+        if (mode == 16)
+            s = i;
+        List<IRInst*> attrs;
+        if (mode >= 9 && mode <= 15)
+        {
+            if (mode != 10)
+                attrs.add(b.getTypeSizeAttr(kind, LayoutSize(3)));
+            attrs.add(b.getTypeSizeAttr(Kind::DescriptorTableSlot, LayoutSize(7)));
+        }
+        auto type = b.getTypeLayout(kIROp_TypeLayoutBase, attrs);
+        if (mode >= 9 && mode <= 17)
+            b.addLayoutDecoration(s, type);
+        List<IRInst*> values;
+        values.add(type);
+        values.add(b.getVarOffsetAttr(Kind::Uniform, 1));
+        if (mode != 5)
+            values.add(b.getVarOffsetAttr(kind, 9, mode == 4 ? 0 : 4));
+        auto layout = b.getVarLayout(values);
+        bool array = mode >= 8 && mode <= 17;
+        IRType* ty = array ? b.getArrayType(s, b.getIntValue(8)) : s;
+        IRInst* g = b.createGlobalParam(ty);
+        b.addNameHintDecoration(g, toSlice("resource"));
+        if (mode == 7)
+            b.addLayoutDecoration(g, type);
+        else if (mode != 6 && mode != 31)
+            b.addLayoutDecoration(g, layout);
+        auto query = [&](IRInst* arg) -> IRInst*
+        {
+            auto a = b.emitIntrinsicInst(u, kIROp_GetRegisterIndex, 1, &arg);
+            a->sourceLoc = loc + 6;
+            auto c = b.emitIntrinsicInst(u, kIROp_GetRegisterSpace, 1, &arg);
+            c->sourceLoc = loc + 12;
+            return b.emitAdd(u, a, c);
+        };
+        auto caller = b.createFunc();
+        caller->setFullType(b.getFuncType(0, nullptr, u));
+        b.addDecoration(caller, kIROp_KeepAliveDecoration);
+        b.setInsertInto(caller);
+        auto entry = b.emitBlock();
+        IRInst* value = g;
+        if (array)
+        {
+            IRInst* args[] = {g, n};
+            value = b.emitIntrinsicInst(s, kIROp_GetElement, 2, args);
+        }
+        if (mode == 18)
+            value = b.emitLoadFromUninitializedMemory(s);
+        IRInst* result = nullptr;
+        if (mode < 20)
+        {
+            result = query(value);
+            if (mode == 9 || mode == 19)
+            {
+                auto other = query(value);
+                result = b.emitAdd(u, result, other);
+            }
+        }
+        else if (mode == 32)
+        {
+            b.setInsertInto(caller);
+            auto left = b.emitBlock();
+            auto right = b.emitBlock();
+            auto target = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitIfElse(b.getBoolValue(true), left, right, target);
+            b.setInsertInto(left);
+            b.emitBranch(target, 1, &g);
+            b.setInsertInto(right);
+            b.emitBranch(target, 1, &g);
+            b.setInsertInto(target);
+            result = query(b.emitParam(s));
+        }
+        else if (mode >= 26 && mode <= 28)
+        {
+            b.setInsertInto(caller);
+            auto target = b.emitBlock();
+            IRBlock* end = nullptr;
+            if (mode == 28)
+                end = b.emitBlock();
+            b.setInsertInto(entry);
+            IRInst* args[] = {n, g, n};
+            if (end)
+                b.emitLoop(target, end, target, 3, args);
+            else
+                b.emitBranch(target, 3, args);
+            b.setInsertInto(target);
+            b.emitParam(u);
+            auto p = b.emitParam(s);
+            p->sourceLoc = loc;
+            b.emitParam(u);
+            if (mode != 27)
+                b.addNameHintDecoration(p, toSlice("blockResource"));
+            result = query(p);
+            if (end)
+            {
+                b.emitBranch(end);
+                b.setInsertInto(end);
+            }
+        }
+        else
+        {
+            auto before = mode == 24 ? query(g) : nullptr;
+            b.setInsertInto(root);
+            auto f = b.createFunc();
+            IRType* params[] = {u, s, s, u};
+            f->setFullType(b.getFuncType(4, params, u));
+            b.setInsertInto(f);
+            b.emitBlock();
+            b.emitParam(u);
+            auto a = b.emitParam(s);
+            auto c = b.emitParam(s);
+            b.emitParam(u);
+            a->sourceLoc = loc;
+            c->sourceLoc = loc + 6;
+            if (mode != 21)
+                b.addNameHintDecoration(a, toSlice("input"));
+            b.addNameHintDecoration(c, toSlice("second"));
+            auto r = query(mode == 23 ? c : a);
+            if (mode == 22 || mode == 23)
+            {
+                auto extra = query(mode == 23 ? a : c);
+                r = b.emitAdd(u, r, extra);
+            }
+            b.emitReturn(r);
+            b.setInsertInto(entry);
+            IRInst* args[] = {n, g, g, n};
+            result = b.emitCallInst(u, f, 4, args);
+            b.addNameHintDecoration(result, toSlice("read"));
+            if (mode == 25)
+            {
+                auto other = b.emitCallInst(u, f, 4, args);
+                result = b.emitAdd(u, result, other);
+            }
+            if (before)
+                result = b.emitAdd(u, before, result);
+            if (mode == 29)
+            {
+                auto more = query(g);
+                result = b.emitAdd(u, result, more);
+            }
+            if (mode == 30)
+            {
+                auto local = b.emitVar(s);
+                b.emitStore(local, g);
+                args[1] = b.emitLoad(local);
+                auto more = b.emitCallInst(u, f, 4, args);
+                result = b.emitAdd(u, result, more);
+            }
+        }
+        b.emitReturn(result);
+        lowerBindingQueries(m, &sink);
+        std::cout << sink.getErrorCount() << "\n";
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        for (auto inst : m->getGlobalInsts())
+            if (as<IRFunc>(inst))
+                showFunction(inst, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -15555,6 +15768,8 @@ int main(int argc, char** argv)
         return exerciseOutParameters();
     if (argc == 2 && std::strcmp(argv[1], "ir-cooperation") == 0)
         return exerciseCooperation();
+    if (argc == 2 && std::strcmp(argv[1], "ir-binding-queries") == 0)
+        return exerciseBindingQueries();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
