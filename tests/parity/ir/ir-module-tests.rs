@@ -11043,3 +11043,170 @@ fn failed_context_expansion_restores_earlier_functions() -> Result<(), crate::ir
     ));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_typeflow_set_conversions() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder,
+        ir_typeflow_set::{for_each_in_set, upcast_set},
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..18 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let fp = b.get_type(IrOp::FloatType, &[])?;
+        let none = b.get_type(IrOp::NoneTypeElement, &[])?;
+        let witness = b.get_type(IrOp::UninitializedWitnessTableElement, &[Some(i)])?;
+        let other = b.get_type(IrOp::UninitializedWitnessTableElement, &[Some(u)])?;
+        let types = [i, u, fp, none];
+        let tables = [witness, other];
+        for item in types.into_iter().chain(tables) {
+            b.module_mut().unique_id(item)?;
+        }
+        let a = b.module_mut().get_singleton_set(IrOp::TypeSet, i)?;
+        let ab = b
+            .module_mut()
+            .get_set_from_sorted_elements(IrOp::TypeSet, &types[..2])?;
+        let all = b
+            .module_mut()
+            .get_set_from_sorted_elements(IrOp::TypeSet, &types)?;
+        let w = b
+            .module_mut()
+            .get_singleton_set(IrOp::WitnessTableSet, witness)?;
+        let ww = b
+            .module_mut()
+            .get_set_from_sorted_elements(IrOp::WitnessTableSet, &tables)?;
+        if mode == 0 {
+            let first = b.create_struct_type()?;
+            let second = b.create_struct_type()?;
+            let replacement = b.create_struct_type()?;
+            for item in [first, second] {
+                b.module_mut().unique_id(item)?;
+            }
+            let set = b.module_mut().get_set_from_sorted_elements(IrOp::TypeSet, &[first, second])?;
+            for_each_in_set(b.module_mut(), set, |m, id| {
+                if id == Some(first) {
+                    m.replace_uses(second, replacement)?;
+                }
+                write!(output, "{} ", u8::from(id == Some(second))).unwrap();
+                Ok(())
+            })?;
+        }
+        let small = b.get_type(IrOp::UntaggedUnionType, &[Some(ab)])?;
+        let big = b.get_type(IrOp::UntaggedUnionType, &[Some(all)])?;
+        let (src, dst) = match mode {
+            0 => (i, Some(big)),
+            1 => (small, Some(big)),
+            2 => {
+                let empty = b.module_mut().get_singleton_set(IrOp::TypeSet, none)?;
+                (
+                    b.get_type(IrOp::UntaggedUnionType, &[Some(empty)])?,
+                    Some(big),
+                )
+            }
+            3 => (
+                b.get_type(IrOp::SetTagType, &[Some(ab)])?,
+                Some(b.get_type(IrOp::SetTagType, &[Some(all)])?),
+            ),
+            4 | 5 => (
+                b.get_type(
+                    IrOp::TaggedUnionType,
+                    &[Some(w), Some(if mode == 4 { a } else { ab })],
+                )?,
+                Some(b.get_type(IrOp::TaggedUnionType, &[Some(ww), Some(all)])?),
+            ),
+            6 => {
+                let n = b.get_default_int_value(2)?;
+                (
+                    b.get_type(IrOp::ArrayType, &[Some(small), Some(n)])?,
+                    Some(b.get_type(IrOp::ArrayType, &[Some(big), Some(n)])?),
+                )
+            }
+            7 => (
+                b.get_tuple_type(&[i, small])?,
+                Some(b.get_tuple_type(&[big, big])?),
+            ),
+            8 | 9 | 14 => {
+                let src = if mode == 9 {
+                    b.get_type(IrOp::OptionalNoneType, &[])?
+                } else {
+                    b.get_type(
+                        IrOp::OptionalType,
+                        &[Some(if mode == 8 { small } else { i })],
+                    )?
+                };
+                (
+                    src,
+                    Some(b.get_type(
+                        IrOp::OptionalType,
+                        &[Some(if mode == 14 { u } else { big })],
+                    )?),
+                )
+            }
+            10 => (i, Some(u)),
+            11 => (big, Some(big)),
+            12 => (i, Some(b.get_attributed_type(big, &[])?)),
+            13 => (i, None),
+            15 => (
+                b.get_type(IrOp::TaggedUnionType, &[Some(w), Some(a)])?,
+                Some(b.get_type(IrOp::TaggedUnionType, &[Some(ww), None])?),
+            ),
+            16 | 17 => {
+                let dst = if mode == 16 {
+                    b.get_type(IrOp::TaggedUnionType, &[Some(w), Some(a)])?
+                } else {
+                    b.get_type(IrOp::SetTagType, &[Some(ab)])?
+                };
+                (b.get_attributed_type(dst, &[])?, Some(dst))
+            }
+            _ => unreachable!(),
+        };
+        let f = b.create_func()?;
+        let void = b.get_type(IrOp::VoidType, &[])?;
+        let sig = b.get_func_type(void, &[src], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let mut arg = b.emit_param(Some(src))?;
+        if mode == 10 {
+            arg = b.emit_default_construct_raw(src)?;
+        }
+        let result = upcast_set(&mut b, arg, dst)?;
+        b.emit_return()?;
+        writeln!(
+            output,
+            "{} {} {}",
+            mode,
+            u8::from(arg == result),
+            m.require(m.data_type(result)?.unwrap())?.op().raw()
+        )
+        .unwrap();
+        for func in m.children(root)? {
+            if m.require(func)?.op() == IrOp::Func {
+                show_function(&m, func, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-upcasts")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

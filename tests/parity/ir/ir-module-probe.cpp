@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-typeflow-set.h"
 #include "slang/ir-passes/slang-ir-expand-autodiff-parameter-contexts.h"
 #include "slang/ir-passes/slang-ir-glsl-liveness.h"
 #include "slang/ir-passes/slang-ir-lower-defer.h"
@@ -6582,6 +6583,139 @@ static int exerciseAutodiffParameters()
     return 0;
 }
 
+static int exerciseUpcasts()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 18; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto u = b.getUIntType();
+        auto fp = b.getFloatType();
+        auto none = b.getNoneTypeElement();
+        auto witness = b.getUninitializedWitnessTableElement(i);
+        auto other = b.getUninitializedWitnessTableElement(u);
+        IRInst* types[] = {i, u, fp, none};
+        IRInst* tables[] = {witness, other};
+        for (auto item : types)
+            b.getUniqueID(item);
+        for (auto item : tables)
+            b.getUniqueID(item);
+        auto a = cast<IRTypeSet>(b.getSingletonSet(kIROp_TypeSet, i));
+        auto ab = cast<IRTypeSet>(b.getSetFromSortedElements(kIROp_TypeSet, 2, types));
+        auto all = cast<IRTypeSet>(b.getSetFromSortedElements(kIROp_TypeSet, 4, types));
+        auto w = cast<IRWitnessTableSet>(b.getSingletonSet(kIROp_WitnessTableSet, witness));
+        auto ww =
+            cast<IRWitnessTableSet>(b.getSetFromSortedElements(kIROp_WitnessTableSet, 2, tables));
+        if (mode == 0)
+        {
+            auto first = b.createStructType();
+            auto second = b.createStructType();
+            auto replacement = b.createStructType();
+            IRInst* members[] = {first, second};
+            for (auto item : members)
+                b.getUniqueID(item);
+            auto set = b.getSetFromSortedElements(kIROp_TypeSet, 2, members);
+            forEachInSet(m, set, [&](IRInst* elem)
+            {
+                if (elem == first)
+                    second->replaceUsesWith(replacement);
+                std::cout << (elem == second) << ' ';
+            });
+        }
+        auto small = b.getUntaggedUnionType(ab);
+        auto big = b.getUntaggedUnionType(all);
+        IRType* src = i;
+        IRType* dst = big;
+        switch (mode)
+        {
+        case 1:
+            src = small;
+            break;
+        case 2:
+            src = b.getUntaggedUnionType(b.getSingletonSet(kIROp_TypeSet, none));
+            break;
+        case 3:
+            src = b.getSetTagType(ab);
+            dst = b.getSetTagType(all);
+            break;
+        case 4:
+        case 5:
+            src = b.getTaggedUnionType(w, mode == 4 ? a : ab);
+            dst = b.getTaggedUnionType(ww, all);
+            break;
+        case 6:
+            {
+                IRInst* args[] = {small, b.getIntValue(2)};
+                src = b.getType(kIROp_ArrayType, 2, args);
+                args[0] = big;
+                dst = b.getType(kIROp_ArrayType, 2, args);
+                break;
+            }
+        case 7:
+            src = b.getTupleType(i, small);
+            dst = b.getTupleType(big, big);
+            break;
+        case 8:
+            src = b.getOptionalType(small);
+            dst = b.getOptionalType(big);
+            break;
+        case 9:
+            src = b.getType(kIROp_OptionalNoneType);
+            dst = b.getOptionalType(big);
+            break;
+        case 10:
+            dst = u;
+            break;
+        case 11:
+            src = big;
+            break;
+        case 12:
+            dst = b.getAttributedType(big, 0, nullptr);
+            break;
+        case 13:
+            dst = nullptr;
+            break;
+        case 14:
+            src = b.getOptionalType(i);
+            dst = b.getOptionalType(u);
+            break;
+        case 15:
+            src = b.getTaggedUnionType(w, a);
+            dst = b.getTaggedUnionType(ww, nullptr);
+            break;
+        case 16:
+            dst = b.getTaggedUnionType(w, a);
+            src = b.getAttributedType(dst, 0, nullptr);
+            break;
+        case 17:
+            dst = b.getSetTagType(ab);
+            src = b.getAttributedType(dst, 0, nullptr);
+            break;
+        }
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(1, &src, b.getVoidType()));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* arg = b.emitParam(src);
+        if (mode == 10)
+            arg = b.emitIntrinsicInst(src, kIROp_DefaultConstruct, 0, nullptr);
+        auto result = upcastSet(&b, arg, dst);
+        b.emitReturn();
+        std::cout << mode << ' ' << (arg == result) << ' ' << int(result->getDataType()->getOp())
+                  << '\n';
+        for (auto g : m->getGlobalInsts())
+            if (auto func = as<IRFunc>(g))
+                showFunction(func, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -6620,6 +6754,8 @@ int main(int argc, char** argv)
         return exerciseLifetime();
     if (argc == 2 && std::strcmp(argv[1], "ir-autodiff-parameters") == 0)
         return exerciseAutodiffParameters();
+    if (argc == 2 && std::strcmp(argv[1], "ir-upcasts") == 0)
+        return exerciseUpcasts();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
