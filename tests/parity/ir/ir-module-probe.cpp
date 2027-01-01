@@ -9,11 +9,15 @@
 #include "slang/ir-passes/slang-ir-check-recursion.h"
 #include "slang/ir-passes/slang-ir-dce.h"
 #include "slang/ir-passes/slang-ir-dominators.h"
+#include "slang/ir-passes/slang-ir-legalize-uniform-buffer-load.h"
 #include "slang/ir-passes/slang-ir-missing-return.h"
 #include "slang/ir-passes/slang-ir-reachability.h"
+#include "slang/ir-passes/slang-ir-specialize-matrix-layout.h"
 #include "slang/ir-passes/slang-ir-strip-debug-info.h"
+#include "slang/ir-passes/slang-ir-strip-default-construct.h"
 #include "slang/ir-passes/slang-ir-strip-legalization-insts.h"
 #include "slang/ir-passes/slang-ir-strip.h"
+#include "slang/ir-passes/slang-ir-user-type-hint.h"
 #include "slang/ir-passes/slang-legalize-types.h"
 #include "slang/ir/slang-ir-clone.h"
 #include "slang/ir/slang-ir-insts.h"
@@ -3055,7 +3059,7 @@ static int exerciseValidate()
     auto* sampler = b.getType(kIROp_SamplerStateType);
     auto* one = b.getIntValue(i, 1);
     auto* two = b.getIntValue(i, 2);
-    b.getVectorType(i, 0)->sourceLoc = loc(0);
+    b.getVectorType(i, Slang::IRIntegerValue(0))->sourceLoc = loc(0);
     b.getVectorType(b.getType(kIROp_Int16Type), 2)->sourceLoc = loc(1);
     b.getVectorType(b.getType(kIROp_BoolType), 4)->sourceLoc = loc(2);
     b.getVectorType(sampler, 5)->sourceLoc = loc(3);
@@ -3331,8 +3335,122 @@ static int exerciseFlow()
     return 0;
 }
 
+static int exerciseLayout()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto* linkage = session->getBuiltinLinkage();
+    RefPtr<Module> program = new Module(linkage);
+    TargetRequest request(linkage, CodeGenTarget::SPIRV);
+    for (auto mode : {SLANG_MATRIX_LAYOUT_MODE_UNKNOWN, SLANG_MATRIX_LAYOUT_COLUMN_MAJOR})
+    {
+        TargetProgram target(program, &request);
+        target.getOptionSet().setMatrixLayoutMode(Slang::MatrixLayoutMode(mode));
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        auto* root = module->getModuleInst();
+        b.setInsertInto(root);
+        IRType* i = b.getIntType();
+        auto* u = b.getUIntType();
+        auto* unknown = b.getIntValue(u, 0);
+        auto* value = b.getIntValue(u, mode == SLANG_MATRIX_LAYOUT_COLUMN_MAJOR ? 2 : 1);
+        auto* two = b.getIntValue(i, 2);
+        auto* generic = b.emitGeneric();
+        b.setInsertInto(generic);
+        auto* block = b.emitBlock();
+        auto* rows = b.emitParam(i);
+        b.emitParam(u);
+        IRInst* shape[] = {i, rows, two, unknown};
+        auto* mat = b.getType(kIROp_MatrixType, 4, shape);
+        shape[3] = value;
+        auto* explicitLayout = b.getType(kIROp_MatrixType, 4, shape);
+        auto* ret = b.emitReturn(mat);
+        b.setInsertInto(root);
+        IRInst* args[] = {two, unknown};
+        auto* spec = b.emitSpecializeInst(b.getTypeKind(), generic, 2, args);
+        auto* func = b.createFunc();
+        b.setInsertInto(func);
+        b.emitBlock();
+        auto* user = b.emitReturn(unknown);
+        specializeMatrixLayout(module, &target);
+        std::cout << "matrix\t" << (explicitLayout->getParent() == block)
+                  << (ret->getOperand(0) == explicitLayout) << (spec->getOperand(1) == two)
+                  << (spec->getOperand(2) == value) << (user->getOperand(0) == unknown) << '\n';
+    }
+    auto module = IRModule::create(session);
+    IRBuilder b(module);
+    b.setInsertInto(module->getModuleInst());
+    IRType* i = b.getIntType();
+    IRType* f = b.getFloatType();
+    auto* record = b.createStructType();
+    b.addNameHintDecoration(record, toSlice("Record"));
+    auto* keyA = b.createStructKey();
+    auto* keyB = b.createStructKey();
+    b.createStructField(record, keyA, i);
+    b.createStructField(record, keyB, f);
+    auto* buffer = b.createGlobalParam(b.getType(kIROp_ConstantBufferType, record));
+    auto* scalar = b.createGlobalParam(b.getType(kIROp_ConstantBufferType, i));
+    auto* named = b.createGlobalParam(record);
+    auto* vector = b.createGlobalParam(b.getVectorType(f, 3));
+    addUserTypeHintDecorations(module);
+    addUserTypeHintDecorations(module);
+    for (auto* param : {buffer, scalar, named, vector})
+    {
+        for (auto d : param->getDecorations())
+        {
+            if (d->getOp() != kIROp_UserTypeNameDecoration)
+                continue;
+            auto name = cast<IRStringLit>(d->getOperand(0))->getStringSlice();
+            std::cout.write(name.begin(), std::streamsize(name.getLength()));
+            std::cout << '\t';
+        }
+        std::cout << '\n';
+    }
+    auto* func = b.createFunc();
+    b.setInsertInto(func);
+    auto* block = b.emitBlock();
+    auto* slot = b.emitVar(record);
+    auto* first = b.emitDefaultConstructRaw(record);
+    b.emitStore(slot, first);
+    b.emitStore(slot, first);
+    b.emitDefaultConstructRaw(i);
+    auto* mixed = b.emitDefaultConstructRaw(record);
+    auto* store = b.emitStore(slot, mixed);
+    auto* ordinary = b.emitDefaultConstructRaw(i);
+    auto* load = b.emitLoad(record, buffer);
+    auto* scalarLoad = b.emitLoad(i, scalar);
+    IRInst* args[] = {mixed, ordinary, load, scalarLoad};
+    auto* call = b.emitCallInst(b.getVoidType(), func, 4, args);
+    b.emitReturn(load);
+    removeRawDefaultConstructors(module);
+    legalizeUniformBufferLoad(module);
+    auto* made = call->getOperand(3);
+    std::cout << "construct\t" << (mixed->getParent() == block) << (mixed->firstUse == nullptr)
+              << (call->getOperand(1) == store->getOperand(1))
+              << (call->getOperand(1)->getOp() == kIROp_MakeStruct)
+              << (call->getOperand(2) == ordinary) << '\n';
+    std::cout << "load\t" << (made->getOp() == kIROp_MakeStruct) << (made->getFullType() == record)
+              << (block->getTerminator()->getOperand(0) == made) << (load->getParent() == block)
+              << (load->firstUse == nullptr) << (call->getOperand(4) == scalarLoad) << '\n';
+    for (UInt index = 0; index < made->getOperandCount(); ++index)
+    {
+        auto* field = made->getOperand(index);
+        auto* addr = field->getOperand(0);
+        std::cout << "field\t" << (field->getOp() == kIROp_Load)
+                  << (field->getFullType() == (index ? f : i))
+                  << (addr->getOp() == kIROp_FieldAddress) << (addr->getOperand(0) == buffer)
+                  << (addr->getOperand(1) == (index ? keyB : keyA)) << '\n';
+    }
+    for (auto child : block->getChildren())
+        std::cout << int(child->getOp()) << ' ';
+    std::cout << '\n';
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-layout") == 0)
+        return exerciseLayout();
     if (argc == 2 && std::strcmp(argv[1], "ir-flow") == 0)
         return exerciseFlow();
     if (argc == 2 && std::strcmp(argv[1], "ir-validate") == 0)

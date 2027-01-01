@@ -3730,3 +3730,35 @@ fn only_rich_diagnostics_render_a_null_instruction_as_unknown() {
         .append_diagnostic_text(&mut raw);
     assert!(raw.is_empty());
 }
+
+#[test]
+fn uniform_load_legalization_rolls_back_prior_field_loads_on_malformed_layout() {
+    use crate::ir_legalize_uniform_buffer_load::legalize_uniform_buffer_load;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let integer = b.get_type(IrOp::IntType, &[]).unwrap();
+    let [good, bad] = std::array::from_fn(|_| b.create_struct_type().unwrap());
+    let key = b.create_struct_key().unwrap();
+    b.create_struct_field(Some(good), key, integer).unwrap();
+    create(b.module_mut(), bad, IrOp::StructField, None, &[key]);
+    let [one, two] = [good, bad].map(|ty| {
+        let buffer = b.get_type(IrOp::ConstantBufferType, &[Some(ty)]).unwrap();
+        b.create_global_param(Some(buffer)).unwrap()
+    });
+    let func = b.create_func().unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(func));
+    let block = b.emit_block().unwrap();
+    let first = b.emit_load_as(Some(good), one).unwrap();
+    let second = b.emit_load_as(Some(bad), two).unwrap();
+    let ret = b.emit_return_value(Some(first)).unwrap();
+    let original = m.children(root).unwrap().collect::<Vec<_>>();
+    assert_eq!(
+        legalize_uniform_buffer_load(&mut m),
+        Err(IrError::InvalidOperand)
+    );
+    assert!(m.children(root).unwrap().eq(original));
+    assert!(m.children(block).unwrap().eq([first, second, ret]));
+    assert_eq!(m.require(ret).unwrap().operand(0), Some(first));
+}

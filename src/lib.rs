@@ -144,6 +144,18 @@ pub mod ir_check_recursion;
 #[path = "../source/slang/ir-passes/slang-ir-reachability.rs"]
 pub mod ir_reachability;
 
+#[path = "../source/slang/ir-passes/slang-ir-legalize-uniform-buffer-load.rs"]
+pub mod ir_legalize_uniform_buffer_load;
+
+#[path = "../source/slang/ir-passes/slang-ir-specialize-matrix-layout.rs"]
+pub mod ir_specialize_matrix_layout;
+
+#[path = "../source/slang/ir-passes/slang-ir-strip-default-construct.rs"]
+pub mod ir_strip_default_construct;
+
+#[path = "../source/slang/ir-passes/slang-ir-user-type-hint.rs"]
+pub mod ir_user_type_hint;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 

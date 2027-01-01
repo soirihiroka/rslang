@@ -6583,3 +6583,194 @@ fn native_and_rust_match_reachability_entry_point_references_and_recursion() {
     }
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_matrix_layout_type_hints_and_struct_rewrites() {
+    use crate::{
+        compiler_options::{CompilerOptionSet, MATRIX_LAYOUT_COLUMN_MAJOR, MATRIX_LAYOUT_UNKNOWN},
+        ir::IrBuilder,
+        ir_legalize_uniform_buffer_load::legalize_uniform_buffer_load,
+        ir_specialize_matrix_layout::specialize_matrix_layout,
+        ir_strip_default_construct::remove_raw_default_constructors,
+        ir_user_type_hint::add_user_type_hint_decorations,
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-layout")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    fn row(output: &mut String, label: &str, fields: &[bool]) {
+        write!(output, "{label}\t").unwrap();
+        for &field in fields {
+            write!(output, "{}", u8::from(field)).unwrap();
+        }
+        output.push('\n');
+    }
+    let mut output = String::new();
+    for mode in [MATRIX_LAYOUT_UNKNOWN, MATRIX_LAYOUT_COLUMN_MAJOR] {
+        let mut options = CompilerOptionSet::default();
+        options.set_matrix_layout_mode(mode);
+        let mut module = IrModule::new();
+        let root = module.root();
+        let mut b = IrBuilder::new(&mut module);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[]).unwrap();
+        let u = b.get_type(IrOp::UIntType, &[]).unwrap();
+        let unknown = b.get_int_value(u, 0).unwrap();
+        let value = b
+            .get_int_value(u, i64::from(options.matrix_layout_mode()))
+            .unwrap();
+        let two = b.get_int_value(i, 2).unwrap();
+        let generic = b.emit_generic().unwrap();
+        b.set_insert_location(InsertLocation::AtEnd(generic));
+        let block = b.emit_block().unwrap();
+        let rows = b.emit_param(Some(i)).unwrap();
+        b.emit_param(Some(u)).unwrap();
+        let mat = b
+            .get_type(IrOp::MatrixType, &[i, rows, two, unknown].map(Some))
+            .unwrap();
+        let explicit = b
+            .get_type(IrOp::MatrixType, &[i, rows, two, value].map(Some))
+            .unwrap();
+        let ret = b.emit_return_value(Some(mat)).unwrap();
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let kind = b.get_type(IrOp::TypeKind, &[]).unwrap();
+        let spec = b
+            .emit_specialize(Some(kind), generic, &[Some(two), Some(unknown)])
+            .unwrap();
+        let func = b.create_func().unwrap();
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block().unwrap();
+        let user = b.emit_return_value(Some(unknown)).unwrap();
+        specialize_matrix_layout(&mut module, &options).unwrap();
+        row(
+            &mut output,
+            "matrix",
+            &[
+                module.require(explicit).unwrap().parent() == Some(block),
+                module.require(ret).unwrap().operand(0) == Some(explicit),
+                module.require(spec).unwrap().operand(1) == Some(two),
+                module.require(spec).unwrap().operand(2) == Some(value),
+                module.require(user).unwrap().operand(0) == Some(unknown),
+            ],
+        );
+        assert!(output.ends_with("matrix\t11111\n"));
+    }
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[]).unwrap();
+    let f = b.get_type(IrOp::FloatType, &[]).unwrap();
+    let record = b.create_struct_type().unwrap();
+    let name = b.get_string_value(b"Record").unwrap();
+    b.add_decoration(record, IrOp::NameHintDecoration, &[Some(name)])
+        .unwrap();
+    let a = b.create_struct_key().unwrap();
+    let z = b.create_struct_key().unwrap();
+    b.create_struct_field(Some(record), a, i).unwrap();
+    b.create_struct_field(Some(record), z, f).unwrap();
+    let buffer_ty = b
+        .get_type(IrOp::ConstantBufferType, &[Some(record)])
+        .unwrap();
+    let buffer = b.create_global_param(Some(buffer_ty)).unwrap();
+    let scalar_ty = b.get_type(IrOp::ConstantBufferType, &[Some(i)]).unwrap();
+    let scalar = b.create_global_param(Some(scalar_ty)).unwrap();
+    let named = b.create_global_param(Some(record)).unwrap();
+    let vector_ty = b.get_vector_type(f, 3).unwrap();
+    let vector = b.create_global_param(Some(vector_ty)).unwrap();
+    add_user_type_hint_decorations(&mut m).unwrap();
+    add_user_type_hint_decorations(&mut m).unwrap();
+    for param in [buffer, scalar, named, vector] {
+        for d in m.decorations(param).unwrap() {
+            let d = m.require(d).unwrap();
+            if d.op() != IrOp::UserTypeNameDecoration {
+                continue;
+            }
+            let name = m.string_value(d.required_operand(0).unwrap()).unwrap();
+            write!(output, "{}\t", std::str::from_utf8(name).unwrap()).unwrap();
+        }
+        output.push('\n');
+    }
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let func = b.create_func().unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(func));
+    let block = b.emit_block().unwrap();
+    let slot = b.emit_var(record, None).unwrap();
+    let first = b.emit_default_construct_raw(record).unwrap();
+    b.emit_store(slot, first).unwrap();
+    b.emit_store(slot, first).unwrap();
+    let unused = b.emit_default_construct_raw(i).unwrap();
+    let mixed = b.emit_default_construct_raw(record).unwrap();
+    let store = b.emit_store(slot, mixed).unwrap();
+    let ordinary = b.emit_default_construct_raw(i).unwrap();
+    let load = b.emit_load_as(Some(record), buffer).unwrap();
+    let scalar_load = b.emit_load_as(Some(i), scalar).unwrap();
+    let void = b.get_type(IrOp::VoidType, &[]).unwrap();
+    let call = b
+        .emit_call(
+            Some(void),
+            func,
+            &[mixed, ordinary, load, scalar_load].map(Some),
+        )
+        .unwrap();
+    let ret = b.emit_return_value(Some(load)).unwrap();
+    remove_raw_default_constructors(&mut m).unwrap();
+    assert!(m.inst(first).is_none() && m.inst(unused).is_none());
+    legalize_uniform_buffer_load(&mut m).unwrap();
+    let inst = |id| m.require(id).unwrap();
+    let arg = |id, n| inst(id).required_operand(n).unwrap();
+    let made = arg(call, 3);
+    row(
+        &mut output,
+        "construct",
+        &[
+            inst(mixed).parent() == Some(block),
+            inst(mixed).first_use().is_none(),
+            arg(call, 1) == arg(store, 1),
+            inst(arg(call, 1)).op() == IrOp::MakeStruct,
+            arg(call, 2) == ordinary,
+        ],
+    );
+    row(
+        &mut output,
+        "load",
+        &[
+            inst(made).op() == IrOp::MakeStruct,
+            inst(made).full_type() == Some(record),
+            arg(ret, 0) == made,
+            inst(load).parent() == Some(block),
+            inst(load).first_use().is_none(),
+            arg(call, 4) == scalar_load,
+        ],
+    );
+    assert_eq!(inst(made).operand_count(), 2);
+    for (index, (key, ty)) in [(a, i), (z, f)].into_iter().enumerate() {
+        let field = arg(made, index);
+        let addr = arg(field, 0);
+        row(
+            &mut output,
+            "field",
+            &[
+                inst(field).op() == IrOp::Load,
+                inst(field).full_type() == Some(ty),
+                inst(addr).op() == IrOp::FieldAddress,
+                arg(addr, 0) == buffer,
+                arg(addr, 1) == key,
+            ],
+        );
+    }
+    for child in m.children(block).unwrap() {
+        write!(output, "{} ", inst(child).op().raw()).unwrap();
+    }
+    output.push('\n');
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
