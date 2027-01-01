@@ -8,6 +8,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-metadata.h"
+#include "compiler-core/slang-artifact-associated-impl.h"
 #include "slang/ir-passes/slang-ir-lower-append-consume-structured-buffer.h"
 #include "slang/ir-passes/slang-ir-lower-cpu-resource-types.h"
 #include "slang/ir-passes/slang-ir-lower-buffer-element-type.h"
@@ -17627,6 +17629,315 @@ static int exerciseAppendConsume()
     return 0;
 }
 
+static int exerciseMetadata()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("metadata.slang"),
+        "entry\noperation\n");
+    auto start = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    using Kind = LayoutResourceKind;
+    for (int mode = 0; mode < 95; mode++)
+    {
+        std::cout << "case " << mode << "\n" << std::flush;
+        DiagnosticSink sink(&sources, nullptr);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        TargetRequest request(linkage, CodeGenTarget::SPIRV);
+        TargetProgram target(program, &request);
+        if (mode >= 56 && mode < 80 && mode != 69)
+        {
+            auto layout = target.getOrCreateLayout(&sink);
+            if (!layout)
+                return 1;
+            layout->bindlessSpaceIndex = mode == 70 ? -1 : 13;
+        }
+        IRType* f = b.getFloatType();
+        IRType* h = b.getType(kIROp_HalfType);
+        IRType* u = b.getUIntType();
+        IRType* v = b.getVoidType();
+        IRInst *zero = b.getIntValue(0), *one = b.getIntValue(1), *two = b.getIntValue(2),
+               *three = b.getIntValue(3), *four = b.getIntValue(4), *eight = b.getIntValue(8),
+               *sixteen = b.getIntValue(16);
+        IRInst *truth = b.getBoolValue(true), *no = b.getBoolValue(false),
+               *other = b.createGlobalParam(u), *negative = b.getIntValue(-1);
+        IRType* scalar = h;
+        if (mode >= 80)
+        {
+            IROp types[] = {
+                kIROp_HalfType,
+                kIROp_FloatType,
+                kIROp_DoubleType,
+                kIROp_Int8Type,
+                kIROp_Int16Type,
+                kIROp_IntType,
+                kIROp_Int64Type,
+                kIROp_UInt8Type,
+                kIROp_UInt16Type,
+                kIROp_UIntType,
+                kIROp_UInt64Type,
+                kIROp_BFloat16Type,
+                kIROp_FloatE4M3Type,
+                kIROp_FloatE5M2Type,
+                kIROp_BoolType};
+            scalar = b.getType(types[mode - 80]);
+        }
+        auto matrix = [&](IRType* component, IRInst* scope, IRInst* r, IRInst* c, IRInst* use)
+        {
+            IRInst* args[] = {component, scope, r, c, use};
+            return b.getType(kIROp_CoopMatrixType, 5, args);
+        };
+        IRInst* scope = mode == 34 ? two : mode == 35 ? four : mode == 36 ? one : three;
+        auto rows = mode == 37 ? negative : mode == 38 ? zero : eight;
+        auto a = matrix(
+            scalar,
+            mode == 5 ? other : scope,
+            mode == 7 ? other : rows,
+            sixteen,
+            mode == 3   ? other
+            : mode == 4 ? one
+                        : zero);
+        auto d = matrix(h, mode == 6 ? two : scope, mode == 8 ? four : sixteen, four, one);
+        auto c = matrix(f, scope, rows, four, two);
+        auto result = matrix(mode == 39 ? h : f, scope, rows, four, two);
+        IRInst *av = b.createGlobalParam(a), *dv = b.createGlobalParam(d),
+               *cv = b.createGlobalParam(c);
+        auto vector = [&](IRType* element, IRInst* count)
+        {
+            IRInst* args[] = {element, count};
+            return b.getType(kIROp_CoopVectorType, 2, args);
+        };
+        auto input = vector(scalar, mode == 20 ? other : mode == 54 ? negative : four);
+        auto output = vector(f, eight);
+        vector(f, two);
+        vector(f, sixteen);
+        IRInst *x = b.createGlobalParam(input), *y = b.createGlobalParam(output);
+        IRType* rw = b.getType(kIROp_HLSLRWByteAddressBufferType);
+        if (mode == 48)
+            rw = b.getPtrType(f);
+        if (mode == 49)
+            rw = b.getArrayType(rw, four);
+        if (mode == 50)
+            rw = b.getType(kIROp_HLSLRasterizerOrderedStructuredBufferType, f);
+        if (mode == 51)
+            rw = b.getType(kIROp_HLSLUnsizedRWStructuredBufferType, f);
+        IRInst *buffer = b.createGlobalParam(rw),
+               *ro = b.createGlobalParam(b.getType(kIROp_HLSLByteAddressBufferType));
+        IRInst *i8 = b.getIntValue(SLANG_SCALAR_TYPE_INT8),
+               *u8 = b.getIntValue(SLANG_SCALAR_TYPE_UINT8),
+               *fp16 = b.getIntValue(SLANG_SCALAR_TYPE_FLOAT16);
+        auto layoutFor = [&](Kind kind, UInt count, UInt reg, UInt space)
+        {
+            List<IRInst*> attrs;
+            attrs.add(b.getTypeSizeAttr(kind, LayoutSize::fromRaw(count)));
+            auto type = b.getTypeLayout(kIROp_TypeLayoutBase, attrs);
+            List<IRInst*> values;
+            values.add(type);
+            if (mode != 77)
+                values.add(b.getVarOffsetAttr(kind, reg, space));
+            values.add(b.getVarOffsetAttr(Kind::RegisterSpace, 3));
+            return b.getVarLayout(values);
+        };
+        if (mode >= 71 && mode < 80)
+        {
+            b.addLayoutDecoration(
+                buffer,
+                layoutFor(
+                    Kind::DescriptorTableSlot,
+                    mode == 72 ? 2 : ~UInt(0),
+                    4,
+                    mode == 73 ? 11 : 10));
+            b.addLayoutDecoration(ro, layoutFor(Kind::ShaderResource, 2, 3, 1));
+            b.addLayoutDecoration(
+                other,
+                layoutFor(
+                    mode == 78 ? Kind::Uniform : Kind::ShaderResource,
+                    2,
+                    mode == 74 ? 1 : 7,
+                    1));
+            if (mode == 75 || mode == 76)
+            {
+                auto container = layoutFor(Kind::ConstantBuffer, 1, 9, 3);
+                List<IRInst*> group;
+                group.add(container);
+                group.add(container);
+                group.add(IRTypeLayout::Builder(&b).build());
+                List<IRInst*> values;
+                values.add(b.getTypeLayout(kIROp_ParameterGroupTypeLayout, group));
+                values.add(b.getVarOffsetAttr(Kind::RegisterSpace, 5));
+                if (mode == 75)
+                    values.add(b.getVarOffsetAttr(Kind::SubElementRegisterSpace, 8));
+                b.addLayoutDecoration(x, b.getVarLayout(values));
+            }
+            if (mode == 79)
+                b.addLayoutDecoration(y, IRTypeLayout::Builder(&b).build());
+        }
+        auto func = b.createFunc();
+        func->setFullType(b.getFuncType(1, &u, v));
+        b.addExportDecoration(func, toSlice("symbol"));
+        if (mode % 2 == 0)
+            b.addDecoration(func, kIROp_DownstreamModuleExportDecoration);
+        b.setInsertInto(func);
+        b.emitBlock();
+        auto param = b.emitParam(u);
+        if (mode >= 71 && mode < 80)
+            b.addLayoutDecoration(param, layoutFor(Kind::ShaderResource, 2, 5, 1));
+        auto emit = [&](IRType* ty, IROp op, int count, IRInst** args)
+        {
+            auto inst = b.emitIntrinsicInst(ty, op, count, args);
+            inst->sourceLoc = SourceLoc::fromRaw(start.getRaw() + 6);
+        };
+        if (mode < 9 || (mode >= 34 && mode <= 39) || mode >= 80)
+        {
+            IRInst* args[] = {mode == 1 ? other : av, dv, cv, mode == 2 ? one : truth};
+            emit(result, kIROp_CoopMatMulAdd, mode == 0 ? 3 : 4, args);
+            if (mode >= 34)
+            {
+                emit(result, kIROp_CoopMatMulAdd, 4, args);
+                args[3] = no;
+                emit(result, kIROp_CoopMatMulAdd, 4, args);
+            }
+        }
+        if ((mode >= 9 && mode <= 23) || (mode >= 40 && mode <= 55) || mode >= 80)
+        {
+            IRInst* args[] = {
+                mode == 10 ? other : x,
+                mode == 11   ? other
+                : mode == 21 ? fp16
+                : mode == 42 ? u8
+                : mode == 43 ? negative
+                             : i8,
+                mode == 19                               ? other
+                : mode == 21 || mode == 23 || mode == 42 ? four
+                                                         : one,
+                mode == 13   ? other
+                : mode == 40 ? ro
+                             : buffer,
+                zero,
+                mode == 12   ? other
+                : mode == 44 ? negative
+                             : fp16,
+                mode == 18   ? other
+                : mode == 22 ? two
+                : mode == 23 ? b.getIntValue(17)
+                : mode == 42 ? sixteen
+                : mode == 54 ? negative
+                             : four,
+                mode == 16 ? other : zero,
+                mode == 17 ? one : truth,
+                four,
+                mode == 15 ? other : buffer,
+                zero,
+                mode == 14   ? other
+                : mode == 45 ? negative
+                             : eight};
+            int count = mode == 9 ? 11 : mode == 40 ? 10 : 13;
+            emit(output, kIROp_CoopVecMatMulAdd, count, args);
+            if (mode == 41)
+            {
+                emit(output, kIROp_CoopVecMatMulAdd, 13, args);
+                args[8] = no;
+                emit(output, kIROp_CoopVecMatMulAdd, 13, args);
+                emit(output, kIROp_CoopVecMatMulAdd, 10, args);
+            }
+        }
+        if ((mode >= 24 && mode <= 29) || (mode >= 46 && mode <= 53))
+        {
+            IRInst* args[] = {
+                mode == 28 ? ro : buffer,
+                zero,
+                mode == 25 ? other : x,
+                y,
+                mode == 26 ? other : zero,
+                mode == 27   ? other
+                : mode == 46 ? fp16
+                : mode == 47 ? negative
+                             : i8,
+                four};
+            emit(mode == 29 ? f : v, kIROp_CoopVecOuterProductAccumulate, mode == 24 ? 6 : 7, args);
+        }
+        if ((mode >= 30 && mode <= 33) || (mode >= 48 && mode <= 55))
+        {
+            IRInst* args[] = {
+                mode == 32 ? ro : buffer,
+                zero,
+                mode == 31   ? other
+                : mode == 53 ? y
+                             : x};
+            emit(mode == 33 ? u : v, kIROp_CoopVecReduceSumAccumulate, mode == 30 ? 2 : 3, args);
+        }
+        if (mode >= 56 && mode <= 70)
+        {
+            IROp ops[] = {
+                kIROp_GetDynamicResourceHeap,
+                kIROp_LoadResourceDescriptorFromHeap,
+                kIROp_LoadSamplerDescriptorFromHeap,
+                kIROp_SPIRVLoadDescriptorFromHeap,
+                kIROp_SPIRVLoadTexelPointerFromHeap,
+                kIROp_SPIRVResourceHeap,
+                kIROp_SPIRVSamplerHeap,
+                kIROp_CastDescriptorHandleToResource,
+                kIROp_CastResourceToDescriptorHandle,
+                kIROp_CastUInt2ToDescriptorHandle,
+                kIROp_CastDescriptorHandleToUInt2,
+                kIROp_CastUInt64ToDescriptorHandle,
+                kIROp_CastDescriptorHandleToUInt64};
+            int index = mode >= 69 ? 1 : mode - 56;
+            IRInst* args[] = {zero, zero, zero, zero, zero};
+            emit(
+                u,
+                ops[index],
+                index == 0 || index == 5 || index == 6 ? 0
+                : index == 3                           ? 2
+                : index == 4                           ? 5
+                                                       : 1,
+                args);
+        }
+        b.emitReturn();
+        ArtifactPostEmitMetadata metadata;
+        metadata.m_usesBindlessResourceHeap = true;
+        collectMetadata(m, &target, metadata);
+        bool aborted = false;
+        try
+        {
+            collectCooperativeMetadata(m, &sink, metadata);
+        }
+        catch (const AbortCompilationException&)
+        {
+            aborted = true;
+        }
+        std::cout << aborted << " " << sink.getErrorCount() << " "
+                  << metadata.m_usesBindlessResourceHeap << "\n";
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        for (auto& name : metadata.m_exportedFunctionMangledNames)
+            std::cout << "export " << name.getBuffer() << "\n";
+        for (auto& r : metadata.m_usedBindings)
+            std::cout << "binding " << int(r.category) << " " << r.spaceIndex << " "
+                      << r.registerIndex << " " << r.registerCount << "\n";
+        for (auto& t : metadata.m_cooperativeMatrixTypes)
+            std::cout << "matrix " << t.componentType << " " << t.scope << " " << t.rowCount << " "
+                      << t.columnCount << " " << t.use << "\n";
+        for (auto& t : metadata.m_cooperativeMatrixCombinations)
+            std::cout << "mul " << t.m << " " << t.n << " " << t.k << " " << t.componentTypeA << " "
+                      << t.componentTypeB << " " << t.componentTypeC << " " << t.componentTypeResult
+                      << " " << t.saturate << " " << t.scope << "\n";
+        for (auto& t : metadata.m_cooperativeVectorTypes)
+            std::cout << "vector " << t.componentType << " " << t.maxSize << " "
+                      << t.usedForTrainingOp << "\n";
+        for (auto& t : metadata.m_cooperativeVectorCombinations)
+            std::cout << "vecmul " << t.inputType << " " << t.inputInterpretation << " "
+                      << t.inputPackingFactor << " " << t.matrixInterpretation << " "
+                      << t.biasInterpretation << " " << t.resultType << " " << t.transpose << "\n";
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -17793,6 +18104,8 @@ int main(int argc, char** argv)
         return exerciseCPUResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-append-consume") == 0)
         return exerciseAppendConsume();
+    if (argc == 2 && std::strcmp(argv[1], "ir-metadata") == 0)
+        return exerciseMetadata();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

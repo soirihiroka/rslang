@@ -25601,3 +25601,471 @@ fn native_and_rust_match_append_consume() -> Result<(), crate::ir::IrError> {
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_metadata() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        artifact_associated_impl::ArtifactPostEmitMetadata,
+        diagnostic_sink::DiagnosticSink,
+        emit_hlsl_prelude::ScalarType,
+        ir::{IrBuilder, IrDiagnosticError, IrError, LayoutResourceKind as Kind, LayoutSize},
+        ir_metadata::{collect_cooperative_metadata, collect_metadata},
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"metadata.slang".to_vec()),
+        b"entry\noperation\n",
+    );
+    let start = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let mut output = Vec::new();
+    for mode in 0..95 {
+        writeln!(output, "case {mode}").unwrap();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let bindless = match mode {
+            70 => Some(-1),
+            56..=68 | 71..=79 => Some(13),
+            _ => None,
+        };
+        let f = b.get_type(IrOp::FloatType, &[])?;
+        let h = b.get_type(IrOp::HalfType, &[])?;
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let three = b.get_default_int_value(3)?;
+        let four = b.get_default_int_value(4)?;
+        let eight = b.get_default_int_value(8)?;
+        let sixteen = b.get_default_int_value(16)?;
+        let truth = b.get_bool_value(true)?;
+        let no = b.get_bool_value(false)?;
+        let other = b.create_global_param(Some(u))?;
+        let negative = b.get_default_int_value(-1)?;
+        let scalar = if mode >= 80 {
+            let types = [
+                IrOp::HalfType,
+                IrOp::FloatType,
+                IrOp::DoubleType,
+                IrOp::Int8Type,
+                IrOp::Int16Type,
+                IrOp::IntType,
+                IrOp::Int64Type,
+                IrOp::UInt8Type,
+                IrOp::UInt16Type,
+                IrOp::UIntType,
+                IrOp::UInt64Type,
+                IrOp::BFloat16Type,
+                IrOp::FloatE4M3Type,
+                IrOp::FloatE5M2Type,
+                IrOp::BoolType,
+            ];
+            b.get_type(types[mode - 80], &[])?
+        } else {
+            h
+        };
+        let mut matrix = |component, scope, r, c, usage| {
+            b.get_type(
+                IrOp::CoopMatrixType,
+                &[component, scope, r, c, usage].map(Some),
+            )
+        };
+        let scope = match mode {
+            34 => two,
+            35 => four,
+            36 => one,
+            _ => three,
+        };
+        let rows = match mode {
+            37 => negative,
+            38 => zero,
+            _ => eight,
+        };
+        let a = matrix(
+            scalar,
+            if mode == 5 { other } else { scope },
+            if mode == 7 { other } else { rows },
+            sixteen,
+            match mode {
+                3 => other,
+                4 => one,
+                _ => zero,
+            },
+        )?;
+        let d = matrix(
+            h,
+            if mode == 6 { two } else { scope },
+            if mode == 8 { four } else { sixteen },
+            four,
+            one,
+        )?;
+        let c = matrix(f, scope, rows, four, two)?;
+        let result = matrix(if mode == 39 { h } else { f }, scope, rows, four, two)?;
+        let av = b.create_global_param(Some(a))?;
+        let dv = b.create_global_param(Some(d))?;
+        let cv = b.create_global_param(Some(c))?;
+        let mut vector =
+            |element, count| b.get_type(IrOp::CoopVectorType, &[element, count].map(Some));
+        let input = vector(
+            scalar,
+            match mode {
+                20 => other,
+                54 => negative,
+                _ => four,
+            },
+        )?;
+        let dest = vector(f, eight)?;
+        vector(f, two)?;
+        vector(f, sixteen)?;
+        let x = b.create_global_param(Some(input))?;
+        let y = b.create_global_param(Some(dest))?;
+        let raw = b.get_type(IrOp::HLSLRWByteAddressBufferType, &[])?;
+        let rw = match mode {
+            48 => b.get_type(IrOp::PtrType, &[Some(f)])?,
+            49 => b.get_array_type_base(IrOp::ArrayType, raw, Some(four), None)?,
+            50 => b.get_type(IrOp::HLSLRasterizerOrderedStructuredBufferType, &[Some(f)])?,
+            51 => b.get_type(IrOp::HLSLUnsizedRWStructuredBufferType, &[Some(f)])?,
+            _ => raw,
+        };
+        let buffer = b.create_global_param(Some(rw))?;
+        let read = b.get_type(IrOp::HLSLByteAddressBufferType, &[])?;
+        let ro = b.create_global_param(Some(read))?;
+        let i8 = b.get_default_int_value(ScalarType::Int8 as i64)?;
+        let u8 = b.get_default_int_value(ScalarType::UInt8 as i64)?;
+        let fp16 = b.get_default_int_value(ScalarType::Float16 as i64)?;
+        let layout_for = |b: &mut IrBuilder<'_>, kind, count, reg, space| {
+            let size = b.get_type_size_attr(kind, LayoutSize::from_raw(count))?;
+            let ty = b.get_type_layout(IrOp::TypeLayoutBase, &[Some(size)])?;
+            let mut values = vec![Some(ty)];
+            if mode != 77 {
+                values.push(Some(b.get_var_offset_attr(kind, reg, space)?));
+            }
+            values.push(Some(b.get_var_offset_attr(Kind::RegisterSpace, 3, 0)?));
+            b.get_var_layout(&values)
+        };
+        if (71..80).contains(&mode) {
+            let layout = layout_for(
+                &mut b,
+                Kind::DescriptorTableSlot,
+                if mode == 72 { 2 } else { usize::MAX },
+                4,
+                if mode == 73 { 11 } else { 10 },
+            )?;
+            b.add_layout_decoration(buffer, Some(layout))?;
+            let layout = layout_for(&mut b, Kind::ShaderResource, 2, 3, 1)?;
+            b.add_layout_decoration(ro, Some(layout))?;
+            let layout = layout_for(
+                &mut b,
+                if mode == 78 {
+                    Kind::Uniform
+                } else {
+                    Kind::ShaderResource
+                },
+                2,
+                if mode == 74 { 1 } else { 7 },
+                1,
+            )?;
+            b.add_layout_decoration(other, Some(layout))?;
+            if matches!(mode, 75 | 76) {
+                let container = layout_for(&mut b, Kind::ConstantBuffer, 1, 9, 3)?;
+                let plain = b.get_type_layout(IrOp::TypeLayoutBase, &[])?;
+                let group = b.get_type_layout(
+                    IrOp::ParameterGroupTypeLayout,
+                    &[container, container, plain].map(Some),
+                )?;
+                let mut values = vec![Some(group)];
+                values.push(Some(b.get_var_offset_attr(Kind::RegisterSpace, 5, 0)?));
+                if mode == 75 {
+                    values.push(Some(b.get_var_offset_attr(
+                        Kind::SubElementRegisterSpace,
+                        8,
+                        0,
+                    )?));
+                }
+                let layout = b.get_var_layout(&values)?;
+                b.add_layout_decoration(x, Some(layout))?;
+            }
+            if mode == 79 {
+                let plain = b.get_type_layout(IrOp::TypeLayoutBase, &[])?;
+                b.add_layout_decoration(y, Some(plain))?;
+            }
+        }
+        let func = b.create_func()?;
+        let sig = b.get_func_type(v, &[u], None)?;
+        b.set_full_type(func, sig)?;
+        let name = b.get_string_value(b"symbol")?;
+        b.add_decoration(func, IrOp::ExportDecoration, &[Some(name)])?;
+        if mode % 2 == 0 {
+            b.add_decoration(func, IrOp::DownstreamModuleExportDecoration, &[])?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block()?;
+        let param = b.emit_param(Some(u))?;
+        if (71..80).contains(&mode) {
+            let layout = layout_for(&mut b, Kind::ShaderResource, 2, 5, 1)?;
+            b.add_layout_decoration(param, Some(layout))?;
+        }
+        let seventeen = b.get_default_int_value(17)?;
+        let mut emit = |ty, op, args: &[_]| -> Result<(), IrError> {
+            let inst = b.emit_inst(op, Some(ty), args)?;
+            b.set_inst_source_loc(inst, SourceLoc::from_raw(start.raw() + 6))
+        };
+        if matches!(mode,0..=8|34..=39|80..) {
+            let mut args = [
+                if mode == 1 { other } else { av },
+                dv,
+                cv,
+                if mode == 2 { one } else { truth },
+            ]
+            .map(Some);
+            emit(
+                result,
+                IrOp::CoopMatMulAdd,
+                &args[..if mode == 0 { 3 } else { 4 }],
+            )?;
+            if mode >= 34 {
+                emit(result, IrOp::CoopMatMulAdd, &args)?;
+                args[3] = Some(no);
+                emit(result, IrOp::CoopMatMulAdd, &args)?;
+            }
+        }
+        if matches!(mode,9..=23|40..=55|80..) {
+            let mut args = [
+                if mode == 10 { other } else { x },
+                match mode {
+                    11 => other,
+                    21 => fp16,
+                    42 => u8,
+                    43 => negative,
+                    _ => i8,
+                },
+                match mode {
+                    19 => other,
+                    21 | 23 | 42 => four,
+                    _ => one,
+                },
+                match mode {
+                    13 => other,
+                    40 => ro,
+                    _ => buffer,
+                },
+                zero,
+                match mode {
+                    12 => other,
+                    44 => negative,
+                    _ => fp16,
+                },
+                match mode {
+                    18 => other,
+                    22 => two,
+                    23 => seventeen,
+                    42 => sixteen,
+                    54 => negative,
+                    _ => four,
+                },
+                if mode == 16 { other } else { zero },
+                if mode == 17 { one } else { truth },
+                four,
+                if mode == 15 { other } else { buffer },
+                zero,
+                match mode {
+                    14 => other,
+                    45 => negative,
+                    _ => eight,
+                },
+            ]
+            .map(Some);
+            let count = match mode {
+                9 => 11,
+                40 => 10,
+                _ => 13,
+            };
+            emit(dest, IrOp::CoopVecMatMulAdd, &args[..count])?;
+            if mode == 41 {
+                emit(dest, IrOp::CoopVecMatMulAdd, &args)?;
+                args[8] = Some(no);
+                emit(dest, IrOp::CoopVecMatMulAdd, &args)?;
+                emit(dest, IrOp::CoopVecMatMulAdd, &args[..10])?;
+            }
+        }
+        if matches!(mode,24..=29|46..=53) {
+            let args = [
+                if mode == 28 { ro } else { buffer },
+                zero,
+                if mode == 25 { other } else { x },
+                y,
+                if mode == 26 { other } else { zero },
+                match mode {
+                    27 => other,
+                    46 => fp16,
+                    47 => negative,
+                    _ => i8,
+                },
+                four,
+            ]
+            .map(Some);
+            emit(
+                if mode == 29 { f } else { v },
+                IrOp::CoopVecOuterProductAccumulate,
+                &args[..if mode == 24 { 6 } else { 7 }],
+            )?;
+        }
+        if matches!(mode,30..=33|48..=55) {
+            let args = [
+                if mode == 32 { ro } else { buffer },
+                zero,
+                match mode {
+                    31 => other,
+                    53 => y,
+                    _ => x,
+                },
+            ]
+            .map(Some);
+            emit(
+                if mode == 33 { u } else { v },
+                IrOp::CoopVecReduceSumAccumulate,
+                &args[..if mode == 30 { 2 } else { 3 }],
+            )?;
+        }
+        if (56..=70).contains(&mode) {
+            let ops = [
+                IrOp::GetDynamicResourceHeap,
+                IrOp::LoadResourceDescriptorFromHeap,
+                IrOp::LoadSamplerDescriptorFromHeap,
+                IrOp::SPIRVLoadDescriptorFromHeap,
+                IrOp::SPIRVLoadTexelPointerFromHeap,
+                IrOp::SPIRVResourceHeap,
+                IrOp::SPIRVSamplerHeap,
+                IrOp::CastDescriptorHandleToResource,
+                IrOp::CastResourceToDescriptorHandle,
+                IrOp::CastUInt2ToDescriptorHandle,
+                IrOp::CastDescriptorHandleToUInt2,
+                IrOp::CastUInt64ToDescriptorHandle,
+                IrOp::CastDescriptorHandleToUInt64,
+            ];
+            let index = if mode >= 69 { 1 } else { mode - 56 };
+            emit(
+                u,
+                ops[index],
+                &[Some(zero); 5][..match index {
+                    0 | 5 | 6 => 0,
+                    3 => 2,
+                    4 => 5,
+                    _ => 1,
+                }],
+            )?;
+        }
+        b.emit_return()?;
+        let mut metadata = ArtifactPostEmitMetadata {
+            uses_bindless_resource_heap: true,
+            ..Default::default()
+        };
+        collect_metadata(&m, bindless, &mut metadata)?;
+        let aborted = match collect_cooperative_metadata(&m, &mut sink, &mut metadata) {
+            Ok(()) => false,
+            Err(IrDiagnosticError::Emission(_)) => true,
+            Err(e) => return Err(e),
+        };
+        writeln!(
+            output,
+            "{} {} {}",
+            u8::from(aborted),
+            sink.error_count(),
+            u8::from(metadata.uses_bindless_resource_heap)
+        )
+        .unwrap();
+        output.extend_from_slice(sink.output());
+        for name in metadata.exported_function_mangled_names {
+            writeln!(output, "export {}", String::from_utf8_lossy(name.bytes())).unwrap();
+        }
+        for r in metadata.used_bindings {
+            writeln!(
+                output,
+                "binding {} {} {} {}",
+                r.category.raw(),
+                r.space_index,
+                r.register_index,
+                r.register_count
+            )
+            .unwrap();
+        }
+        for t in metadata.cooperative_matrix_types {
+            writeln!(
+                output,
+                "matrix {} {} {} {} {}",
+                t.component_type, t.scope, t.row_count, t.column_count, t.usage
+            )
+            .unwrap();
+        }
+        for t in metadata.cooperative_matrix_combinations {
+            writeln!(
+                output,
+                "mul {} {} {} {} {} {} {} {} {}",
+                t.m,
+                t.n,
+                t.k,
+                t.component_type_a,
+                t.component_type_b,
+                t.component_type_c,
+                t.component_type_result,
+                u8::from(t.saturate),
+                t.scope
+            )
+            .unwrap();
+        }
+        for t in metadata.cooperative_vector_types {
+            writeln!(
+                output,
+                "vector {} {} {}",
+                t.component_type,
+                t.max_size,
+                u8::from(t.used_for_training_op)
+            )
+            .unwrap();
+        }
+        for t in metadata.cooperative_vector_combinations {
+            writeln!(
+                output,
+                "vecmul {} {} {} {} {} {} {}",
+                t.input_type,
+                t.input_interpretation,
+                t.input_packing_factor,
+                t.matrix_interpretation,
+                t.bias_interpretation,
+                t.result_type,
+                u8::from(t.transpose)
+            )
+            .unwrap();
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-metadata")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

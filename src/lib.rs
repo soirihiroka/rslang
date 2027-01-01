@@ -450,6 +450,9 @@ pub mod ir_lower_cpu_resource_types;
 #[path = "../source/slang/ir-passes/slang-ir-lower-append-consume-structured-buffer.rs"]
 pub mod ir_lower_append_consume_structured_buffer;
 
+#[path = "../source/slang/ir-passes/slang-ir-metadata.rs"]
+pub mod ir_metadata;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 
