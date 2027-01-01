@@ -102,6 +102,9 @@ pub mod emit_base;
 #[path = "../source/slang/emission/slang-emit-metal-prelude.rs"]
 pub mod emit_metal_prelude;
 
+#[path = "../source/slang/emission/slang-emit-source-writer.rs"]
+pub mod emit_source_writer;
+
 #[path = "../source/slang/emission/slang-emit-precedence.rs"]
 pub mod emit_precedence;
 

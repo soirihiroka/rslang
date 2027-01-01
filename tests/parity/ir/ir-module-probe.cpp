@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/emission/slang-emit-source-writer.h"
 #include "slang/ir-passes/slang-ir-restructure-scoping.h"
 #include "slang/ir-passes/slang-ir-restructure.h"
 #include "slang/ir-passes/slang-ir-cuda-immutable-load.h"
@@ -13925,6 +13926,178 @@ static int exerciseRegionScoping()
     return 0;
 }
 
+static int exerciseSourceWriter()
+{
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("dir\\a.slang"),
+        "0123456789\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto at = [&](int offset)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + offset); };
+    view->addLineDirective(at(27), String("remap.slang"), 47);
+    auto second =
+        sources.createSourceFileWithString(PathInfo::makeFromString("inc.slang"), "012345\n");
+    auto other = sources.createSourceView(second, nullptr, SourceLoc())->getRange().begin;
+    auto counted = [&](const char* path)
+    {
+        auto f = sources.createSourceFileWithString(
+            PathInfo::makeFromString(String(path, path + 6)),
+            "test");
+        return sources.createSourceView(f, nullptr, SourceLoc())->getRange().begin;
+    };
+    auto left = counted("same\0A");
+    auto right = counted("same\0B");
+    auto imported = sources.createSourceFileWithString(PathInfo::makeFromString("imported"), "x");
+    ComPtr<IBoxValue<SourceMap>> origin = new BoxValue<SourceMap>;
+    SourceMap::Entry row;
+    row.init();
+    row.sourceFileIndex = origin->getPtr()->getSourceFileIndex(toSlice("mapped.slang"));
+    row.sourceLine = 1234567890123455ll;
+    origin->getPtr()->addEntry(row);
+    imported->setSourceMap(origin.get(), SourceMapKind::Normal);
+    auto mappedLoc = sources.createSourceView(imported, nullptr, SourceLoc())->getRange().begin;
+    NamePool pool;
+    auto name = pool.getName(toSlice("name"));
+    auto print = [](String s)
+    {
+        std::cout << s.getLength() << " ";
+        std::cout.write(s.begin(), s.getLength());
+        std::cout << "\n";
+    };
+    for (int mode = 0; mode < 5; ++mode)
+        for (int mapped = 0; mapped <= 1; ++mapped)
+        {
+            ComPtr<IBoxValue<SourceMap>> boxed;
+            if (mapped)
+                boxed = new BoxValue<SourceMap>;
+            SourceWriter w(&sources, LineDirectiveMode(mode), boxed);
+            std::cout << "case " << int(w.getLineDirectiveMode()) << " " << mapped << "\n";
+            w.indent();
+            w.emit("\n\n");
+            w.emitRawText("raw\r\n");
+            w.advanceToSourceLocation(at(0));
+            w.emit("");
+            w.emitName(NameLoc(name, at(1)));
+            w.emitChar('\n');
+            w.indent();
+            w.emitName(StringSliceLoc(toSlice("word"), at(11)));
+            w.emit("\n\nx\n");
+            w.dedent();
+            w.advanceToSourceLocation(at(23));
+            w.emit("a");
+            w.advanceToSourceLocation(at(23));
+            w.emit("b\n");
+            w.advanceToSourceLocation(SourceLoc());
+            w.emit("c");
+            w.advanceToSourceLocation(at(0));
+            w.emit("\xc3\xa9");
+            w.advanceToSourceLocation(at(2));
+            w.emit("d");
+            w.advanceToSourceLocation(at(8));
+            w.emit("e");
+            w.advanceToSourceLocation(at(15));
+            w.emit("f");
+            w.advanceToSourceLocation(at(25));
+            w.emit("g");
+            w.advanceToSourceLocation(at(27));
+            w.emit("h");
+            w.emitName(name, other);
+            w.emitName(name);
+            w.emit((Name*)nullptr);
+            w.supressLineDirective();
+            w.advanceToSourceLocation(at(0));
+            w.emit("a\xf0\x9f\x98\x80");
+            w.advanceToSourceLocation(at(1));
+            w.emit("\r\n\n\r\n\x0e");
+            w.advanceToSourceLocation(at(2));
+            w.emitChar('r');
+            w.resumeLineDirective();
+            w.advanceToSourceLocation(at(0));
+            w.emit("z\n");
+            w.emitName(name, left);
+            w.emitName(name, right);
+            w.emitName(name, mappedLoc);
+            w.emitChar('\n');
+            w.dedent();
+            w.dedent();
+            const char raw[] = {'a', 0, 'b', '\n', 'c'};
+            w.emit(raw, raw + 5);
+            w.emitRawTextSpan(raw, raw + 5);
+            w.advanceToSourceLocation(other);
+            w.emit("end\n");
+            print(w.getContentAndClear());
+            w.advanceToSourceLocation(at(0));
+            w.emit("resume");
+            print(w.getContent());
+            w.clearContent();
+            print(w.getContent());
+            if (auto box = w.getSourceMap())
+            {
+                auto m = box->getPtr();
+                std::cout << "lines " << m->getGeneratedLineCount() << "\n";
+                for (Index i = 0; i < m->getGeneratedLineCount(); ++i)
+                    for (auto e : m->getEntriesForLine(i))
+                    {
+                        std::cout << i << " " << e.generatedColumn << " " << e.sourceFileIndex
+                                  << " " << e.sourceLine << " " << e.sourceColumn << " "
+                                  << e.nameIndex << " ";
+                        print(String(m->getSourceFileName(e.sourceFileIndex)));
+                    }
+            }
+        }
+    SourceWriter n(nullptr, LineDirectiveMode::None, nullptr);
+    n.emit(Int32(INT32_MIN));
+    n.emit(",");
+    n.emit(UInt32(UINT32_MAX));
+    n.emit(",");
+    n.emitInt64(INT64_MIN);
+    n.emit(",");
+    n.emitUInt64(UINT64_MAX);
+    n.emit("\n");
+    print(n.getContentAndClear());
+    uint64_t bits = 0x12349876ull;
+    auto number = [&](double v)
+    {
+        n.emit(v);
+        n.emitChar('\n');
+    };
+    for (double v :
+         {0.,
+          -0.,
+          1.,
+          -0.25,
+          0.1,
+          1.0e-4,
+          1.0e-5,
+          10000.,
+          65535.,
+          65536.,
+          1. / 65536,
+          1. / 131072,
+          1. / 262144})
+        for (uint64_t delta : {UINT64_MAX, uint64_t(0), uint64_t(1)})
+            number(std::bit_cast<double>(std::bit_cast<uint64_t>(v) + delta));
+    for (uint64_t v :
+         {0x7ff0000000000000ull,
+          0xfff0000000000000ull,
+          0x7ff8000000000001ull,
+          0xfff8000000000001ull,
+          0x0010000000000000ull,
+          0x7fefffffffffffffull,
+          0xffefffffffffffffull})
+        number(std::bit_cast<double>(v));
+    for (int j = 0; j < 4096; ++j)
+    {
+        bits = bits * 6364136223846793005ull + 1;
+        number(std::bit_cast<double>(bits));
+    }
+    auto values = n.getContent();
+    std::cout.write(values.begin(), values.getLength());
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -14057,6 +14230,8 @@ int main(int argc, char** argv)
         return exerciseRegionTree();
     if (argc == 2 && std::strcmp(argv[1], "ir-region-scoping") == 0)
         return exerciseRegionScoping();
+    if (argc == 2 && std::strcmp(argv[1], "source-writer") == 0)
+        return exerciseSourceWriter();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

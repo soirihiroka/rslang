@@ -20777,3 +20777,252 @@ fn native_and_rust_match_region_scoping() -> Result<(), crate::ir::IrDiagnosticE
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_source_writer() {
+    use crate::{
+        emit_source_writer::{LineDirectiveMode, NameLoc, SourceWriter, StringSliceLoc},
+        source_map::SourceMap,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"dir\\a.slang".to_vec()),
+        b"0123456789\n1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let range = view.read().unwrap().range();
+    let at = |offset| range.loc_at(offset).unwrap();
+    view.write()
+        .unwrap()
+        .add_line_directive(at(27), b"remap.slang", 47);
+    let second = sources
+        .create_source_file_with_string(PathInfo::from_string(b"inc.slang".to_vec()), b"012345\n");
+    let other = sources
+        .create_source_view(second, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let counted = |path: &[u8]| {
+        let f =
+            sources.create_source_file_with_string(PathInfo::from_string(path.to_vec()), b"test");
+        sources
+            .create_source_view(f, None, SourceLoc::default())
+            .read()
+            .unwrap()
+            .range()
+            .begin
+    };
+    let left = counted(b"same\0A");
+    let right = counted(b"same\0B");
+    let imported =
+        sources.create_source_file_with_string(PathInfo::from_string(b"imported".to_vec()), b"x");
+    let mut origin = SourceMap::default();
+    let index = origin.source_file_index(b"mapped.slang");
+    origin.add_entry(crate::source_map::Entry {
+        source_file_index: index as isize,
+        source_line: 1234567890123455i64 as isize,
+        ..Default::default()
+    });
+    imported.write().unwrap().set_source_map(
+        Some(std::sync::Arc::new(origin)),
+        crate::source_loc::SourceMapKind::Normal,
+    );
+    let mapped_loc = sources
+        .create_source_view(imported, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let name = NamePool::default().intern(b"name");
+    let mut output = Vec::new();
+    let print = |output: &mut Vec<u8>, text: &[u8]| {
+        write!(output, "{} ", text.len()).unwrap();
+        output.extend_from_slice(text);
+        output.push(b'\n');
+    };
+    for mode in [
+        LineDirectiveMode::Default,
+        LineDirectiveMode::None,
+        LineDirectiveMode::Standard,
+        LineDirectiveMode::Glsl,
+        LineDirectiveMode::SourceMap,
+    ] {
+        for mapped in 0..=1 {
+            let mut map = SourceMap::default();
+            let mut w = SourceWriter::new(Some(&sources), mode, (mapped == 1).then_some(&mut map));
+            writeln!(output, "case {} {mapped}", w.line_directive_mode() as u32).unwrap();
+            w.indent();
+            w.emit("\n\n");
+            w.emit_raw_text(c"raw\r\n");
+            w.advance_to_source_location(at(0));
+            w.emit("");
+            w.emit_name_at(NameLoc {
+                name: Some(&name),
+                loc: at(1),
+            });
+            w.emit_char(b'\n');
+            w.indent();
+            w.emit_slice_at(StringSliceLoc {
+                name: b"word",
+                loc: at(11),
+            });
+            w.emit("\n\nx\n");
+            w.dedent();
+            w.advance_to_source_location(at(23));
+            w.emit("a");
+            w.advance_to_source_location(at(23));
+            w.emit("b\n");
+            w.advance_to_source_location(SourceLoc::default());
+            w.emit("c");
+            w.advance_to_source_location(at(0));
+            w.emit("é");
+            w.advance_to_source_location(at(2));
+            w.emit("d");
+            w.advance_to_source_location(at(8));
+            w.emit("e");
+            w.advance_to_source_location(at(15));
+            w.emit("f");
+            w.advance_to_source_location(at(25));
+            w.emit("g");
+            w.advance_to_source_location(at(27));
+            w.emit("h");
+            w.emit_name_at(NameLoc {
+                name: Some(&name),
+                loc: other,
+            });
+            w.emit_name(Some(&name));
+            w.emit_name(None);
+            w.suppress_line_directive();
+            w.advance_to_source_location(at(0));
+            w.emit("a\u{1f600}");
+            w.advance_to_source_location(at(1));
+            w.emit("\r\n\n\r\n\x0e");
+            w.advance_to_source_location(at(2));
+            w.emit_char(b'r');
+            w.resume_line_directive();
+            w.advance_to_source_location(at(0));
+            w.emit("z\n");
+            w.emit_name_at(NameLoc {
+                name: Some(&name),
+                loc: left,
+            });
+            w.emit_name_at(NameLoc {
+                name: Some(&name),
+                loc: right,
+            });
+            w.emit_name_at(NameLoc {
+                name: Some(&name),
+                loc: mapped_loc,
+            });
+            w.emit_char(b'\n');
+            w.dedent();
+            w.dedent();
+            let raw = b"a\0b\nc";
+            w.emit(raw);
+            w.emit_raw_text_span(raw);
+            w.advance_to_source_location(other);
+            w.emit("end\n");
+            print(&mut output, &w.content_and_clear());
+            w.advance_to_source_location(at(0));
+            w.emit("resume");
+            print(&mut output, w.content());
+            w.clear_content();
+            print(&mut output, w.content());
+            if let Some(m) = w.source_map() {
+                writeln!(output, "lines {}", m.generated_line_count()).unwrap();
+                for i in 0..m.generated_line_count() {
+                    for e in m.entries_for_line(i) {
+                        write!(
+                            output,
+                            "{i} {} {} {} {} {} ",
+                            e.generated_column,
+                            e.source_file_index,
+                            e.source_line,
+                            e.source_column,
+                            e.name_index
+                        )
+                        .unwrap();
+                        print(
+                            &mut output,
+                            m.source_file_name(e.source_file_index as usize).unwrap(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut n = SourceWriter::new(None, LineDirectiveMode::None, None);
+    n.emit_int32(i32::MIN);
+    n.emit(",");
+    n.emit_uint32(u32::MAX);
+    n.emit(",");
+    n.emit_int64(i64::MIN);
+    n.emit(",");
+    n.emit_uint64(u64::MAX);
+    n.emit("\n");
+    print(&mut output, &n.content_and_clear());
+    let mut bits = 0x12349876u64;
+    let mut number = |v| {
+        n.emit_double(v);
+        n.emit_char(b'\n');
+    };
+    for v in [
+        0.0f64,
+        -0.,
+        1.,
+        -0.25,
+        0.1,
+        1.0e-4,
+        1.0e-5,
+        10000.,
+        65535.,
+        65536.,
+        1. / 65536.,
+        1. / 131072.,
+        1. / 262144.,
+    ] {
+        for delta in [u64::MAX, 0, 1] {
+            number(f64::from_bits(v.to_bits().wrapping_add(delta)));
+        }
+    }
+    for v in [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(0x7ff8000000000001),
+        f64::from_bits(0xfff8000000000001),
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::MIN,
+    ] {
+        number(v);
+    }
+    for _ in 0..4096 {
+        bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+        number(f64::from_bits(bits));
+    }
+    output.extend_from_slice(n.content());
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("source-writer")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut lines = native.stdout.split(|&c| c == b'\n');
+    for (i, actual) in output.split(|&c| c == b'\n').enumerate() {
+        let expected = lines.next().unwrap();
+        assert_eq!(
+            std::str::from_utf8(actual).unwrap(),
+            std::str::from_utf8(expected).unwrap(),
+            "writer line {i}"
+        );
+    }
+    assert_eq!(lines.next(), None);
+}
