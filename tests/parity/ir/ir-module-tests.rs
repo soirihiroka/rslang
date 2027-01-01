@@ -13997,3 +13997,260 @@ fn failed_outer_transaction_rewinds_cuda_type_cache() -> Result<(), crate::ir::I
     assert_eq!(b.module().require(retry.convert_original_to_lowered.unwrap())?.op(), IrOp::Func);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_global_values() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_legalize_global_values::{
+            GlobalInliningTarget, GlobalInstInliningContextGeneric,
+            inline_global_constants_for_legalization,
+        },
+        type_text_util::compile_target,
+    };
+    use std::io::Write as _;
+    struct InlineTarget;
+    impl GlobalInliningTarget for InlineTarget {
+        fn is_legal_global_inst_for_target(
+            &self,
+            m: &IrModule,
+            id: InstId,
+        ) -> Result<bool, IrError> {
+            Ok(!matches!(m.require(id)?.op(), IrOp::Add | IrOp::SPIRVAsm))
+        }
+        fn is_inlinable_global_inst_for_target(
+            &self,
+            m: &IrModule,
+            id: InstId,
+        ) -> Result<bool, IrError> {
+            Ok(m.require(id)?.op() == IrOp::SPIRVAsm)
+        }
+        fn should_be_inlined_for_target(&self, m: &IrModule, id: InstId) -> Result<bool, IrError> {
+            Ok(m.require(id)?.op() == IrOp::Mul)
+        }
+        fn get_outside_asm(&self, m: &IrModule, id: InstId) -> Result<InstId, IrError> {
+            if let Some(parent) = m.require(id)?.parent()
+                && m.require(parent)?.op() == IrOp::SPIRVAsm
+            {
+                return Ok(parent);
+            }
+            Ok(id)
+        }
+    }
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    {
+        let mut m = IrModule::new();
+        let ctx = GlobalInstInliningContextGeneric::new(InlineTarget);
+        for n in 0..IrOp::COUNT {
+            let id = m.allocate_inst(IrOp::from_raw(n as i32), 0)?;
+            write!(
+                output,
+                "{}",
+                u8::from(ctx.is_inlinable_global_inst(&m, id)?)
+            )
+            .unwrap();
+        }
+        writeln!(output).unwrap();
+    }
+    for mode in 0..15 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let args = [Some(one), Some(two)];
+        let mut constructor = None;
+        let mut retained = None;
+        let (ty, value) = if mode < 8 || mode == 14 {
+            let record = b.create_struct_type()?;
+            let x = b.create_struct_key()?;
+            let y = b.create_struct_key()?;
+            b.create_struct_field(Some(record), x, i)?;
+            b.create_struct_field(Some(record), y, i)?;
+            let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+            let ctor = b.create_func()?;
+            constructor = Some(ctor);
+            let sig = b.get_func_type(record, &[i, i], None)?;
+            b.set_full_type(ctor, sig)?;
+            let flag = b.get_bool_value(mode != 3 && mode != 14)?;
+            b.add_decoration(ctor, IrOp::ConstructorDecoration, &[Some(flag)])?;
+            b.set_insert_location(InsertLocation::AtEnd(ctor));
+            b.emit_block()?;
+            let first = b.emit_param(Some(i))?;
+            let second = b.emit_param(Some(i))?;
+            let var = b.emit_var(record, None)?;
+            let fy = b.emit_field_address_as(ptr, var, y)?;
+            b.emit_store(fy, first)?;
+            if mode == 4 {
+                b.emit_load(var)?;
+            }
+            if mode == 5 {
+                b.emit_debug_no_scope()?;
+            }
+            let fx = b.emit_field_address_as(ptr, var, if mode == 2 { y } else { x })?;
+            b.emit_store(fx, if mode == 1 { first } else { second })?;
+            let loaded = b.emit_load(var)?;
+            b.emit_return_value(Some(loaded))?;
+            if mode == 6 {
+                b.emit_block()?;
+                let loaded = b.emit_load(var)?;
+                b.emit_return_value(Some(loaded))?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let value = b.emit_call(Some(record), ctor, &args)?;
+            if mode == 7 || mode == 14 {
+                let ty = b.get_array_type_base(IrOp::ArrayType, record, Some(two), None)?;
+                (ty, b.emit_make_array(Some(ty), &[Some(value); 2])?)
+            } else {
+                (record, value)
+            }
+        } else if mode < 10 {
+            let half = b.get_type(IrOp::HalfType, &[])?;
+            let record = b.create_struct_type()?;
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(record), key, half)?;
+            let item = b.get_float_value(half, 1.5)?;
+            (record, b.emit_make_struct(Some(record), &[Some(item)])?)
+        } else if mode < 12 {
+            let ty = b.get_vector_type(i, 2)?;
+            let v = b.emit_make_vector(Some(ty), &args)?;
+            let splat = b.emit_make_vector_from_scalar(ty, two)?;
+            let value = b.emit_add(ty, v, splat)?;
+            b.add_name_hint_decoration(value, b"sum")?;
+            (ty, value)
+        } else if mode == 12 {
+            let sampler = b.get_type(IrOp::SamplerStateType, &[])?;
+            let record = b.create_struct_type()?;
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(record), key, sampler)?;
+            let param = b.create_global_param(Some(sampler))?;
+            let aggregate = b.emit_make_struct(Some(record), &[Some(param)])?;
+            let value = b.emit_make_struct(Some(record), &[Some(param)])?;
+            b.add_name_hint_decoration(aggregate, b"unused")?;
+            (record, value)
+        } else {
+            let shared = b.emit_add(i, one, two)?;
+            let legal = b.emit_sub(i, two, one)?;
+            retained = Some(legal);
+            let product = b.emit_mul(i, shared, legal)?;
+            let assembly = b.emit_spirv_asm(Some(i))?;
+            b.set_insert_location(InsertLocation::AtEnd(assembly));
+            let opcode = b.emit_spirv_asm_operand_literal(one)?;
+            b.emit_spirv_asm_inst(opcode, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            (i, b.emit_sub(i, product, assembly)?)
+        };
+        let f = b.create_func()?;
+        let sig = b.get_func_type(ty, &[], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        if mode == 0 {
+            b.emit_call(Some(ty), constructor.unwrap(), &args)?;
+        }
+        if mode == 13 {
+            b.emit_add(i, value, value)?;
+            b.emit_sub(i, retained.unwrap(), one)?;
+            let location = b.insert_location();
+            let assembly = b.emit_spirv_asm(Some(i))?;
+            b.set_insert_location(InsertLocation::AtEnd(assembly));
+            b.emit_spirv_asm_operand_inst(value)?;
+            b.set_insert_location(location);
+        }
+        b.emit_return_value(Some(value))?;
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let global = b.create_global_var(ty, None)?;
+        b.set_insert_location(InsertLocation::AtEnd(global));
+        b.emit_block()?;
+        b.emit_return_value(Some(value))?;
+        if mode == 13 {
+            GlobalInstInliningContextGeneric::new(InlineTarget)
+                .inline_global_values_and_remove_if_unused(&mut m)?;
+        } else {
+            let target = if matches!(mode, 9 | 11) {
+                compile_target::CUDA_SOURCE
+            } else {
+                compile_target::HLSL
+            };
+            inline_global_constants_for_legalization(&mut m, target)?;
+        }
+        writeln!(output, "{mode}").unwrap();
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-globals")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn global_inlining_restores_decisions_after_failure() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_clone::IrCloneEnv,
+        ir_legalize_global_values::{GlobalInliningTarget, GlobalInstInliningContextGeneric},
+    };
+    struct Reject(InstId);
+    impl GlobalInliningTarget for Reject {
+        fn is_legal_global_inst_for_target(&self, _: &IrModule, id: InstId) -> Result<bool, IrError> {
+            if id == self.0 {
+                return Err(IrError::InvalidPayload);
+            }
+            Ok(false)
+        }
+        fn is_inlinable_global_inst_for_target(&self, _: &IrModule, _: InstId) -> Result<bool, IrError> {
+            Ok(false)
+        }
+        fn should_be_inlined_for_target(&self, _: &IrModule, _: InstId) -> Result<bool, IrError> {
+            Ok(false)
+        }
+        fn get_outside_asm(&self, _: &IrModule, id: InstId) -> Result<InstId, IrError> {
+            Ok(id)
+        }
+    }
+
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let ty = b.get_type(IrOp::IntType, &[])?;
+    let one = b.get_default_int_value(1)?;
+    let a = b.emit_add(ty, one, one)?;
+    let z = b.emit_sub(ty, one, one)?;
+    let f = b.create_func()?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    let block = b.emit_block()?;
+    let sum = b.emit_add(ty, a, z)?;
+    let ret = b.emit_return_value(Some(sum))?;
+    let mut context = GlobalInstInliningContextGeneric::new(Reject(z));
+    context.should_inline.insert(one, false);
+    let before = context.should_inline.clone();
+    assert_eq!(
+        context.inline_global_values_and_remove_if_unused(&mut m),
+        Err(IrError::InvalidPayload)
+    );
+    assert_eq!(context.should_inline, before);
+    assert!(m.children(block)?.eq([sum, ret]));
+    assert_eq!(m.require(sum)?.operand(0), Some(a));
+    let mut env = IrCloneEnv::default();
+    env.set_replacement(a, None);
+    context.should_inline.insert(a, true);
+    let mut b = IrBuilder::new(&mut m);
+    assert_eq!(context.inline_inst(&mut b, &mut env, a)?, None);
+    Ok(())
+}

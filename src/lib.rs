@@ -306,6 +306,9 @@ pub mod ir_any_value_inference;
 #[path = "../source/slang/ir-passes/slang-ir-lower-cuda-builtin-types.rs"]
 pub mod ir_lower_cuda_builtin_types;
 
+#[path = "../source/slang/ir-passes/slang-ir-legalize-global-values.rs"]
+pub mod ir_legalize_global_values;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

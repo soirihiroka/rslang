@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-legalize-global-values.h"
 #include "slang/ir-passes/slang-ir-lower-cuda-builtin-types.h"
 #include "slang/ir-passes/slang-ir-any-value-inference.h"
 #include "slang/ir-passes/slang-ir-lower-tuple-types.h"
@@ -8756,6 +8757,170 @@ static int exerciseCudaStorage()
     return 0;
 }
 
+static int exerciseGlobalValues()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    struct InlineTarget : GlobalInstInliningContextGeneric
+    {
+        bool isLegalGlobalInstForTarget(IRInst* inst) override
+        {
+            return inst->getOp() != kIROp_Add && inst->getOp() != kIROp_SPIRVAsm;
+        }
+        bool isInlinableGlobalInstForTarget(IRInst* inst) override
+        {
+            return inst->getOp() == kIROp_SPIRVAsm;
+        }
+        bool shouldBeInlinedForTarget(IRInst* user) override { return user->getOp() == kIROp_Mul; }
+        IRInst* getOutsideASM(IRInst* inst) override
+        {
+            auto parent = inst->getParent();
+            return as<IRSPIRVAsm>(parent) ? parent : inst;
+        }
+    };
+    {
+        auto m = IRModule::create(session);
+        InlineTarget ctx;
+        for (int n = 0; n < kIROpCount; ++n)
+            std::cout << ctx.isInlinableGlobalInst(m->_allocateInst(IROp(n), 0));
+        std::cout << '\n';
+    }
+    for (int mode = 0; mode < 15; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        IRType* ty = i;
+        IRInst* value = nullptr;
+        IRFunc* ctor = nullptr;
+        IRInst* retained = nullptr;
+        IRInst* args[] = {one, two};
+        if (mode < 8 || mode == 14)
+        {
+            auto record = b.createStructType();
+            ty = record;
+            auto x = b.createStructKey();
+            auto y = b.createStructKey();
+            b.createStructField(record, x, i);
+            b.createStructField(record, y, i);
+            auto ptr = b.getPtrType(i);
+            ctor = b.createFunc();
+            IRType* params[] = {i, i};
+            ctor->setFullType(b.getFuncType(2, params, record));
+            b.addDecoration(ctor, kIROp_ConstructorDecoration, b.getBoolValue(mode != 3 && mode != 14));
+            b.setInsertInto(ctor);
+            b.emitBlock();
+            auto first = b.emitParam(i);
+            auto second = b.emitParam(i);
+            auto var = b.emitVar(record);
+            auto fy = b.emitFieldAddress(ptr, var, y);
+            b.emitStore(fy, first);
+            if (mode == 4)
+                b.emitLoad(var);
+            if (mode == 5)
+                b.emitDebugNoScope();
+            auto fx = b.emitFieldAddress(ptr, var, mode == 2 ? y : x);
+            b.emitStore(fx, mode == 1 ? first : second);
+            b.emitReturn(b.emitLoad(var));
+            if (mode == 6)
+            {
+                b.emitBlock();
+                b.emitReturn(b.emitLoad(var));
+            }
+            b.setInsertInto(m->getModuleInst());
+            value = b.emitCallInst(record, ctor, 2, args);
+            if (mode == 7 || mode == 14)
+            {
+                IRInst* dims[] = {record, two};
+                ty = b.getType(kIROp_ArrayType, 2, dims);
+                IRInst* items[] = {value, value};
+                value = b.emitMakeArray(ty, 2, items);
+            }
+        }
+        else if (mode < 10)
+        {
+            auto half = b.getType(kIROp_HalfType);
+            auto record = b.createStructType();
+            b.createStructField(record, b.createStructKey(), half);
+            IRInst* item = b.getFloatValue(half, 1.5);
+            value = b.emitMakeStruct(record, 1, &item);
+            ty = record;
+        }
+        else if (mode < 12)
+        {
+            ty = b.getVectorType(i, 2);
+            auto v = b.emitMakeVector(ty, 2, args);
+            auto splat = b.emitMakeVectorFromScalar(ty, two);
+            value = b.emitAdd(ty, v, splat);
+            b.addNameHintDecoration(value, toSlice("sum"));
+        }
+        else if (mode == 12)
+        {
+            auto sampler = b.getType(kIROp_SamplerStateType);
+            auto record = b.createStructType();
+            b.createStructField(record, b.createStructKey(), sampler);
+            IRInst* param = b.createGlobalParam(sampler);
+            auto aggregate = b.emitMakeStruct(record, 1, &param);
+            value = b.emitMakeStruct(record, 1, &param);
+            b.addNameHintDecoration(aggregate, toSlice("unused"));
+            ty = record;
+        }
+        else
+        {
+            auto shared = b.emitAdd(i, one, two);
+            auto legal = b.emitSub(i, two, one);
+            retained = legal;
+            value = b.emitMul(i, shared, legal);
+            auto assembly = b.emitSPIRVAsm(i);
+            b.setInsertInto(assembly);
+            auto opcode = b.emitSPIRVAsmOperandLiteral(one);
+            b.emitSPIRVAsmInst(opcode, {});
+            b.setInsertInto(m->getModuleInst());
+            value = b.emitSub(i, value, assembly);
+        }
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, ty));
+        b.setInsertInto(f);
+        b.emitBlock();
+        if (mode == 0)
+            b.emitCallInst(ty, ctor, 2, args);
+        if (mode == 13)
+        {
+            b.emitAdd(i, value, value);
+            b.emitSub(i, retained, one);
+            auto assembly = b.emitSPIRVAsm(i);
+            b.setInsertInto(assembly);
+            b.emitSPIRVAsmOperandInst(value);
+            b.setInsertInto(assembly->getParent());
+        }
+        b.emitReturn(value);
+        b.setInsertInto(m->getModuleInst());
+        auto global = b.createGlobalVar(ty);
+        b.setInsertInto(global);
+        b.emitBlock();
+        b.emitReturn(value);
+        if (mode == 13)
+        {
+            InlineTarget ctx;
+            ctx.inlineGlobalValuesAndRemoveIfUnused(m);
+        }
+        else
+        {
+            auto target =
+                (mode == 9 || mode == 11) ? CodeGenTarget::CUDASource : CodeGenTarget::HLSL;
+            inlineGlobalConstantsForLegalization(m, target);
+        }
+        std::cout << mode << '\n';
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -8834,6 +8999,8 @@ int main(int argc, char** argv)
         return exerciseAnyValue();
     if (argc == 2 && std::strcmp(argv[1], "ir-cuda-storage") == 0)
         return exerciseCudaStorage();
+    if (argc == 2 && std::strcmp(argv[1], "ir-globals") == 0)
+        return exerciseGlobalValues();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
