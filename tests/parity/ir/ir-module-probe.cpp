@@ -16994,8 +16994,10 @@ static int exerciseByteAddress()
             b.emitBlock();
             auto param = b.emitParam(formal);
             IRInst* buf = global;
-            if (mode == 35 || mode == 36 || mode == 52 || mode == 53)
+            if (mode == 35 || mode == 36 || mode == 52)
                 buf = b.emitElementExtract(buf, b.getIntValue(1));
+            if (mode == 53)
+                buf = b.emitElementExtract(raw, buf, b.getIntValue(1));
             if (mode == 36 || mode == 52)
                 buf = b.emitElementExtract(buf, b.getIntValue(1));
             if (mode == 37)

@@ -24720,9 +24720,13 @@ fn native_and_rust_match_byte_address_legalization() -> Result<(), crate::ir::Ir
             b.emit_block()?;
             let param = b.emit_param(Some(formal))?;
             let mut buf = global;
-            if matches!(mode, 35 | 36 | 52 | 53) {
+            if matches!(mode, 35 | 36 | 52) {
                 let one = b.get_default_int_value(1)?;
                 buf = b.emit_element_extract(buf, one)?;
+            }
+            if mode == 53 {
+                let one = b.get_default_int_value(1)?;
+                buf = b.emit_element_extract_as(Some(raw), buf, one)?;
             }
             if matches!(mode, 36 | 52) {
                 let one = b.get_default_int_value(1)?;
