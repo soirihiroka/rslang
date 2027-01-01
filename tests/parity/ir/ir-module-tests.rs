@@ -22614,3 +22614,193 @@ fn native_and_rust_match_lower_out_parameters() -> Result<(), crate::ir::IrError
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_cooperation_fusion() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_fuse_satcoop::fuse_calls_to_saturated_cooperation,
+        ir_util::KnownBuiltinDeclName as Builtin,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for mode in 0..24 {
+        writeln!(output, "case {mode}").unwrap();
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let kind = b.get_type(IrOp::TypeKind, &[])?;
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let mask = b.get_vector_type(u, 4)?;
+        let binary = b.get_func_type(i, &[i, i], None)?;
+        let unary = b.get_func_type(mask, &[i], None)?;
+        let declare = |b: &mut IrBuilder<'_>, sig, name: &[u8]| -> Result<_, IrError> {
+            let f = b.create_func()?;
+            b.set_full_type(f, sig)?;
+            b.add_name_hint_decoration(f, name)?;
+            Ok(f)
+        };
+        let fast = declare(&mut b, binary, b"fast")?;
+        let slow = declare(&mut b, binary, b"slow")?;
+        let wave = declare(&mut b, unary, b"wave")?;
+        let lane = declare(&mut b, binary, b"lane")?;
+        let wave2 = declare(&mut b, unary, b"wave2")?;
+        let lane2 = declare(&mut b, binary, b"lane2")?;
+        let signature = [binary, binary, unary, binary, i, i];
+        let sig = b.get_func_type(i, &signature, None)?;
+        let mut generic = |name, body| -> Result<_, IrError> {
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let g = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(g));
+            let entry = b.emit_block()?;
+            let n = if (20..=22).contains(&mode) { 4 } else { 3 };
+            for _ in 0..n {
+                b.emit_param(Some(kind))?;
+            }
+            let inner = b.create_func()?;
+            b.set_full_type(inner, sig)?;
+            b.add_known_builtin_decoration(inner, name)?;
+            if let Some(body) = body {
+                b.set_insert_location(InsertLocation::AtEnd(inner));
+                b.emit_block()?;
+                let mut args = Vec::new();
+                for ty in signature {
+                    args.push(Some(b.emit_param(Some(ty))?));
+                }
+                let call = b.emit_call(Some(i), body, &args)?;
+                b.emit_return_value(Some(call))?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            b.emit_return_value(Some(inner))?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            b.emit_specialize(Some(kind), g, &[Some(i); 4][..n])
+        };
+        let base = generic(
+            if mode == 16 {
+                Builtin::DispatchMesh
+            } else {
+                Builtin::saturated_cooperation_using
+            },
+            None,
+        )?;
+        let op = if mode == 17 || mode == 18 {
+            generic(Builtin::saturated_cooperation, Some(base))?
+        } else {
+            base
+        };
+        let other = if mode == 23 {
+            let binary = b.get_func_type(u, &[u, u], None)?;
+            let fast = declare(&mut b, binary, b"unsignedFast")?;
+            let slow = declare(&mut b, binary, b"unsignedSlow")?;
+            let wave_sig = b.get_func_type(mask, &[u], None)?;
+            let wave = declare(&mut b, wave_sig, b"unsignedWave")?;
+            let lane_sig = b.get_func_type(u, &[u, i], None)?;
+            let lane = declare(&mut b, lane_sig, b"unsignedLane")?;
+            let x = b.get_int_value(u, 17)?;
+            let y = b.get_int_value(u, 23)?;
+            let g = b.module().require(base)?.required_operand(0)?;
+            let spec = b.emit_specialize(Some(kind), g, &[Some(u); 3])?;
+            Some((spec, [fast, slow, wave, lane, x, y].map(Some)))
+        } else {
+            None
+        };
+        let caller = declare(&mut b, binary, b"caller")?;
+        b.set_insert_location(InsertLocation::AtEnd(caller));
+        b.emit_block()?;
+        let a = b.emit_param(Some(i))?;
+        let d = b.emit_param(Some(i))?;
+        let apply = |b: &mut IrBuilder<'_>, callee, x, y, alt: bool| {
+            let args = [
+                if alt { slow } else { fast },
+                if alt { fast } else { slow },
+                if alt && mode == 4 { wave2 } else { wave },
+                if alt && mode == 5 { lane2 } else { lane },
+                x,
+                y,
+            ];
+            b.emit_call(Some(i), callee, &args.map(Some))
+        };
+        let first = apply(&mut b, op, a, d, false)?;
+        let mut x = if mode == 1 || mode == 3 { d } else { a };
+        let mut y = if mode == 2 || mode == 3 { a } else { d };
+        let mut extra = None;
+        if mode == 6 || mode == 20 {
+            x = first;
+        }
+        if mode == 7 {
+            y = b.emit_add(i, first, a)?;
+        }
+        if mode == 8 || mode == 21 {
+            let tmp = b.emit_add(i, first, d)?;
+            y = b.emit_add(i, tmp, a)?;
+        }
+        if (9..=11).contains(&mode) {
+            x = b.emit_add(i, a, d)?;
+        }
+        if mode == 10 || mode == 11 {
+            y = b.emit_add(i, x, d)?;
+        }
+        if mode == 11 || mode == 12 {
+            extra = Some(b.emit_add(i, first, d)?);
+        }
+        if mode == 13 || mode == 22 {
+            let var = b.emit_var(i, None)?;
+            b.emit_store(var, d)?;
+        }
+        if mode == 14 {
+            extra = Some(b.emit_call(Some(i), fast, &[Some(a), Some(d)])?);
+        }
+        let second = if let Some((spec, args)) = other {
+            let value = b.emit_call(Some(u), spec, &args)?;
+            b.emit_inst(IrOp::IntCast, Some(i), &[Some(value)])?
+        } else if mode == 15 {
+            d
+        } else {
+            apply(&mut b, if mode == 18 { base } else { op }, x, y, true)?
+        };
+        let third = if mode == 19 {
+            Some(apply(&mut b, op, d, a, false)?)
+        } else {
+            None
+        };
+        let mut result = b.emit_add(i, first, second)?;
+        if let Some(extra) = extra {
+            result = b.emit_add(i, result, extra)?;
+        }
+        if let Some(third) = third {
+            result = b.emit_add(i, result, third)?;
+        }
+        b.emit_return_value(Some(result))?;
+        fuse_calls_to_saturated_cooperation(&mut m)
+            .unwrap_or_else(|err| panic!("mode {mode} {err:?}"));
+        for inst in m.children(root)? {
+            if m.require(inst)?.op() == IrOp::Func {
+                show_function(&m, inst, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-cooperation")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

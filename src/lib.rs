@@ -420,6 +420,9 @@ pub mod ir_specialize_resources;
 #[path = "../source/slang/ir-passes/slang-ir-lower-out-parameters.rs"]
 pub mod ir_lower_out_parameters;
 
+#[path = "../source/slang/ir-passes/slang-ir-fuse-satcoop.rs"]
+pub mod ir_fuse_satcoop;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

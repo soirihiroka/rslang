@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-fuse-satcoop.h"
 #include "slang/ir-passes/slang-ir-lower-out-parameters.h"
 #include "slang/ir-passes/slang-ir-specialize-resources.h"
 #include "slang/ir-passes/slang-ir-inline.h"
@@ -15260,6 +15261,152 @@ static int exerciseOutParameters()
     return 0;
 }
 
+static int exerciseCooperation()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 24; mode++)
+    {
+        std::cout << "case " << mode << "\n" << std::flush;
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        auto root = m->getModuleInst();
+        b.setInsertInto(root);
+        IRType* i = b.getIntType();
+        auto kind = b.getTypeKind();
+        auto mask = b.getVectorType(b.getUIntType(), 4);
+        IRType* pair[] = {i, i};
+        auto binary = b.getFuncType(2, pair, i);
+        auto unary = b.getFuncType(1, &i, mask);
+        auto declare = [&](IRType* sig, const char* name)
+        {
+            auto f = b.createFunc();
+            f->setFullType(sig);
+            b.addNameHintDecoration(f, UnownedStringSlice(name));
+            return f;
+        };
+        auto fast = declare(binary, "fast");
+        auto slow = declare(binary, "slow");
+        auto wave = declare(unary, "wave");
+        auto lane = declare(binary, "lane");
+        auto wave2 = declare(unary, "wave2");
+        auto lane2 = declare(binary, "lane2");
+        IRType* signature[] = {binary, binary, unary, binary, i, i};
+        auto sig = b.getFuncType(6, signature, i);
+        auto makeGeneric = [&](KnownBuiltinDeclName name, IRInst* body) -> IRInst*
+        {
+            b.setInsertInto(root);
+            auto gen = b.emitGeneric();
+            b.setInsertInto(gen);
+            auto entry = b.emitBlock();
+            for (int n = 0; n < (mode >= 20 && mode <= 22 ? 4 : 3); n++)
+                b.emitParam(kind);
+            auto inner = b.createFunc();
+            inner->setFullType(sig);
+            b.addKnownBuiltinDecoration(inner, name);
+            if (body)
+            {
+                b.setInsertInto(inner);
+                b.emitBlock();
+                IRInst* args[6];
+                for (int n = 0; n < 6; n++)
+                    args[n] = b.emitParam(signature[n]);
+                b.emitReturn(b.emitCallInst(i, body, 6, args));
+            }
+            b.setInsertInto(entry);
+            b.emitReturn(inner);
+            b.setInsertInto(root);
+            IRInst* types[] = {i, i, i, i};
+            return b.emitSpecializeInst(kind, gen, mode >= 20 && mode <= 22 ? 4 : 3, types);
+        };
+        auto base = makeGeneric(
+            mode == 16 ? KnownBuiltinDeclName::DispatchMesh
+                       : KnownBuiltinDeclName::saturated_cooperation_using,
+            nullptr);
+        auto op = mode == 17 || mode == 18
+                      ? makeGeneric(KnownBuiltinDeclName::saturated_cooperation, base)
+                      : base;
+        IRInst* other = nullptr;
+        IRInst* otherArgs[6] = {};
+        IRType* u = b.getUIntType();
+        if (mode == 23)
+        {
+            IRType* us[] = {u, u};
+            auto opType = b.getFuncType(2, us, u);
+            IRType* ui[] = {u, i};
+            otherArgs[0] = declare(opType, "unsignedFast");
+            otherArgs[1] = declare(opType, "unsignedSlow");
+            otherArgs[2] = declare(b.getFuncType(1, &u, mask), "unsignedWave");
+            otherArgs[3] = declare(b.getFuncType(2, ui, u), "unsignedLane");
+            otherArgs[4] = b.getIntValue(u, 17);
+            otherArgs[5] = b.getIntValue(u, 23);
+            IRInst* ts[] = {u, u, u};
+            other = b.emitSpecializeInst(kind, base->getOperand(0), 3, ts);
+        }
+        auto caller = declare(binary, "caller");
+        b.setInsertInto(caller);
+        b.emitBlock();
+        auto a = b.emitParam(i);
+        auto d = b.emitParam(i);
+        auto apply = [&](IRInst* callee, IRInst* x, IRInst* y, bool alt)
+        {
+            IRInst* args[] = {
+                alt ? slow : fast,
+                alt ? fast : slow,
+                alt && mode == 4 ? wave2 : wave,
+                alt && mode == 5 ? lane2 : lane,
+                x,
+                y};
+            return b.emitCallInst(i, callee, 6, args);
+        };
+        IRInst* first = apply(op, a, d, false);
+        IRInst* x = mode == 1 || mode == 3 ? d : a;
+        IRInst* y = mode == 2 || mode == 3 ? a : d;
+        IRInst* extra = nullptr;
+        if (mode == 6 || mode == 20)
+            x = first;
+        if (mode == 7)
+            y = b.emitAdd(i, first, a);
+        if (mode == 8 || mode == 21)
+            y = b.emitAdd(i, b.emitAdd(i, first, d), a);
+        if (mode == 9 || mode == 10 || mode == 11)
+            x = b.emitAdd(i, a, d);
+        if (mode == 10 || mode == 11)
+            y = b.emitAdd(i, x, d);
+        if (mode == 11 || mode == 12)
+            extra = b.emitAdd(i, first, d);
+        if (mode == 13 || mode == 22)
+        {
+            auto var = b.emitVar(i);
+            b.emitStore(var, d);
+        }
+        if (mode == 14)
+            extra = b.emitCallInst(i, fast, {a, d});
+        IRInst* second = nullptr;
+        if (other)
+        {
+            IRInst* value = b.emitCallInst(u, other, 6, otherArgs);
+            second = b.emitIntrinsicInst(i, kIROp_IntCast, 1, &value);
+        }
+        else
+            second = mode == 15 ? d : apply(mode == 18 ? base : op, x, y, true);
+        IRInst* third = mode == 19 ? apply(op, d, a, false) : nullptr;
+        auto result = b.emitAdd(i, first, second);
+        if (extra)
+            result = b.emitAdd(i, result, extra);
+        if (third)
+            result = b.emitAdd(i, result, third);
+        b.emitReturn(result);
+        fuseCallsToSaturatedCooperation(m);
+        for (auto inst : m->getGlobalInsts())
+            if (as<IRFunc>(inst))
+                showFunction(inst, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -15406,6 +15553,8 @@ int main(int argc, char** argv)
         return exerciseResourceUsage();
     if (argc == 2 && std::strcmp(argv[1], "ir-lower-out") == 0)
         return exerciseOutParameters();
+    if (argc == 2 && std::strcmp(argv[1], "ir-cooperation") == 0)
+        return exerciseCooperation();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
