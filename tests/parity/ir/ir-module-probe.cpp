@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-cuda-immutable-load.h"
 #include "slang/ir-passes/slang-ir-simplify-for-emit.h"
 #include "slang/ir-passes/slang-ir-float-non-uniform-resource-index.h"
 #include "slang/ir-passes/slang-ir-liveness.h"
@@ -13388,6 +13389,169 @@ static int exerciseSimplifyForEmit()
     return 0;
 }
 
+static int exerciseCudaLoads()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest request(linkage, CodeGenTarget::CUDASource);
+    TargetProgram target(program, &request);
+    for (int mode = 0; mode < 56; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        IRType* i = b.getIntType();
+        auto two = b.getIntValue(2);
+        auto three = b.getIntValue(3);
+        auto four = b.getIntValue(4);
+        auto sampler = b.getType(kIROp_SamplerStateType);
+        IROp scalar[] = {
+            kIROp_FloatType,
+            kIROp_HalfType,
+            kIROp_DoubleType,
+            kIROp_Int8Type,
+            kIROp_Int16Type,
+            kIROp_IntType,
+            kIROp_Int64Type,
+            kIROp_IntPtrType,
+            kIROp_UInt8Type,
+            kIROp_UInt16Type,
+            kIROp_UIntType,
+            kIROp_UInt64Type,
+            kIROp_UIntPtrType,
+            kIROp_BoolType,
+            kIROp_CharType};
+        IRType* ty = mode < 15 ? b.getType(scalar[mode]) : i;
+        if (mode == 15)
+            ty = b.getVectorType(i, 1);
+        if (mode == 16)
+            ty = b.getVectorType(b.getType(kIROp_DoubleType), 2);
+        if (mode == 17 || mode == 38 || mode == 41 || mode == 48)
+            ty = b.getVectorType(i, 3);
+        if (mode == 18)
+            ty = b.getVectorType(i, 4);
+        if (mode == 19)
+            ty = b.getVectorType(b.getType(kIROp_HalfType), 4);
+        if (mode == 20 || mode == 21)
+        {
+            IRInst* dims[] = {i, two, three, b.getIntValue(mode == 20 ? 1 : 2)};
+            ty = b.getType(kIROp_MatrixType, 4, dims);
+        }
+        if (mode == 22)
+            ty = b.getPtrType(i, AddressSpace::UserPointer);
+        if (mode == 23)
+            ty = b.getArrayType(i, two);
+        if (mode == 24 || mode == 26 || mode == 43 || mode == 44)
+        {
+            auto record = b.createStructType();
+            b.createStructField(record, b.createStructKey(), i);
+            IRType* child = mode == 26 ? sampler : static_cast<IRType*>(b.getVectorType(i, 3));
+            b.createStructField(record, b.createStructKey(), child);
+            ty = record;
+        }
+        if (mode == 25 || mode == 39 || mode == 42)
+            ty = sampler;
+        if (mode == 27)
+            ty = b.getArrayType(sampler, two);
+        if (mode >= 28 && mode <= 36)
+            ty = b.getArrayType(i, mode == 33 ? three : four);
+        if (mode == 49 || mode == 50)
+        {
+            auto record = b.createStructType();
+            b.createStructField(record, b.createStructKey(), b.getVectorType(i, 3));
+            b.createStructField(
+                record,
+                mode == 49 ? nullptr : b.createStructKey(),
+                mode == 50 ? nullptr : i);
+            ty = record;
+        }
+        if (mode == 51)
+        {
+            IRInst* raw[] = {nullptr, two};
+            ty = b.getType(kIROp_ArrayType, 2, raw);
+        }
+        bool aligned = mode >= 28 && mode <= 36;
+        auto access =
+            mode == 46 ? AccessQualifier::Read
+            : mode == 45 || mode == 47 || mode == 55 || (aligned && mode != 29 && mode != 35)
+                ? AccessQualifier::ReadWrite
+                : AccessQualifier::Immutable;
+        auto space = mode == 34   ? AddressSpace::Generic
+                     : mode == 47 ? AddressSpace::Input
+                                  : AddressSpace::UserPointer;
+        auto ptr = b.getPtrType(ty, access, space, b.getDefaultBufferLayoutType());
+        IRInst* source = b.createGlobalParam(ptr);
+        if (mode >= 40 && mode <= 42)
+            source = b.createGlobalParam(b.getType(kIROp_HLSLStructuredBufferType, ty));
+        if (mode == 43 || mode == 44)
+            source = b.createGlobalParam(
+                b.getType(mode == 43 ? kIROp_ConstantBufferType : kIROp_ParameterBlockType, ty));
+        IRStructKey* key = nullptr;
+        if (mode == 52 || mode == 53)
+        {
+            auto record = b.createStructType();
+            key = b.createStructKey();
+            b.createStructField(record, key, mode == 52 ? i : static_cast<IRType*>(ptr));
+            source = b.createGlobalParam(b.getType(kIROp_ConstantBufferType, record));
+        }
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, ty));
+        b.setInsertInto(f);
+        b.emitBlock();
+        if (mode == 52 || mode == 53)
+        {
+            auto field = b.emitFieldAddress(
+                b.getPtrType(mode == 52 ? i : static_cast<IRType*>(ptr)),
+                source,
+                key);
+            source = mode == 52 ? b.emitBitCast(ptr, field) : b.emitLoad(ptr, field);
+        }
+        IRInst* value = nullptr;
+        if (mode == 54)
+            value = b.emitLoad(nullptr, source);
+        else if (mode == 55)
+        {
+            b.emitStore(source, b.emitLoad(nullptr, source));
+            value = b.emitLoad(ty, source);
+        }
+        else if (aligned)
+        {
+            auto align = b.getIntValue(mode == 31 ? 4 : mode == 32 ? 32 : 16);
+            if (mode == 30 || mode == 36)
+                b.emitStore(source, b.getPoison(ty), align);
+            if (mode == 35 || mode == 36)
+                b.emitLoad(ty, source, align);
+            if (mode == 36)
+                b.emitLoad(ty, source, b.getIntValue(8));
+            value = b.emitLoad(ty, source, align);
+        }
+        else if (mode >= 37 && mode <= 39)
+            value = b.emitIntrinsicInst(ty, kIROp_CUDALDG, 1, &source);
+        else if (mode >= 40 && mode <= 42)
+        {
+            IRInst* args[] = {source, two};
+            value = b.emitIntrinsicInst(ty, kIROp_StructuredBufferLoad, 2, args);
+        }
+        else
+        {
+            if (mode == 48)
+                b.emitLoad(ty, source);
+            value = b.emitLoad(ty, source);
+        }
+        b.emitReturn(value);
+        lowerImmutableOrAlignedBufferLoadForCUDA(m, &target);
+        std::cout << "case " << mode << "\n";
+        for (auto inst : m->getGlobalInsts())
+            if (as<IRFunc>(inst) || as<IRStructType>(inst))
+                showFunction(inst, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -13514,6 +13678,8 @@ int main(int argc, char** argv)
         return exerciseNonUniformIndex();
     if (argc == 2 && std::strcmp(argv[1], "ir-simplify-for-emit") == 0)
         return exerciseSimplifyForEmit();
+    if (argc == 2 && std::strcmp(argv[1], "ir-cuda-loads") == 0)
+        return exerciseCudaLoads();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

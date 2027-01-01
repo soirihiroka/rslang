@@ -390,6 +390,9 @@ pub mod ir_float_non_uniform_resource_index;
 #[path = "../source/slang/ir-passes/slang-ir-simplify-for-emit.rs"]
 pub mod ir_simplify_for_emit;
 
+#[path = "../source/slang/ir-passes/slang-ir-cuda-immutable-load.rs"]
+pub mod ir_cuda_immutable_load;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

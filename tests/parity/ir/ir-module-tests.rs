@@ -20047,3 +20047,225 @@ fn native_and_rust_match_simplify_for_emit() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_cuda_immutable_loads() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        ir::IrBuilder,
+        ir_cuda_immutable_load::lower_immutable_or_aligned_buffer_load_for_cuda,
+        ir_layout::LayoutTarget,
+        type_system_shared::{AccessQualifier, AddressSpace},
+        type_text_util::compile_target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let target = LayoutTarget::new(compile_target::CUDA_SOURCE, &CompilerOptionSet::default());
+    for mode in 0..56 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let two = b.get_default_int_value(2)?;
+        let three = b.get_default_int_value(3)?;
+        let four = b.get_default_int_value(4)?;
+        let sampler = b.get_type(IrOp::SamplerStateType, &[])?;
+        let scalar = [
+            IrOp::FloatType,
+            IrOp::HalfType,
+            IrOp::DoubleType,
+            IrOp::Int8Type,
+            IrOp::Int16Type,
+            IrOp::IntType,
+            IrOp::Int64Type,
+            IrOp::IntPtrType,
+            IrOp::UInt8Type,
+            IrOp::UInt16Type,
+            IrOp::UIntType,
+            IrOp::UInt64Type,
+            IrOp::UIntPtrType,
+            IrOp::BoolType,
+            IrOp::CharType,
+        ];
+        let ty = match mode {
+            0..=14 => b.get_type(scalar[mode], &[])?,
+            15 => b.get_vector_type(i, 1)?,
+            16 => {
+                let double = b.get_type(IrOp::DoubleType, &[])?;
+                b.get_vector_type(double, 2)?
+            }
+            17 | 38 | 41 | 48 => b.get_vector_type(i, 3)?,
+            18 => b.get_vector_type(i, 4)?,
+            19 => {
+                let half = b.get_type(IrOp::HalfType, &[])?;
+                b.get_vector_type(half, 4)?
+            }
+            20 | 21 => {
+                let layout = b.get_default_int_value(if mode == 20 { 1 } else { 2 })?;
+                b.get_type(IrOp::MatrixType, &[i, two, three, layout].map(Some))?
+            }
+            22 => {
+                let layout = b.get_type(IrOp::DefaultBufferLayoutType, &[])?;
+                b.get_pointer_type(
+                    IrOp::PtrType,
+                    i,
+                    AccessQualifier::ReadWrite,
+                    AddressSpace::UserPointer,
+                    Some(layout),
+                )?
+            }
+            23 => b.get_array_type(i, Some(two), None)?,
+            24 | 26 | 43 | 44 => {
+                let record = b.create_struct_type()?;
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(record), key, i)?;
+                let child = if mode == 26 {
+                    sampler
+                } else {
+                    b.get_vector_type(i, 3)?
+                };
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(record), key, child)?;
+                record
+            }
+            25 | 39 | 42 => sampler,
+            27 => b.get_array_type(sampler, Some(two), None)?,
+            28..=36 => b.get_array_type(i, Some(if mode == 33 { three } else { four }), None)?,
+            49 | 50 => {
+                let record = b.create_struct_type()?;
+                let first = b.create_struct_key()?;
+                let wide = b.get_vector_type(i, 3)?;
+                b.create_struct_field(Some(record), first, wide)?;
+                let key = if mode == 49 {
+                    None
+                } else {
+                    Some(b.create_struct_key()?)
+                };
+                b.set_insert_location(InsertLocation::AtEnd(record));
+                b.emit_inst(
+                    IrOp::StructField,
+                    None,
+                    &[key, if mode == 50 { None } else { Some(i) }],
+                )?;
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                record
+            }
+            51 => b.get_type(IrOp::ArrayType, &[None, Some(two)])?,
+            _ => i,
+        };
+        let aligned = (28..=36).contains(&mode);
+        let access = if mode == 46 {
+            AccessQualifier::Read
+        } else if matches!(mode, 45 | 47 | 55) || aligned && !matches!(mode, 29 | 35) {
+            AccessQualifier::ReadWrite
+        } else {
+            AccessQualifier::Immutable
+        };
+        let space = match mode {
+            34 => AddressSpace::Generic,
+            47 => AddressSpace::Input,
+            _ => AddressSpace::UserPointer,
+        };
+        let layout = b.get_type(IrOp::DefaultBufferLayoutType, &[])?;
+        let ptr = b.get_pointer_type(IrOp::PtrType, ty, access, space, Some(layout))?;
+        let mut source = b.create_global_param(Some(ptr))?;
+        if (40..=44).contains(&mode) {
+            let op = match mode {
+                43 => IrOp::ConstantBufferType,
+                44 => IrOp::ParameterBlockType,
+                _ => IrOp::HLSLStructuredBufferType,
+            };
+            let buffer = b.get_type(op, &[Some(ty)])?;
+            source = b.create_global_param(Some(buffer))?;
+        }
+        let key = if mode == 52 || mode == 53 {
+            let record = b.create_struct_type()?;
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(record), key, if mode == 52 { i } else { ptr })?;
+            let group = b.get_type(IrOp::ConstantBufferType, &[Some(record)])?;
+            source = b.create_global_param(Some(group))?;
+            Some(key)
+        } else {
+            None
+        };
+        let f = b.create_func()?;
+        let sig = b.get_func_type(ty, &[], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        if let Some(key) = key {
+            let pointer = b.get_type(IrOp::PtrType, &[Some(if mode == 52 { i } else { ptr })])?;
+            let field = b.emit_field_address_as(pointer, source, key)?;
+            source = if mode == 52 {
+                b.emit_bit_cast(ptr, field)?
+            } else {
+                b.emit_load_as(Some(ptr), field)?
+            };
+        }
+        let value = if mode == 54 {
+            b.emit_load_as(None, source)?
+        } else if mode == 55 {
+            let item = b.emit_load_as(None, source)?;
+            b.emit_store(source, item)?;
+            b.emit_load_as(Some(ty), source)?
+        } else if aligned {
+            let align = b.get_default_int_value(match mode {
+                31 => 4,
+                32 => 32,
+                _ => 16,
+            })?;
+            if mode == 30 || mode == 36 {
+                let data = b.get_poison(ty)?;
+                b.emit_store_with_alignment(source, data, Some(align))?;
+            }
+            if mode == 35 || mode == 36 {
+                b.emit_load_with_alignment(Some(ty), source, Some(align))?;
+            }
+            if mode == 36 {
+                let eight = b.get_default_int_value(8)?;
+                b.emit_load_with_alignment(Some(ty), source, Some(eight))?;
+            }
+            b.emit_load_with_alignment(Some(ty), source, Some(align))?
+        } else if (37..=39).contains(&mode) {
+            b.emit_inst(IrOp::CUDALDG, Some(ty), &[Some(source)])?
+        } else if (40..=42).contains(&mode) {
+            b.emit_inst(
+                IrOp::StructuredBufferLoad,
+                Some(ty),
+                &[Some(source), Some(two)],
+            )?
+        } else {
+            if mode == 48 {
+                b.emit_load_as(Some(ty), source)?;
+            }
+            b.emit_load_as(Some(ty), source)?
+        };
+        b.emit_return_value(Some(value))?;
+        lower_immutable_or_aligned_buffer_load_for_cuda(&mut m, target)?;
+        writeln!(output, "case {mode}").unwrap();
+        for id in m.children(root)? {
+            if matches!(m.require(id)?.op(), IrOp::Func | IrOp::StructType) {
+                show_function(&m, id, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-cuda-loads")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
