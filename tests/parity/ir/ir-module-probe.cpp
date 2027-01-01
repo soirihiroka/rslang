@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-constexpr.h"
 #include "slang/ir-passes/slang-ir-check-unsupported-inst.h"
 #include "slang/ir-passes/slang-ir-lower-result-type.h"
 #include "slang/ir-passes/slang-ir-lower-reinterpret.h"
@@ -12404,6 +12405,156 @@ static int exerciseUnsupportedInst()
     return 0;
 }
 
+static int exerciseConstExpr()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("constexpr.slang"),
+        String("add\ncall\nloop\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int offset)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + offset); };
+    for (int mode = 0; mode < 25; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        IRType* i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        IRType* rated = b.getRateQualifiedType(b.getConstExprRate(), i);
+        IRInst* genericHelper = nullptr;
+        if (mode == 22)
+        {
+            genericHelper = b.emitGeneric();
+            b.setInsertInto(genericHelper);
+            b.emitBlock();
+            b.emitParam(i);
+        }
+        auto helper = b.createFunc();
+        IRType* types[] = {i, rated};
+        helper->setFullType(b.getFuncType(2, types, i));
+        b.addNameHintDecoration(helper, toSlice("constantSecond"));
+        IRInst* callee = helper;
+        if (genericHelper)
+        {
+            b.emitReturn(helper);
+            b.setInsertInto(m->getModuleInst());
+            IRType* ordinary[] = {i, i};
+            auto ordinarySig = b.getFuncType(2, ordinary, i);
+            IRInst* substitution = one;
+            callee = b.emitSpecializeInst(ordinarySig, genericHelper, 1, &substitution);
+        }
+        auto pure = b.createFunc();
+        pure->setFullType(b.getFuncType(0, nullptr, i));
+        if (mode != 7)
+            b.addDecoration(pure, kIROp_ReadNoneDecoration);
+        if (mode == 9 || mode == 10)
+        {
+            auto generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            b.emitBlock();
+        }
+        auto f = b.createFunc();
+        IRType* param = mode == 8 ? rated : i;
+        f->setFullType(b.getFuncType(1, &param, i));
+        if (mode == 9 || mode == 10)
+            b.emitReturn(f);
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        auto input = b.emitParam(param);
+        auto call = [&](IRInst* arg)
+        {
+            IRInst* args[] = {input, arg};
+            auto result = b.emitCallInst(i, callee, 2, args);
+            result->sourceLoc = loc(4);
+            return result;
+        };
+        if (mode < 12 || mode == 22)
+        {
+            IRInst* arg = mode == 0 || mode == 9 ? static_cast<IRInst*>(one) : input;
+            if (mode == 6 || mode == 7)
+                arg = b.emitCallInst(i, pure, 0, nullptr);
+            if (mode == 11)
+                arg = b.emitLoad(i, b.emitVar(i));
+            auto plus = b.emitAdd(mode == 2 || mode == 10 ? rated : i, arg, one);
+            plus->sourceLoc = loc(0);
+            auto product = b.emitMul(i, plus, two);
+            IRInst* result = product;
+            if (mode == 3 || mode == 22)
+                result = call(input);
+            if (mode == 4 || mode == 8 || mode == 11)
+                result = call(product);
+            if (mode == 5)
+                result = call(one);
+            if (mode == 6 || mode == 7)
+                result = call(arg);
+            b.emitReturn(result);
+        }
+        else
+        {
+            auto header = b.emitBlock();
+            auto index = b.emitParam(mode == 20 ? rated : i);
+            auto body = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(entry);
+            IRInst* initial = zero;
+            if (mode == 15 || mode == 16)
+            {
+                initial = b.emitAdd(i, input, one);
+                initial->sourceLoc = loc(0);
+                if (mode == 16)
+                    b.emitMul(i, initial, two);
+            }
+            if (mode == 20 || mode == 21)
+                b.emitBranch(header, 1, &initial);
+            else
+            {
+                auto loop = b.emitLoop(header, end, body, 1, &initial);
+                if (mode == 14)
+                    b.addLoopForceUnrollDecoration(loop, 7);
+            }
+            b.setInsertInto(header);
+            auto condition = b.emitLess(
+                mode == 13   ? static_cast<IRInst*>(input)
+                : mode == 17 ? static_cast<IRInst*>(zero)
+                             : index,
+                two);
+            b.emitIfElse(condition, body, end, end);
+            b.setInsertInto(body);
+            if (mode == 18 || mode == 21)
+                call(index);
+            else
+            {
+                auto value = b.emitMul(mode == 19 ? i : rated, index, two);
+                value->sourceLoc = loc(9);
+            }
+            if (mode >= 23)
+            {
+                auto test = b.emitLess(mode == 23 ? input : index, two);
+                auto cont = b.emitBlock();
+                b.setInsertInto(body);
+                b.emitIfElse(test, cont, end, end);
+                b.setInsertInto(cont);
+            }
+            IRInst* next = b.emitAdd(i, index, one);
+            b.emitBranch(header, 1, &next);
+            b.setInsertInto(end);
+            b.emitReturn(zero);
+        }
+        DiagnosticSink sink(&sources, nullptr);
+        propagateConstExpr(m, &sink);
+        std::cout << "case " << mode << " " << sink.getErrorCount() << "\n";
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -12520,6 +12671,8 @@ int main(int argc, char** argv)
         return exercisePackedLowering();
     if (argc == 2 && std::strcmp(argv[1], "ir-unsupported-inst") == 0)
         return exerciseUnsupportedInst();
+    if (argc == 2 && std::strcmp(argv[1], "ir-constexpr") == 0)
+        return exerciseConstExpr();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

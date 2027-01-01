@@ -18740,3 +18740,229 @@ fn native_and_rust_match_unsupported_instructions() -> Result<(), crate::ir::IrD
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_constexpr_propagation() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_constexpr::propagate_const_expr,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"constexpr.slang".to_vec()),
+        b"add\ncall\nloop\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |offset| view.read().unwrap().range().loc_at(offset).unwrap();
+    for mode in 0..25 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let rate = b.get_type(IrOp::ConstExprRate, &[])?;
+        let rated = b.get_rate_qualified_type(rate, i)?;
+        let generic_helper = if mode == 22 {
+            let g = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(g));
+            b.emit_block()?;
+            b.emit_param(Some(i))?;
+            Some(g)
+        } else {
+            None
+        };
+        let helper = b.create_func()?;
+        let sig = b.get_func_type(i, &[i, rated], None)?;
+        b.set_full_type(helper, sig)?;
+        b.add_name_hint_decoration(helper, b"constantSecond")?;
+        let callee = if let Some(g) = generic_helper {
+            b.emit_return_value(Some(helper))?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let ordinary = b.get_func_type(i, &[i, i], None)?;
+            b.emit_specialize(Some(ordinary), g, &[Some(one)])?
+        } else {
+            helper
+        };
+        let pure = b.create_func()?;
+        let sig = b.get_func_type(i, &[], None)?;
+        b.set_full_type(pure, sig)?;
+        if mode != 7 {
+            b.add_decoration(pure, IrOp::ReadNoneDecoration, &[])?;
+        }
+        if matches!(mode, 9 | 10) {
+            let generic = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            b.emit_block()?;
+        }
+        let f = b.create_func()?;
+        let param = if mode == 8 { rated } else { i };
+        let sig = b.get_func_type(i, &[param], None)?;
+        b.set_full_type(f, sig)?;
+        if matches!(mode, 9 | 10) {
+            b.emit_return_value(Some(f))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let input = b.emit_param(Some(param))?;
+        let call = |b: &mut IrBuilder<'_>, arg| -> Result<InstId, IrError> {
+            let result = b.emit_call(Some(i), callee, &[input, arg].map(Some))?;
+            b.set_inst_source_loc(result, loc(4))?;
+            Ok(result)
+        };
+        if mode < 12 || mode == 22 {
+            let arg = match mode {
+                0 | 9 => one,
+                6 | 7 => b.emit_call(Some(i), pure, &[])?,
+                11 => {
+                    let local = b.emit_var(i, None)?;
+                    b.emit_load_as(Some(i), local)?
+                }
+                _ => input,
+            };
+            let plus = b.emit_add(if matches!(mode, 2 | 10) { rated } else { i }, arg, one)?;
+            b.set_inst_source_loc(plus, loc(0))?;
+            let product = b.emit_mul(i, plus, two)?;
+            let result = match mode {
+                3 | 22 => call(&mut b, input)?,
+                4 | 8 | 11 => call(&mut b, product)?,
+                5 => call(&mut b, one)?,
+                6 | 7 => call(&mut b, arg)?,
+                _ => product,
+            };
+            b.emit_return_value(Some(result))?;
+        } else {
+            let header = b.emit_block()?;
+            let index = b.emit_param(Some(if mode == 20 { rated } else { i }))?;
+            let body = b.emit_block()?;
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            let initial = if matches!(mode, 15 | 16) {
+                let initial = b.emit_add(i, input, one)?;
+                b.set_inst_source_loc(initial, loc(0))?;
+                if mode == 16 {
+                    b.emit_mul(i, initial, two)?;
+                }
+                initial
+            } else {
+                zero
+            };
+            if matches!(mode, 20 | 21) {
+                b.emit_branch(header, &[Some(initial)])?;
+            } else {
+                let lp = b.emit_loop(header, end, body, &[Some(initial)])?;
+                if mode == 14 {
+                    let seven = b.get_default_int_value(7)?;
+                    b.add_decoration(lp, IrOp::ForceUnrollDecoration, &[Some(seven)])?;
+                }
+            }
+            b.set_insert_location(InsertLocation::AtEnd(header));
+            let condition = b.emit_less(
+                match mode {
+                    13 => input,
+                    17 => zero,
+                    _ => index,
+                },
+                two,
+            )?;
+            b.emit_if_else(condition, body, end, end)?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            if matches!(mode, 18 | 21) {
+                call(&mut b, index)?;
+            } else {
+                let value = b.emit_mul(if mode == 19 { i } else { rated }, index, two)?;
+                b.set_inst_source_loc(value, loc(9))?;
+            }
+            if mode >= 23 {
+                let test = b.emit_less(if mode == 23 { input } else { index }, two)?;
+                let cont = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(body));
+                b.emit_if_else(test, cont, end, end)?;
+                b.set_insert_location(InsertLocation::AtEnd(cont));
+            }
+            let next = b.emit_add(i, index, one)?;
+            b.emit_branch(header, &[Some(next)])?;
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            b.emit_return_value(Some(zero))?;
+        }
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        propagate_const_expr(&mut m, &mut sink)?;
+        writeln!(output, "case {mode} {}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-constexpr")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn constexpr_switch_exit_uses_its_own_condition() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink, ir::IrBuilder, ir_constexpr::propagate_const_expr,
+    };
+    for dynamic in [false, true] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let rate = b.get_type(IrOp::ConstExprRate, &[])?;
+        let rated = b.get_rate_qualified_type(rate, i)?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let input = b.emit_param(Some(i))?;
+        let header = b.emit_block()?;
+        let index = b.emit_param(Some(i))?;
+        let body = b.emit_block()?;
+        let end = b.emit_block()?;
+        b.set_insert_location(InsertLocation::AtEnd(entry));
+        let lp = b.emit_loop(header, end, body, &[Some(zero)])?;
+        b.set_insert_location(InsertLocation::AtEnd(header));
+        b.emit_switch(
+            if dynamic { input } else { index },
+            end,
+            end,
+            &[zero, body].map(Some),
+        )?;
+        b.set_insert_location(InsertLocation::AtEnd(body));
+        b.emit_mul(rated, index, one)?;
+        let next = b.emit_add(i, index, one)?;
+        b.emit_branch(header, &[Some(next)])?;
+        b.set_insert_location(InsertLocation::AtEnd(end));
+        b.emit_return_value(Some(zero))?;
+        let mut sink = DiagnosticSink::new(None, None);
+        propagate_const_expr(&mut m, &mut sink)?;
+        assert_eq!(
+            m.find_decoration(lp, IrOp::ForceUnrollDecoration)?
+                .is_some(),
+            !dynamic
+        );
+        assert_eq!(sink.error_count(), if dynamic { 1 } else { 0 });
+    }
+    Ok(())
+}
