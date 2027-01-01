@@ -15391,7 +15391,7 @@ static int exerciseCooperation()
             second = b.emitIntrinsicInst(i, kIROp_IntCast, 1, &value);
         }
         else
-            second = mode == 15 ? d : apply(mode == 18 ? base : op, x, y, true);
+            second = mode == 15 ? static_cast<IRInst*>(d) : apply(mode == 18 ? base : op, x, y, true);
         IRInst* third = mode == 19 ? apply(op, d, a, false) : nullptr;
         auto result = b.emitAdd(i, first, second);
         if (extra)
