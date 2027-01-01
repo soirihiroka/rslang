@@ -26069,3 +26069,533 @@ fn native_and_rust_match_metadata() -> Result<(), crate::ir::IrDiagnosticError> 
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_coverage() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        artifact_associated_impl::{ArtifactPostEmitMetadata, SyntheticResourceRecord},
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::{
+            IrBuilder, IrError, LayoutOffset, LayoutResourceKind as Kind, LayoutSize,
+            TypeLayoutBuilder, TypeLayoutShape as Shape, VarLayoutBuilder,
+        },
+        ir_coverage_instrument::{
+            CoverageOptions, assign_coverage_counter_slots,
+            finalize_coverage_instrumentation_metadata, instrument_coverage,
+        },
+        ir_layout::LayoutTarget,
+        ir_lower_buffer_element_type::BufferTarget,
+        slang_string::SlangString,
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"coverage.slang".to_vec()),
+        b"global\nfunc\n  line\n branch\n  end\n",
+    );
+    let start = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let loc = |n| SourceLoc::from_raw(start.raw() + n);
+    let mut output = Vec::new();
+    for format in [
+        t::SPIRV,
+        t::HLSL,
+        t::METAL,
+        t::CPP_SOURCE,
+        t::CUDA_SOURCE,
+        t::WGSL,
+        t::HOST_LLVM_IR,
+    ] {
+        for mode in 0..52 {
+            let host = matches!(format, t::CPP_SOURCE | t::CUDA_SOURCE);
+            if matches!(format, t::WGSL | t::HOST_LLVM_IR) && mode > 3 {
+                continue;
+            }
+            if (4..=16).contains(&mode) && format != t::SPIRV {
+                continue;
+            }
+            if (35..=39).contains(&mode) && !host {
+                continue;
+            }
+            if mode == 51 && !host {
+                continue;
+            }
+            if matches!(mode, 40 | 48..=50) && format != t::SPIRV {
+                continue;
+            }
+            writeln!(output, "case {format} {mode}").unwrap();
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let settings = CompilerOptionSet::default();
+            let target = BufferTarget {
+                layout: LayoutTarget::new(format, &settings),
+                options: &settings,
+            };
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let v = b.get_type(IrOp::VoidType, &[])?;
+            let u = b.get_type(IrOp::UIntType, &[])?;
+            let zero = b.get_default_int_value(0)?;
+            let one = b.get_default_int_value(1)?;
+            let two = b.get_default_int_value(2)?;
+            let three = b.get_default_int_value(3)?;
+            let bad = b.get_default_int_value(-1)?;
+            let display = b.get_string_value(b"main")?;
+            let mangled = b.get_string_value(b"_S4main")?;
+            let mut scope = None;
+            let mut entry = None;
+            let kind = match format {
+                t::HLSL => Kind::UnorderedAccess,
+                t::METAL => Kind::MetalBuffer,
+                _ => Kind::DescriptorTableSlot,
+            };
+            if matches!(mode, 17..=34 | 45 | 46) {
+                let ty = if matches!(mode, 21 | 45) {
+                    b.get_type(IrOp::UnsizedArrayType, &[Some(u)])?
+                } else {
+                    u
+                };
+                let global = b.create_global_param(Some(ty))?;
+                b.set_inst_source_loc(global, start)?;
+                if mode == 17 {
+                    b.add_name_hint_decoration(global, b"__slang_coverage")?;
+                }
+                let mut attrs = Vec::new();
+                if mode != 26 {
+                    attrs.push(Some(b.get_type_size_attr(
+                        kind,
+                        LayoutSize::from_raw(if mode == 20 { usize::MAX } else { 3 }),
+                    )?));
+                }
+                let layout = b.get_type_layout(IrOp::TypeLayoutBase, &attrs)?;
+                let mut offsets = vec![
+                    Some(layout),
+                    Some(b.get_var_offset_attr(
+                        kind,
+                        if mode == 22 { 2147483647 } else { 4 },
+                        match mode {
+                            23 => 2147483647,
+                            24 => 2,
+                            _ => 0,
+                        },
+                    )?),
+                ];
+                if mode == 24 {
+                    offsets.push(Some(b.get_var_offset_attr(Kind::RegisterSpace, 3, 0)?));
+                }
+                let var = b.get_var_layout(&offsets)?;
+                if (27..=34).contains(&mode) {
+                    let key = b.create_struct_key()?;
+                    b.set_inst_source_loc(key, loc(7))?;
+                    let field = b.get_field_layout_attr(key, Some(var))?;
+                    let mut record = b.get_type_layout(IrOp::StructTypeLayout, &[Some(field)])?;
+                    if mode == 30 {
+                        record = b.get_type_layout(IrOp::ArrayTypeLayout, &[Some(record)])?;
+                    }
+                    let mut outer = VarLayoutBuilder::new(record);
+                    let info = outer.find_or_add_resource_info(kind)?;
+                    info.offset = LayoutOffset::from_raw(1);
+                    info.space = 2;
+                    let mut base = outer.build(&mut b)?;
+                    if matches!(mode, 31 | 32) {
+                        let group = b.get_type_layout(
+                            IrOp::ParameterGroupTypeLayout,
+                            &[var, base, record].map(Some),
+                        )?;
+                        let mut wrapper = VarLayoutBuilder::new(group);
+                        wrapper
+                            .find_or_add_resource_info(Kind::SubElementRegisterSpace)?
+                            .offset = LayoutOffset::from_raw(4);
+                        base = wrapper.build(&mut b)?;
+                    }
+                    if matches!(mode, 27 | 30..=32) {
+                        scope = Some(base);
+                    } else {
+                        entry = Some(if mode == 34 { var } else { base });
+                    }
+                } else {
+                    b.add_layout_decoration(global, Some(var))?;
+                }
+            }
+            if (35..=39).contains(&mode) {
+                let record = TypeLayoutBuilder::new(Shape::Struct(Vec::new())).build(&mut b)?;
+                scope = Some(VarLayoutBuilder::new(record).build(&mut b)?);
+                if mode == 36 {
+                    let group = b.get_type_layout(
+                        IrOp::ParameterGroupTypeLayout,
+                        &[scope, scope, Some(record)],
+                    )?;
+                    let mut wrapper = VarLayoutBuilder::new(group);
+                    wrapper
+                        .find_or_add_resource_info(Kind::RegisterSpace)?
+                        .offset = LayoutOffset::from_raw(3);
+                    scope = Some(wrapper.build(&mut b)?);
+                }
+            }
+            if scope.is_some() {
+                b.add_layout_decoration(root, scope)?;
+            }
+            let condition = if mode == 50 {
+                let flag = b.get_type(IrOp::BoolType, &[])?;
+                Some(b.create_global_param(Some(flag))?)
+            } else {
+                None
+            };
+            let sig = b.get_func_type(v, &[], None)?;
+            let generic = if matches!(mode, 48 | 49) {
+                let g = b.emit_generic()?;
+                b.set_insert_location(InsertLocation::AtEnd(g));
+                b.emit_block()?;
+                b.emit_param(Some(u))?;
+                Some(g)
+            } else {
+                None
+            };
+            let helper = b.create_func()?;
+            b.set_full_type(helper, sig)?;
+            let callee = if let Some(g) = generic {
+                b.emit_return_value(Some(helper))?;
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                b.emit_specialize(Some(sig), g, &[Some(one)])?
+            } else {
+                helper
+            };
+            let second = b.create_func()?;
+            b.set_full_type(second, sig)?;
+            let func = b.create_func()?;
+            let ty = if entry.is_some() && mode != 29 {
+                b.get_func_type(v, &[u], None)?
+            } else {
+                sig
+            };
+            b.set_full_type(func, ty)?;
+            if entry.is_some() {
+                let layout =
+                    b.get_entry_point_layout(entry, if mode == 33 { entry } else { None })?;
+                b.add_layout_decoration(func, Some(layout))?;
+            }
+            let mut markers = Vec::new();
+            let mut mark = |b: &mut IrBuilder<'_>, op, offset, args: &[_]| -> Result<(), IrError> {
+                let inst = b.emit_inst(op, Some(v), args)?;
+                if mode != 43 {
+                    b.set_inst_source_loc(inst, loc(offset))?;
+                }
+                markers.push(inst);
+                Ok(())
+            };
+            let line = IrOp::IncrementCoverageCounter;
+            let branch = IrOp::IncrementBranchCoverageCounter;
+            if matches!(mode,4..=16|48..=50) {
+                b.set_insert_location(InsertLocation::AtEnd(helper));
+                let block = b.emit_block()?;
+                match mode {
+                    5 => {
+                        b.emit_generic_asm(b"ret")?;
+                    }
+                    6 => {
+                        b.emit_inst(IrOp::Abort, Some(v), &[])?;
+                    }
+                    7 => {
+                        b.emit_discard()?;
+                    }
+                    8 => {
+                        b.emit_branch(block, &[])?;
+                    }
+                    9 | 10 => {
+                        b.emit_call(Some(v), second, &[])?;
+                        b.emit_return()?;
+                        b.set_insert_location(InsertLocation::AtEnd(second));
+                        b.emit_block()?;
+                        b.emit_call(Some(v), helper, &[])?;
+                        b.emit_return()?;
+                    }
+                    48 | 49 => {
+                        mark(&mut b, line, 14, &[])?;
+                        if mode == 49 {
+                            b.emit_discard()?;
+                        } else {
+                            b.emit_return()?;
+                        }
+                    }
+                    11 | 12 | 50 => {
+                        let left = b.create_block()?;
+                        let end = b.create_block()?;
+                        let truth = if let Some(flag) = condition {
+                            flag
+                        } else {
+                            b.get_bool_value(true)?
+                        };
+                        b.emit_if_else(truth, left, end, end)?;
+                        b.insert_block(left)?;
+                        if mode == 11 {
+                            b.emit_branch(left, &[])?;
+                        } else if mode == 50 {
+                            b.emit_branch(block, &[])?;
+                        } else {
+                            b.emit_discard()?;
+                        }
+                        b.insert_block(end)?;
+                        b.emit_return()?;
+                    }
+                    13 => {
+                        b.emit_call(Some(v), helper, &[])?;
+                        b.emit_return()?;
+                    }
+                    14 => {
+                        b.emit_unreachable()?;
+                    }
+                    15 => {
+                        mark(&mut b, branch, 20, &[three, zero, two].map(Some))?;
+                        mark(&mut b, line, 14, &[])?;
+                        b.emit_return()?;
+                    }
+                    _ => {
+                        b.emit_return()?;
+                    }
+                }
+            }
+            b.set_insert_location(InsertLocation::AtEnd(func));
+            b.emit_block()?;
+            if entry.is_some() && mode != 29 {
+                let p = b.emit_param(Some(u))?;
+                b.set_inst_source_loc(p, loc(14))?;
+            }
+            if mode != 1 {
+                mark(&mut b, line, 14, &[])?;
+                if (4..=14).contains(&mode) {
+                    b.emit_call(Some(v), if mode == 10 { second } else { helper }, &[])?;
+                    mark(&mut b, line, 20, &[])?;
+                }
+                if matches!(mode, 9 | 10) {
+                    b.emit_call(Some(v), if mode == 10 { helper } else { second }, &[])?;
+                    mark(&mut b, line, 20, &[])?;
+                }
+                if mode == 16 {
+                    let next = b.create_block()?;
+                    b.emit_branch(next, &[])?;
+                    b.insert_block(next)?;
+                }
+                if matches!(mode, 41 | 48..=50) {
+                    b.emit_call(Some(v), callee, &[])?;
+                }
+                if mode == 42 {
+                    let ptr = b.emit_var(sig, None)?;
+                    b.emit_call(Some(v), ptr, &[])?;
+                }
+                let args = [if mode == 47 { zero } else { display }, mangled].map(Some);
+                mark(
+                    &mut b,
+                    IrOp::IncrementFunctionCoverageCounter,
+                    7,
+                    &args[..if mode == 47 { 1 } else { 2 }],
+                )?;
+                mark(&mut b, line, 14, &[])?;
+                mark(&mut b, branch, 20, &[three, zero, one].map(Some))?;
+                mark(&mut b, branch, 20, &[three, one, two].map(Some))?;
+                mark(
+                    &mut b,
+                    branch,
+                    20,
+                    &[
+                        one,
+                        if mode == 47 { bad } else { two },
+                        if mode == 47 { bad } else { three },
+                    ]
+                    .map(Some),
+                )?;
+                mark(&mut b, line, 29, &[])?;
+            }
+            b.emit_return()?;
+            let slots = assign_coverage_counter_slots(&m, &markers)?;
+            write!(output, "slots {}", slots.count).unwrap();
+            for (&slot, &probe) in slots.slots.iter().zip(&slots.emits_probe) {
+                write!(output, " {}/{}", slot, u8::from(probe)).unwrap();
+            }
+            writeln!(output).unwrap();
+            let reserved = [-1, 6, 2, 6, 2147483647];
+            let n = match mode {
+                25 => 4,
+                46 => 5,
+                _ => 0,
+            };
+            let binding = match mode {
+                18 => 5,
+                19 => 7,
+                24 => 6,
+                26 => 4,
+                27..=30 => 5,
+                31 => 4,
+                32 | 33 => 5,
+                34 => 4,
+                45 => 7,
+                _ => -1,
+            };
+            let space = match mode {
+                24 => 5,
+                27..=30 => 2,
+                31 => 4,
+                32 => 6,
+                33 => 2,
+                _ if binding >= 0 || mode == 2 => 0,
+                _ => -1,
+            };
+            let options = CoverageOptions {
+                enabled: mode != 0,
+                explicit_binding: binding,
+                explicit_space: space,
+                reserved_spaces: &reserved[..n],
+                counter_byte_width: if mode % 2 == 1 { 4 } else { 8 },
+                boolean_mode: mode % 3 == 0,
+                bindless_index: if mode == 40 { 13 } else { -1 },
+            };
+            let mut md = ArtifactPostEmitMetadata::default();
+            if mode == 3 {
+                md.synthetic_resources.push(SyntheticResourceRecord {
+                    id: 1,
+                    debug_name: SlangString::new(b"prior"),
+                    uniform_offset: 9,
+                    ..Default::default()
+                });
+            }
+            instrument_coverage(
+                &mut m,
+                (mode != 44).then_some(&mut sink),
+                &options,
+                target,
+                &mut scope,
+                &mut md,
+            )
+            .unwrap_or_else(|err| panic!("format {format} mode {mode} {err:?}"));
+            if matches!(mode, 37..=39 | 51) {
+                let mut b = IrBuilder::new(&mut m);
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let key = b.create_struct_key()?;
+                b.add_name_hint_decoration(key, b"__slang_coverage")?;
+                let layout = TypeLayoutBuilder::new(Shape::Plain).build(&mut b)?;
+                let plain = VarLayoutBuilder::new(layout).build(&mut b)?;
+                let mut fields = vec![(key, plain)];
+                if mode == 39 {
+                    let extra = b.create_struct_key()?;
+                    b.add_name_hint_decoration(extra, b"__slang_coverage")?;
+                    fields.push((extra, plain));
+                }
+                let record = TypeLayoutBuilder::new(Shape::Struct(fields)).build(&mut b)?;
+                scope = Some(VarLayoutBuilder::new(record).build(&mut b)?);
+                let record_generic = if mode == 51 {
+                    let g = b.emit_generic()?;
+                    b.set_insert_location(InsertLocation::AtEnd(g));
+                    b.emit_block()?;
+                    b.emit_param(Some(u))?;
+                    Some(g)
+                } else {
+                    None
+                };
+                let packed = b.create_struct_type()?;
+                let first = b.create_struct_key()?;
+                b.create_struct_field(Some(packed), first, u)?;
+                let wide = b.get_type(IrOp::UInt64Type, &[])?;
+                b.create_struct_field(Some(packed), key, wide)?;
+                let element = if let Some(g) = record_generic {
+                    b.emit_return_value(Some(packed))?;
+                    b.set_insert_location(InsertLocation::AtEnd(root));
+                    let kind = b.get_type(IrOp::TypeKind, &[])?;
+                    b.emit_specialize(Some(kind), g, &[Some(one)])?
+                } else {
+                    packed
+                };
+                let group = b.get_type(IrOp::ConstantBufferType, &[Some(element)])?;
+                b.create_global_param(Some(group))?;
+                if mode == 38 {
+                    let another = b.create_struct_type()?;
+                    b.create_struct_field(Some(another), key, u)?;
+                    b.create_global_param(Some(another))?;
+                }
+            }
+            finalize_coverage_instrumentation_metadata(
+                &mut m,
+                (mode != 44).then_some(&mut sink),
+                options.enabled,
+                scope,
+                Some(target.layout),
+                &mut md,
+            )?;
+            writeln!(
+                output,
+                "{} {} {}",
+                sink.error_count(),
+                md.coverage_counter_count,
+                md.coverage_counter_byte_width
+            )
+            .unwrap();
+            output.extend_from_slice(sink.output());
+            for r in md.synthetic_resources {
+                writeln!(
+                    output,
+                    "resource {} {} {} {} {} {} {} {} {} {} {} {}",
+                    r.id,
+                    r.binding_type.0,
+                    r.array_size,
+                    r.scope.0,
+                    r.access.0,
+                    r.entry_point_index,
+                    r.space,
+                    r.binding,
+                    r.uniform_offset,
+                    r.uniform_stride,
+                    String::from_utf8_lossy(r.debug_name.bytes()),
+                    r.bindless_index
+                )
+                .unwrap();
+            }
+            for e in md.coverage_entries {
+                writeln!(
+                    output,
+                    "marker {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                    String::from_utf8_lossy(e.file.bytes()),
+                    e.line,
+                    e.counter_index,
+                    e.kind.0,
+                    e.counter_mode.0,
+                    e.start_column,
+                    e.end_line,
+                    e.end_column,
+                    String::from_utf8_lossy(e.function_name.bytes()),
+                    String::from_utf8_lossy(e.function_mangled_name.bytes()),
+                    e.branch_site_id,
+                    e.branch_arm_id,
+                    e.branch_arm_kind.0
+                )
+                .unwrap();
+            }
+            show_function(&m, root, &sources, &mut output);
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-coverage")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

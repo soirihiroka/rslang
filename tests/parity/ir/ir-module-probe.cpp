@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-coverage-instrument.h"
 #include "slang/ir-passes/slang-ir-metadata.h"
 #include "compiler-core/slang-artifact-associated-impl.h"
 #include "slang/ir-passes/slang-ir-lower-append-consume-structured-buffer.h"
@@ -17938,6 +17939,408 @@ static int exerciseMetadata()
     return 0;
 }
 
+// Includes the line grouping, generic asm, abort, mutual recursion and
+// function-slot cases from tools/slang-static-unit-test/unit-test-coverage-coalescing.cpp.
+// Includes the line grouping, generic asm, abort, mutual recursion and
+// function-slot cases from tools/slang-static-unit-test/unit-test-coverage-coalescing.cpp.
+// Includes the line grouping, generic asm, abort, mutual recursion and
+// function-slot cases from tools/slang-static-unit-test/unit-test-coverage-coalescing.cpp.
+static int exerciseCoverage()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("coverage.slang"),
+        "global\nfunc\n  line\n branch\n  end\n");
+    auto start = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto loc = [&](int n) { return SourceLoc::fromRaw(start.getRaw() + n); };
+    auto linkage = session->getBuiltinLinkage();
+    using Kind = LayoutResourceKind;
+    for (auto format :
+         {CodeGenTarget::SPIRV,
+          CodeGenTarget::HLSL,
+          CodeGenTarget::Metal,
+          CodeGenTarget::CPPSource,
+          CodeGenTarget::CUDASource,
+          CodeGenTarget::WGSL,
+          CodeGenTarget::HostLLVMIR})
+        for (int mode = 0; mode < 52; mode++)
+        {
+            bool host = format == CodeGenTarget::CPPSource || format == CodeGenTarget::CUDASource;
+            if ((format == CodeGenTarget::WGSL || format == CodeGenTarget::HostLLVMIR) && mode > 3)
+                continue;
+            if (mode >= 4 && mode <= 16 && format != CodeGenTarget::SPIRV)
+                continue;
+            if (mode >= 35 && mode <= 39 && !host)
+                continue;
+            if (mode == 51 && !host)
+                continue;
+            if ((mode == 40 || (mode >= 48 && mode <= 50)) && format != CodeGenTarget::SPIRV)
+                continue;
+            std::cout << "case " << int(format) << " " << mode << "\n" << std::flush;
+            DiagnosticSink diagnostics(&sources, nullptr);
+            DiagnosticSink* sink = mode == 44 ? nullptr : &diagnostics;
+            TargetRequest request(linkage, format);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType *v = b.getVoidType(), *u = b.getUIntType();
+            IRInst *zero = b.getIntValue(0), *one = b.getIntValue(1), *two = b.getIntValue(2),
+                   *three = b.getIntValue(3), *bad = b.getIntValue(-1);
+            IRInst *display = b.getStringValue(toSlice("main")),
+                   *mangled = b.getStringValue(toSlice("_S4main"));
+            IRVarLayout *scope = nullptr, *entry = nullptr;
+            auto kind = format == CodeGenTarget::HLSL    ? Kind::UnorderedAccess
+                        : format == CodeGenTarget::Metal ? Kind::MetalBuffer
+                                                         : Kind::DescriptorTableSlot;
+            if ((mode >= 17 && mode <= 34) || mode == 45 || mode == 46)
+            {
+                IRType* type = mode == 21 || mode == 45 ? b.getType(kIROp_UnsizedArrayType, u) : u;
+                auto global = b.createGlobalParam(type);
+                global->sourceLoc = start;
+                if (mode == 17)
+                    b.addNameHintDecoration(global, toSlice("__slang_coverage"));
+                List<IRInst*> attrs;
+                if (mode != 26)
+                    attrs.add(
+                        b.getTypeSizeAttr(kind, LayoutSize::fromRaw(mode == 20 ? ~UInt(0) : 3)));
+                auto layout = b.getTypeLayout(kIROp_TypeLayoutBase, attrs);
+                List<IRInst*> offsets;
+                offsets.add(layout);
+                offsets.add(b.getVarOffsetAttr(
+                    kind,
+                    mode == 22 ? 2147483647 : 4,
+                    mode == 23   ? 2147483647
+                    : mode == 24 ? 2
+                                 : 0));
+                if (mode == 24)
+                    offsets.add(b.getVarOffsetAttr(Kind::RegisterSpace, 3));
+                auto var = b.getVarLayout(offsets);
+                if (mode >= 27 && mode <= 34)
+                {
+                    auto key = b.createStructKey();
+                    key->sourceLoc = loc(7);
+                    List<IRInst*> fields;
+                    fields.add(b.getFieldLayoutAttr(key, var));
+                    IRTypeLayout* record = b.getTypeLayout(kIROp_StructTypeLayout, fields);
+                    if (mode == 30)
+                    {
+                        List<IRInst*> array;
+                        array.add(record);
+                        record = b.getTypeLayout(kIROp_ArrayTypeLayout, array);
+                    }
+                    IRVarLayout::Builder outer(&b, record);
+                    auto info = outer.findOrAddResourceInfo(kind);
+                    info->offset = LayoutOffset(1);
+                    info->space = 2;
+                    auto base = outer.build();
+                    if (mode == 31 || mode == 32)
+                    {
+                        List<IRInst*> group;
+                        group.add(var);
+                        group.add(base);
+                        group.add(record);
+                        IRVarLayout::Builder wrapper(
+                            &b,
+                            b.getTypeLayout(kIROp_ParameterGroupTypeLayout, group));
+                        wrapper.findOrAddResourceInfo(Kind::SubElementRegisterSpace)->offset =
+                            LayoutOffset(4);
+                        base = wrapper.build();
+                    }
+                    if (mode == 27 || mode == 30 || mode == 31 || mode == 32)
+                        scope = base;
+                    else
+                        entry = mode == 34 ? var : base;
+                }
+                else
+                    b.addLayoutDecoration(global, var);
+            }
+            if (mode >= 35 && mode <= 39)
+            {
+                auto record = IRStructTypeLayout::Builder(&b).build();
+                scope = IRVarLayout::Builder(&b, record).build();
+                if (mode == 36)
+                {
+                    List<IRInst*> group;
+                    group.add(scope);
+                    group.add(scope);
+                    group.add(record);
+                    IRVarLayout::Builder wrapper(
+                        &b,
+                        b.getTypeLayout(kIROp_ParameterGroupTypeLayout, group));
+                    wrapper.findOrAddResourceInfo(Kind::RegisterSpace)->offset = LayoutOffset(3);
+                    scope = wrapper.build();
+                }
+            }
+            if (scope)
+                b.addLayoutDecoration(root, scope);
+            IRInst* condition =
+                mode == 50 ? b.createGlobalParam(b.getType(kIROp_BoolType)) : nullptr;
+            auto sig = b.getFuncType(0, nullptr, v);
+            IRInst* generic = nullptr;
+            if (mode == 48 || mode == 49)
+            {
+                generic = b.emitGeneric();
+                b.setInsertInto(generic);
+                b.emitBlock();
+                b.emitParam(u);
+            }
+            auto helper = b.createFunc();
+            helper->setFullType(sig);
+            IRInst* callee = helper;
+            if (generic)
+            {
+                b.emitReturn(helper);
+                b.setInsertInto(root);
+                callee = b.emitSpecializeInst(sig, generic, 1, &one);
+            }
+            auto second = b.createFunc();
+            second->setFullType(sig);
+            auto func = b.createFunc();
+            func->setFullType(entry && mode != 29 ? b.getFuncType(1, &u, v) : sig);
+            if (entry)
+                b.addLayoutDecoration(
+                    func,
+                    b.getEntryPointLayout(entry, mode == 33 ? entry : nullptr));
+            List<IRInst*> markers;
+            auto mark = [&](IROp op, int offset, int count, IRInst** args)
+            {
+                auto inst = b.emitIntrinsicInst(v, op, count, args);
+                if (mode != 43)
+                    inst->sourceLoc = loc(offset);
+                markers.add(inst);
+            };
+            auto line = [&](int offset)
+            { mark(kIROp_IncrementCoverageCounter, offset, 0, nullptr); };
+            auto branch = [&](IRInst* site, IRInst* arm, IRInst* armKind)
+            {
+                IRInst* args[] = {site, arm, armKind};
+                mark(kIROp_IncrementBranchCoverageCounter, 20, 3, args);
+            };
+            if ((mode >= 4 && mode <= 16) || (mode >= 48 && mode <= 50))
+            {
+                b.setInsertInto(helper);
+                auto block = b.emitBlock();
+                if (mode == 5)
+                    b.emitGenericAsm(toSlice("ret"));
+                else if (mode == 6)
+                    b.emitIntrinsicInst(v, kIROp_Abort, 0, nullptr);
+                else if (mode == 7)
+                    b.emitDiscard();
+                else if (mode == 8)
+                    b.emitBranch(block);
+                else if (mode == 9 || mode == 10)
+                {
+                    b.emitCallInst(v, second, 0, nullptr);
+                    b.emitReturn();
+                    b.setInsertInto(second);
+                    b.emitBlock();
+                    b.emitCallInst(v, helper, 0, nullptr);
+                    b.emitReturn();
+                }
+                else if (generic)
+                {
+                    line(14);
+                    if (mode == 49)
+                        b.emitDiscard();
+                    else
+                        b.emitReturn();
+                }
+                else if (mode == 11 || mode == 12 || mode == 50)
+                {
+                    auto left = b.createBlock();
+                    auto end = b.createBlock();
+                    b.emitIfElse(condition ? condition : b.getBoolValue(true), left, end, end);
+                    b.insertBlock(left);
+                    if (mode == 11)
+                        b.emitBranch(left);
+                    else if (mode == 50)
+                        b.emitBranch(block);
+                    else
+                        b.emitDiscard();
+                    b.insertBlock(end);
+                    b.emitReturn();
+                }
+                else if (mode == 13)
+                {
+                    b.emitCallInst(v, helper, 0, nullptr);
+                    b.emitReturn();
+                }
+                else if (mode == 14)
+                {
+                    b.emitUnreachable();
+                }
+                else if (mode == 15)
+                {
+                    branch(three, zero, two);
+                    line(14);
+                    b.emitReturn();
+                }
+                else
+                    b.emitReturn();
+            }
+            b.setInsertInto(func);
+            b.emitBlock();
+            if (entry && mode != 29)
+            {
+                auto p = b.emitParam(u);
+                p->sourceLoc = loc(14);
+            }
+            if (mode != 1)
+            {
+                line(14);
+                if (mode >= 4 && mode <= 14)
+                {
+                    b.emitCallInst(v, mode == 10 ? second : helper, 0, nullptr);
+                    line(20);
+                }
+                if (mode == 9 || mode == 10)
+                {
+                    b.emitCallInst(v, mode == 10 ? helper : second, 0, nullptr);
+                    line(20);
+                }
+                if (mode == 16)
+                {
+                    auto next = b.createBlock();
+                    b.emitBranch(next);
+                    b.insertBlock(next);
+                }
+                if (mode == 41 || (mode >= 48 && mode <= 50))
+                    b.emitCallInst(v, callee, 0, nullptr);
+                if (mode == 42)
+                {
+                    auto ptr = b.emitVar(sig);
+                    b.emitCallInst(v, ptr, 0, nullptr);
+                }
+                IRInst* args[] = {mode == 47 ? zero : display, mangled};
+                mark(kIROp_IncrementFunctionCoverageCounter, 7, mode == 47 ? 1 : 2, args);
+                line(14);
+                branch(three, zero, one);
+                branch(three, one, two);
+                branch(one, mode == 47 ? bad : two, mode == 47 ? bad : three);
+                line(29);
+            }
+            b.emitReturn();
+            List<UInt> slots;
+            List<bool> probes;
+            UInt count = 0;
+            assignCoverageCounterSlots(markers, slots, probes, count);
+            std::cout << "slots " << count;
+            for (Index i = 0; i < slots.getCount(); i++)
+                std::cout << " " << slots[i] << "/" << int(bool(probes[i]));
+            std::cout << "\n";
+            int reserved[] = {-1, 6, 2, 6, 2147483647};
+            int n = mode == 25 ? 4 : mode == 46 ? 5 : 0;
+            int binding = mode == 18                                             ? 5
+                          : mode == 19                                           ? 7
+                          : mode == 24                                           ? 6
+                          : mode == 26                                           ? 4
+                          : mode == 27 || mode == 28 || mode == 29 || mode == 30 ? 5
+                          : mode == 31                                           ? 4
+                          : mode == 32                                           ? 5
+                          : mode == 33                                           ? 5
+                          : mode == 34                                           ? 4
+                          : mode == 45                                           ? 7
+                                                                                 : -1;
+            int space = mode == 24                  ? 5
+                        : mode >= 27 && mode <= 30  ? 2
+                        : mode == 31                ? 4
+                        : mode == 32                ? 6
+                        : mode == 33                ? 2
+                        : binding >= 0 || mode == 2 ? 0
+                                                    : -1;
+            bool enabled = mode != 0;
+            ArtifactPostEmitMetadata md;
+            if (mode == 3)
+            {
+                SyntheticResourceRecord old;
+                old.id = 1;
+                old.debugName = "prior";
+                old.uniformOffset = 9;
+                md.m_syntheticResources.add(old);
+            }
+            instrumentCoverage(
+                m,
+                sink,
+                enabled,
+                binding,
+                space,
+                reserved,
+                n,
+                mode % 2 ? 4 : 8,
+                mode % 3 == 0,
+                mode == 40 ? 13 : -1,
+                &request,
+                scope,
+                md);
+            if ((mode >= 37 && mode <= 39) || mode == 51)
+            {
+                b.setInsertInto(root);
+                auto key = b.createStructKey();
+                b.addNameHintDecoration(key, toSlice("__slang_coverage"));
+                auto plain = IRVarLayout::Builder(&b, IRTypeLayout::Builder(&b).build()).build();
+                IRStructTypeLayout::Builder record(&b);
+                record.addField(key, plain);
+                if (mode == 39)
+                {
+                    auto extra = b.createStructKey();
+                    b.addNameHintDecoration(extra, toSlice("__slang_coverage"));
+                    record.addField(extra, plain);
+                }
+                scope = IRVarLayout::Builder(&b, record.build()).build();
+                IRInst* recordGeneric = nullptr;
+                if (mode == 51)
+                {
+                    recordGeneric = b.emitGeneric();
+                    b.setInsertInto(recordGeneric);
+                    b.emitBlock();
+                    b.emitParam(u);
+                }
+                auto packed = b.createStructType();
+                b.createStructField(packed, b.createStructKey(), u);
+                b.createStructField(packed, key, b.getUInt64Type());
+                IRInst* element = packed;
+                if (recordGeneric)
+                {
+                    b.emitReturn(packed);
+                    b.setInsertInto(root);
+                    element = b.emitSpecializeInst(b.getTypeKind(), recordGeneric, 1, &one);
+                }
+                b.createGlobalParam(b.getType(kIROp_ConstantBufferType, element));
+                if (mode == 38)
+                {
+                    auto another = b.createStructType();
+                    b.createStructField(another, key, u);
+                    b.createGlobalParam(another);
+                }
+            }
+            finalizeCoverageInstrumentationMetadata(m, sink, enabled, scope, &request, md);
+            std::cout << diagnostics.getErrorCount() << " " << md.m_coverageCounterCount << " "
+                      << md.m_coverageCounterByteWidth << "\n";
+            std::cout.write(
+                diagnostics.outputBuffer.getBuffer(),
+                diagnostics.outputBuffer.getLength());
+            for (auto& r : md.m_syntheticResources)
+                std::cout << "resource " << r.id << " " << int(r.bindingType) << " " << r.arraySize
+                          << " " << int(r.scope) << " " << int(r.access) << " " << r.entryPointIndex
+                          << " " << r.space << " " << r.binding << " " << r.uniformOffset << " "
+                          << r.uniformStride << " " << r.debugName.getBuffer() << " "
+                          << r.bindlessIndex << "\n";
+            for (auto& e : md.m_coverageEntries)
+                std::cout << "marker " << e.file.getBuffer() << " " << e.line << " "
+                          << e.counterIndex << " " << int(e.kind) << " " << int(e.counterMode)
+                          << " " << e.startColumn << " " << e.endLine << " " << e.endColumn << " "
+                          << e.functionName.getBuffer() << " " << e.functionMangledName.getBuffer()
+                          << " " << e.branchSiteID << " " << e.branchArmID << " "
+                          << int(e.branchArmKind) << "\n";
+            showFunction(root, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -18106,6 +18509,8 @@ int main(int argc, char** argv)
         return exerciseAppendConsume();
     if (argc == 2 && std::strcmp(argv[1], "ir-metadata") == 0)
         return exerciseMetadata();
+    if (argc == 2 && std::strcmp(argv[1], "ir-coverage") == 0)
+        return exerciseCoverage();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

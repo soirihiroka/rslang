@@ -63,7 +63,7 @@ impl BufferTarget<'_> {
         matches!(self.layout.target, t::SPIRV | t::SPIRV_ASM)
             && self.options.should_emit_spirv_directly()
     }
-    fn emit_llvm(self) -> bool {
+    pub(crate) fn emit_llvm(self) -> bool {
         self.options
             .get_int_option(CompilerOptionName::EmitCPUMethod)
             == EMIT_CPU_VIA_LLVM

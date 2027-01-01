@@ -453,6 +453,9 @@ pub mod ir_lower_append_consume_structured_buffer;
 #[path = "../source/slang/ir-passes/slang-ir-metadata.rs"]
 pub mod ir_metadata;
 
+#[path = "../source/slang/ir-passes/slang-ir-coverage-instrument.rs"]
+pub mod ir_coverage_instrument;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 
