@@ -234,6 +234,12 @@ pub mod ir_autodiff_region;
 #[path = "../source/slang/ir-passes/slang-ir-detect-uninitialized-resources.rs"]
 pub mod ir_detect_uninitialized_resources;
 
+#[path = "../source/slang/ir-passes/slang-ir-glsl-liveness.rs"]
+pub mod ir_glsl_liveness;
+
+#[path = "../source/slang/ir-passes/slang-ir-lower-defer.rs"]
+pub mod ir_lower_defer;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

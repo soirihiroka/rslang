@@ -2890,7 +2890,7 @@ impl IrBuilder<'_> {
 
     pub fn get_ref_param_type(
         &mut self,
-        value: InstId,
+        value: impl Into<Option<InstId>>,
         access: AccessQualifier,
         address_space: AddressSpace,
     ) -> Result<InstId, IrError> {
@@ -5731,6 +5731,21 @@ impl IrBuilder<'_> {
             self.module.set_scratch_data(id, value)?;
         }
         Ok(())
+    }
+
+    /// Consume the current tree before rewriting a function's control flow.
+    /// Only a preexisting cached tree needs to be restored on rollback.
+    pub(crate) fn take_dominator_tree(
+        &mut self,
+        code: InstId,
+    ) -> Result<Option<Arc<DominatorTree>>, IrError> {
+        if let Some(tree) = self.module.dominator_trees.remove(&code) {
+            if self.transaction_depth != 0 {
+                self.undo.push(GraphUndo::RemovedDominatorTree(code, tree.clone()));
+            }
+            return Ok(tree);
+        }
+        Ok(compute_dominator_tree(self.module(), code)?.map(Arc::new))
     }
 
     pub(crate) fn invalidate_all_analysis(&mut self) {

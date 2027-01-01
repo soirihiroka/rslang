@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-glsl-liveness.h"
+#include "slang/ir-passes/slang-ir-lower-defer.h"
 #include "slang/ir-passes/slang-ir-autodiff-region.h"
 #include "slang/ir-passes/slang-ir-detect-uninitialized-resources.h"
 #include "slang/ir-passes/slang-ir-specialize-stage-switch.h"
@@ -6348,6 +6350,141 @@ static int exerciseRegionResources()
     return 0;
 }
 
+static int exerciseLifetime()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto v = b.getVoidType();
+        auto i = b.getIntType();
+        auto fp = b.getFloatType();
+        auto sig = b.getFuncType(0, nullptr, v);
+        for (int n = 0; n < 2; ++n)
+        {
+            b.setInsertInto(m->getModuleInst());
+            auto f = b.createFunc();
+            f->setFullType(sig);
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto x = b.emitVar(i);
+            auto y = b.emitVar(fp);
+            b.emitLiveRangeStart(x);
+            b.emitLiveRangeStart(y);
+            b.emitLiveRangeEnd(y);
+            b.emitLiveRangeEnd(x);
+            b.emitLiveRangeStart(b.getIntValue(7));
+            IRInst* element = nullptr;
+            auto ptr = b.getType(kIROp_PtrType, 1, &element);
+            b.emitLiveRangeStart(b.getPoison(ptr));
+            b.emitReturn();
+        }
+        applyGLSLLiveness(m);
+        applyGLSLLiveness(m);
+        for (auto g : m->getGlobalInsts())
+            if (auto f = as<IRFunc>(g))
+                showFunction(f, sources);
+    }
+    for (int mode = 0; mode < 7; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        DiagnosticSink sink(&sources, nullptr);
+        b.setInsertInto(m->getModuleInst());
+        auto v = b.getVoidType();
+        auto i = b.getIntType();
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto f = b.createFunc();
+        auto sig = b.getFuncType(0, nullptr, v);
+        auto control = b.createFunc();
+        control->setFullType(sig);
+        b.setInsertInto(control);
+        b.emitBlock();
+        b.emitReturn();
+        b.setInsertInto(m->getModuleInst());
+        if (mode == 2)
+        {
+            IRInst* error = i;
+            auto attr = b.getAttr(kIROp_FuncThrowTypeAttr, 1, &error);
+            sig = b.getFuncType(0, nullptr, v, attr);
+        }
+        f->setFullType(sig);
+        b.setInsertInto(f);
+        auto start = b.emitBlock();
+        auto clean = b.emitBlock();
+        auto merge = b.emitBlock();
+        auto end = b.emitBlock();
+        auto extra = mode >= 4 ? b.emitBlock() : nullptr;
+        auto innerMerge = mode == 6 ? b.emitBlock() : nullptr;
+        b.setInsertInto(start);
+        auto x = b.emitVar(i);
+        b.emitDefer(clean, merge, end);
+        b.setInsertInto(clean);
+        auto value = b.emitAdd(i, one, two);
+        if (mode == 5)
+        {
+            b.emitBranch(extra);
+            b.setInsertInto(extra);
+        }
+        b.emitStore(x, value);
+        b.emitBranch(merge);
+        b.setInsertInto(merge);
+        switch (mode)
+        {
+        case 0:
+            b.emitReturn();
+            break;
+        case 1:
+            b.emitDiscard();
+            b.emitReturn();
+            break;
+        case 2:
+            b.emitThrow(one);
+            break;
+        case 3:
+            b.emitBranch(end);
+            break;
+        case 4:
+            b.emitBranch(b.getBoolValue(true), end, extra);
+            b.setInsertInto(extra);
+            b.emitBranch(end);
+            break;
+        case 5:
+            {
+                IRInst* message = b.getStringValue(toSlice("defer cleanup"));
+                b.emitIntrinsicInst(v, kIROp_Abort, 1, &message);
+            }
+            b.emitStore(x, two);
+            b.emitReturn();
+            break;
+        case 6:
+            b.emitDefer(extra, innerMerge, end);
+            b.setInsertInto(extra);
+            b.emitStore(x, two);
+            b.emitBranch(innerMerge);
+            b.setInsertInto(innerMerge);
+            b.emitBranch(end);
+            break;
+        }
+        b.setInsertInto(end);
+        b.emitReturn();
+        if (mode == 2)
+            lowerErrorHandling(m, &sink);
+        auto tree = m->findOrCreateDominatorTree(control);
+        m->findOrCreateDominatorTree(f);
+        lowerDefer(m, &sink);
+        std::cout << sink.getErrorCount() << ' ' << (m->findDominatorTree(f) == nullptr)
+                  << (m->findDominatorTree(control) == tree) << '\n';
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -6382,6 +6519,8 @@ int main(int argc, char** argv)
         return exerciseStageCaps();
     if (argc == 2 && std::strcmp(argv[1], "ir-regions-resources") == 0)
         return exerciseRegionResources();
+    if (argc == 2 && std::strcmp(argv[1], "ir-lifetimes") == 0)
+        return exerciseLifetime();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

@@ -10670,3 +10670,202 @@ fn native_and_rust_match_indexed_regions_and_resource_construction()
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_glsl_lifetimes_and_deferred_exits() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink, ir::IrBuilder, ir_glsl_liveness::apply_glsl_liveness,
+        ir_lower_defer::lower_defer,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let fp = b.get_type(IrOp::FloatType, &[])?;
+        let sig = b.get_func_type(v, &[], None)?;
+        for _ in 0..2 {
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let f = b.create_func()?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let x = b.emit_var(i, None)?;
+            let y = b.emit_var(fp, None)?;
+            b.emit_live_range_start(x)?;
+            b.emit_live_range_start(y)?;
+            b.emit_live_range_end(y)?;
+            b.emit_live_range_end(x)?;
+            let seven = b.get_default_int_value(7)?;
+            b.emit_live_range_start(seven)?;
+            let ptr = b.get_type(IrOp::PtrType, &[None])?;
+            let opaque = b.get_poison(ptr)?;
+            b.emit_live_range_start(opaque)?;
+            b.emit_return()?;
+        }
+        apply_glsl_liveness(&mut m)?;
+        apply_glsl_liveness(&mut m)?;
+        let mut functions = 0;
+        for f in m.children(root)? {
+            if m.require(f)?.op() == IrOp::Func {
+                show_function(&m, f, &sources, &mut output);
+                functions += 1;
+            }
+        }
+        assert_eq!(functions, 7);
+    }
+    for mode in 0..7 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let f = b.create_func()?;
+        let mut sig = b.get_func_type(v, &[], None)?;
+        let control = b.create_func()?;
+        b.set_full_type(control, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(control));
+        b.emit_block()?;
+        b.emit_return()?;
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        if mode == 2 {
+            let attr = b.get_attr(IrOp::FuncThrowTypeAttr, &[Some(i)])?;
+            sig = b.get_func_type(v, &[], Some(attr))?;
+        }
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let start = b.emit_block()?;
+        let clean = b.emit_block()?;
+        let merge = b.emit_block()?;
+        let end = b.emit_block()?;
+        let extra = (mode >= 4).then(|| b.emit_block()).transpose()?;
+        let inner_merge = (mode == 6).then(|| b.emit_block()).transpose()?;
+        b.set_insert_location(InsertLocation::AtEnd(start));
+        let x = b.emit_var(i, None)?;
+        b.emit_defer(clean, merge, end)?;
+        b.set_insert_location(InsertLocation::AtEnd(clean));
+        let value = b.emit_add(i, one, two)?;
+        if mode == 5 {
+            b.emit_branch(extra.unwrap(), &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(extra.unwrap()));
+        }
+        b.emit_store(x, value)?;
+        b.emit_branch(merge, &[])?;
+        b.set_insert_location(InsertLocation::AtEnd(merge));
+        match mode {
+            0 => b.emit_return()?,
+            1 => {
+                b.emit_discard()?;
+                b.emit_return()?
+            }
+            2 => b.emit_throw(Some(one))?,
+            3 => b.emit_branch(end, &[])?,
+            4 => {
+                let flag = b.get_bool_value(true)?;
+                b.emit_conditional_branch(flag, end, extra.unwrap())?;
+                b.set_insert_location(InsertLocation::AtEnd(extra.unwrap()));
+                b.emit_branch(end, &[])?
+            }
+            5 => {
+                let message = b.get_string_value(b"defer cleanup")?;
+                b.emit_inst(IrOp::Abort, Some(v), &[Some(message)])?;
+                b.emit_store(x, two)?;
+                b.emit_return()?
+            }
+            6 => {
+                let cleanup = extra.unwrap();
+                let after = inner_merge.unwrap();
+                b.emit_defer(cleanup, after, end)?;
+                b.set_insert_location(InsertLocation::AtEnd(cleanup));
+                b.emit_store(x, two)?;
+                b.emit_branch(after, &[])?;
+                b.set_insert_location(InsertLocation::AtEnd(after));
+                b.emit_branch(end, &[])?
+            }
+            _ => unreachable!(),
+        };
+        b.set_insert_location(InsertLocation::AtEnd(end));
+        b.emit_return()?;
+        if mode == 2 {
+            crate::ir_lower_error_handling::lower_error_handling(&mut m, &mut sink)?;
+        }
+        let tree = m.find_or_create_dominator_tree(control)?.unwrap();
+        m.find_or_create_dominator_tree(f)?;
+        lower_defer(&mut m, &mut sink)?;
+        writeln!(
+            output,
+            "{} {}{}",
+            sink.error_count(),
+            u8::from(m.find_dominator_tree(f).is_none()),
+            u8::from(std::sync::Arc::ptr_eq(&tree, &m.find_dominator_tree(control).unwrap()))
+        )
+        .unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-lifetimes")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_defer_restores_blocks_and_cached_dominators() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_lower_defer::lower_defer,
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let f = b.create_func()?;
+    let void = b.get_type(IrOp::VoidType, &[])?;
+    let sig = b.get_func_type(void, &[], None)?;
+    b.set_full_type(f, sig)?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    let entry = b.emit_block()?;
+    let first = b.emit_block()?;
+    let second = b.emit_block()?;
+    let merge = b.emit_block()?;
+    let end = b.emit_block()?;
+    b.set_insert_location(InsertLocation::AtEnd(entry));
+    let defer = b.emit_defer(first, merge, end)?;
+    b.set_insert_location(InsertLocation::AtEnd(first));
+    // No unconditional jump to the merge exists in this cleanup.
+    let flag = b.get_bool_value(true)?;
+    b.emit_conditional_branch(flag, second, merge)?;
+    for block in [second, merge, end] {
+        b.set_insert_location(InsertLocation::AtEnd(block));
+        b.emit_return()?;
+    }
+    let original = m.children(f)?.collect::<Vec<_>>();
+    let tree = m.find_or_create_dominator_tree(f)?.unwrap();
+    let mut sink = DiagnosticSink::new(None, None);
+    assert_eq!(lower_defer(&mut m, &mut sink), Err(IrError::InvalidControlFlow));
+    assert_eq!(m.children(f)?.collect::<Vec<_>>(), original);
+    assert_eq!(m.block_terminator(entry)?, Some(defer));
+    assert!(std::sync::Arc::ptr_eq(&tree, &m.find_dominator_tree(f).unwrap()));
+    Ok(())
+}
