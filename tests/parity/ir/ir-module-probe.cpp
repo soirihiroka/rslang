@@ -14622,7 +14622,9 @@ static int exerciseResourceSelections()
                     else if (mode == 48)
                     {
                         auto v = value(r);
-                        auto t = pick(s, y, element(arr, v), element(arr, n));
+                        auto first = element(arr, v);
+                        auto second = element(arr, n);
+                        auto t = pick(s, y, first, second);
                         b.emitReturn(value(t));
                     }
                     else if (mode == 49)
