@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-float-non-uniform-resource-index.h"
 #include "slang/ir-passes/slang-ir-liveness.h"
 #include "slang/ir-passes/slang-ir-explicit-global-init.h"
 #include "slang/ir-passes/slang-ir-constexpr.h"
@@ -12969,6 +12970,217 @@ static int exerciseLiveness()
     return 0;
 }
 
+static int exerciseNonUniformIndex()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int spirv = 0; spirv < 2; spirv++)
+        for (int mode = 0; mode < 47; mode++)
+        {
+            auto stage = spirv ? NonUniformResourceIndexFloatMode::SPIRV
+                               : NonUniformResourceIndexFloatMode::Textual;
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            b.setInsertInto(m->getModuleInst());
+            IRType* i = b.getIntType();
+            auto u = b.getUIntType();
+            auto zero = b.getIntValue(0);
+            auto one = b.getIntValue(1);
+            auto two = b.getIntValue(2);
+            auto shape = b.getType(kIROp_TextureShape2DType);
+            IRInst* args[] = {i, shape, zero, zero, zero, one, zero, b.getIntValue(u, 1), zero};
+            auto combined = b.getType(kIROp_TextureType, 9, args);
+            args[7] = b.getIntValue(u, 0);
+            auto tex = b.getType(kIROp_TextureType, 9, args);
+            auto sampler = b.getType(kIROp_SamplerStateType);
+            auto vec = b.getVectorType(u, 2);
+            auto arr = b.getArrayType(sampler, two);
+            auto ptr = b.getPtrType(sampler);
+            auto resources = b.createGlobalParam(arr);
+            auto other = b.createGlobalParam(arr);
+            auto storage = b.createGlobalVar(arr);
+            auto texture = b.createGlobalParam(tex);
+            auto state = b.createGlobalParam(sampler);
+            auto address = b.createGlobalVar(sampler);
+            auto key = b.createStructKey();
+            IRInst* images = nullptr;
+            if (mode == 45)
+                images = b.createGlobalParam(b.getArrayType(tex, two));
+            if (mode == 46)
+            {
+                auto generic = b.emitGeneric();
+                b.setInsertInto(generic);
+                b.emitBlock();
+            }
+            auto f = b.createFunc();
+            if (mode == 46)
+                b.emitReturn(f);
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto index = b.emitParam(i);
+            auto raw = [&](IRType* ty, IROp op, std::initializer_list<IRInst*> operands)
+            { return b.emitIntrinsicInst(ty, op, operands.size(), operands.begin()); };
+            auto mark = [&](IRInst* v) { return b.emitNonUniformResourceIndexInst(v); };
+            auto get = [&](IRInst* v) { return raw(sampler, kIROp_GetElement, {resources, v}); };
+            IRInst* result = one;
+            IRInst* single = nullptr;
+            IRInst* unaffected = nullptr;
+            if (mode == 0 || mode == 46)
+                result = get(mark(index));
+            if (mode == 1)
+                result = b.emitLoad(sampler, b.emitElementAddress(ptr, storage, mark(index)));
+            if (mode == 2)
+                result = mark(state);
+            if (mode == 3)
+            {
+                single = mark(mark(index));
+                result = get(single);
+            }
+            if (mode == 4)
+                result = get(raw(u, kIROp_IntCast, {mark(index)}));
+            if (mode == 5)
+                result = raw(vec, kIROp_CastDescriptorHandleToUInt2, {mark(state)});
+            if (mode == 6)
+                result = raw(u, kIROp_Swizzle, {mark(b.getPoison(vec)), zero});
+            if (mode == 7 || mode == 8)
+                result = b.emitMakeCombinedTextureSampler(
+                    combined,
+                    mode == 7 ? mark(texture) : texture,
+                    mode == 8 ? mark(state) : state);
+            if (mode == 9 || mode == 10)
+            {
+                auto pair = b.emitMakeCombinedTextureSampler(combined, texture, state);
+                result =
+                    raw(mode == 9 ? tex : sampler,
+                        mode == 9 ? kIROp_CombinedTextureSamplerGetTexture
+                                  : kIROp_CombinedTextureSamplerGetSampler,
+                        {mark(pair)});
+            }
+            if (mode == 11)
+                result =
+                    raw(b.getPtrType(i), kIROp_ImageTexelPointer, {mark(texture), index, zero});
+            if (mode == 12)
+                result = b.emitLoad(sampler, mark(address));
+            if (mode == 13)
+                result = raw(ptr, kIROp_GetLegalizedSPIRVGlobalParamAddr, {mark(state)});
+            if (mode == 14)
+                result = raw(sampler, kIROp_GetElement, {mark(resources), index});
+            if (mode == 15)
+                result = raw(ptr, kIROp_GetElementPtr, {mark(storage), index});
+            if (mode == 16)
+                result = raw(i, kIROp_Select, {b.getBoolValue(true), mark(index), one});
+            if (mode == 17)
+            {
+                auto shared = mark(index);
+                result = get(b.emitAdd(i, shared, shared));
+            }
+            if (mode == 18)
+                mark(index);
+            if (mode >= 19 && mode <= 30)
+            {
+                IROp ops[] = {
+                    kIROp_Add,
+                    kIROp_Sub,
+                    kIROp_Mul,
+                    kIROp_Div,
+                    kIROp_IRem,
+                    kIROp_Lsh,
+                    kIROp_Rsh,
+                    kIROp_BitAnd,
+                    kIROp_BitOr,
+                    kIROp_BitXor,
+                    kIROp_BitNot,
+                    kIROp_Neg};
+                auto op = ops[mode - 19];
+                auto v = mark(index);
+                result = get(mode >= 29 ? raw(i, op, {v}) : raw(i, op, {v, one}));
+            }
+            if (mode == 31)
+            {
+                b.addSPIRVNonUniformResourceDecoration(resources);
+                result = get(zero);
+                unaffected = raw(sampler, kIROp_GetElement, {other, zero});
+            }
+            if (mode >= 32 && mode <= 34)
+            {
+                auto elem = b.emitElementAddress(ptr, storage, index);
+                b.addSPIRVNonUniformResourceDecoration(
+                    mode == 32   ? static_cast<IRInst*>(storage)
+                    : mode == 33 ? static_cast<IRInst*>(index)
+                                 : elem);
+                result = b.emitLoad(sampler, elem);
+            }
+            if (mode == 35 || mode == 36)
+            {
+                b.addSPIRVNonUniformResourceDecoration(resources);
+                result =
+                    raw(mode == 35 ? static_cast<IRType*>(ptr) : sampler,
+                        mode == 35 ? kIROp_FieldAddress : kIROp_FieldExtract,
+                        {resources, key});
+            }
+            if (mode == 37)
+            {
+                b.addSPIRVNonUniformResourceDecoration(texture);
+                result = raw(i, kIROp_ImageSubscript, {texture, index, zero});
+            }
+            if (mode == 38)
+            {
+                b.addSPIRVNonUniformResourceDecoration(index);
+                result = raw(ptr, kIROp_RWStructuredBufferGetElementPtr, {storage, index});
+            }
+            if (mode == 39)
+                result = mark(b.emitLoad(sampler, address));
+            if (mode == 40)
+            {
+                auto shared = mark(index);
+                get(shared);
+                result = get(b.emitAdd(i, shared, one));
+            }
+            if (mode == 41)
+                result = mark(b.emitLoad(sampler, b.emitElementAddress(ptr, storage, index)));
+            if (mode == 42)
+                result = b.emitMakeCombinedTextureSampler(combined, mark(texture), nullptr);
+            if (mode == 43)
+                result = b.emitMakeCombinedTextureSampler(combined, nullptr, mark(state));
+            if (mode == 44)
+                b.emitMakeCombinedTextureSampler(nullptr, mark(texture), state);
+            if (mode == 45)
+            {
+                auto selected = raw(tex, kIROp_GetElement, {images, mark(index)});
+                auto legalized =
+                    raw(b.getPtrType(tex), kIROp_GetLegalizedSPIRVGlobalParamAddr, {selected});
+                result = raw(b.getPtrType(i), kIROp_ImageTexelPointer, {legalized, index, zero});
+            }
+            f->setFullType(b.getFuncType(1, &i, result->getDataType()));
+            b.emitReturn(result);
+            if (single)
+                processNonUniformResourceIndex(single, stage);
+            else
+                floatNonUniformResourceIndex(m, stage);
+            auto dump = [&](int phase)
+            {
+                std::cout << "case " << spirv << " " << mode << " " << phase << " ";
+                IRInst* observed[] =
+                    {zero, index, resources, other, storage, texture, state, address, unaffected};
+                for (auto id : observed)
+                    std::cout
+                        << (id && id->findDecoration<IRSPIRVNonUniformResourceDecoration>() ? 1
+                                                                                            : 0);
+                std::cout << "\n";
+                showFunction(f, sources);
+            };
+            dump(0);
+            if (spirv)
+            {
+                propagateNonUniformDecorations(m);
+                dump(1);
+            }
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -13091,6 +13303,8 @@ int main(int argc, char** argv)
         return exerciseExplicitGlobalInit();
     if (argc == 2 && std::strcmp(argv[1], "ir-liveness") == 0)
         return exerciseLiveness();
+    if (argc == 2 && std::strcmp(argv[1], "ir-non-uniform-index") == 0)
+        return exerciseNonUniformIndex();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

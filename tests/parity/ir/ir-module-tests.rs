@@ -19495,3 +19495,286 @@ fn liveness_direct_back_edge_visits_start_prefix_once() -> Result<(), crate::ir:
     assert_eq!(end.next(), Some(back));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_non_uniform_index() -> Result<(), crate::ir::IrError> {
+    use crate::{ir::IrBuilder, ir_float_non_uniform_resource_index::*};
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for spirv in 0..=1 {
+        for mode in 0..47 {
+            let stage = if spirv == 1 {
+                NonUniformResourceIndexFloatMode::Spirv
+            } else {
+                NonUniformResourceIndexFloatMode::Textual
+            };
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let u = b.get_type(IrOp::UIntType, &[])?;
+            let zero = b.get_default_int_value(0)?;
+            let one = b.get_default_int_value(1)?;
+            let two = b.get_default_int_value(2)?;
+            let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+            let mut args = [
+                i,
+                shape,
+                zero,
+                zero,
+                zero,
+                one,
+                zero,
+                b.get_int_value(u, 1)?,
+                zero,
+            ]
+            .map(Some);
+            let combined = b.get_type(IrOp::TextureType, &args)?;
+            args[7] = Some(b.get_int_value(u, 0)?);
+            let tex = b.get_type(IrOp::TextureType, &args)?;
+            let sampler = b.get_type(IrOp::SamplerStateType, &[])?;
+            let vec = b.get_vector_type(u, 2)?;
+            let arr = b.get_array_type(sampler, Some(two), None)?;
+            let ptr = b.get_type(IrOp::PtrType, &[Some(sampler)])?;
+            let resources = b.create_global_param(Some(arr))?;
+            let other = b.create_global_param(Some(arr))?;
+            let storage = b.create_global_var(arr, None)?;
+            let texture = b.create_global_param(Some(tex))?;
+            let state = b.create_global_param(Some(sampler))?;
+            let address = b.create_global_var(sampler, None)?;
+            let key = b.create_struct_key()?;
+            let images = if mode == 45 {
+                let array = b.get_array_type(tex, Some(two), None)?;
+                Some(b.create_global_param(Some(array))?)
+            } else {
+                None
+            };
+            if mode == 46 {
+                let generic = b.emit_generic()?;
+                b.set_insert_location(InsertLocation::AtEnd(generic));
+                b.emit_block()?;
+            }
+            let f = b.create_func()?;
+            if mode == 46 {
+                b.emit_return_value(Some(f))?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let index = b.emit_param(Some(i))?;
+            macro_rules! raw{($ty:expr,$op:expr,$($arg:expr),+)=>{{let ty=$ty;let args=[$($arg),+].map(Some);b.emit_inst($op,Some(ty),&args)?}};}
+            macro_rules! mark {
+                ($value:expr) => {{
+                    let input = $value;
+                    b.emit_non_uniform_resource_index_inst(input)?
+                }};
+            }
+            macro_rules! get {
+                ($value:expr) => {
+                    raw!(sampler, IrOp::GetElement, resources, $value)
+                };
+            }
+            let mut single = None;
+            let mut unaffected = None;
+            let result = match mode {
+                0 | 46 => get!(mark!(index)),
+                1 => {
+                    let v = mark!(index);
+                    let elem = b.emit_element_address_as(ptr, storage, v)?;
+                    b.emit_load_as(Some(sampler), elem)?
+                }
+                2 => mark!(state),
+                3 => {
+                    let v = mark!(mark!(index));
+                    single = Some(v);
+                    get!(v)
+                }
+                4 => get!(raw!(u, IrOp::IntCast, mark!(index))),
+                5 => raw!(vec, IrOp::CastDescriptorHandleToUInt2, mark!(state)),
+                6 => raw!(u, IrOp::Swizzle, mark!(b.get_poison(vec)?), zero),
+                7 | 8 => {
+                    let t = if mode == 7 { mark!(texture) } else { texture };
+                    let s = if mode == 8 { mark!(state) } else { state };
+                    b.emit_make_combined_texture_sampler(combined, t, s)?
+                }
+                9 | 10 => {
+                    let pair = b.emit_make_combined_texture_sampler(combined, texture, state)?;
+                    if mode == 9 {
+                        raw!(tex, IrOp::CombinedTextureSamplerGetTexture, mark!(pair))
+                    } else {
+                        raw!(sampler, IrOp::CombinedTextureSamplerGetSampler, mark!(pair))
+                    }
+                }
+                11 => raw!(
+                    b.get_type(IrOp::PtrType, &[Some(i)])?,
+                    IrOp::ImageTexelPointer,
+                    mark!(texture),
+                    index,
+                    zero
+                ),
+                12 => {
+                    let marked = mark!(address);
+                    b.emit_load_as(Some(sampler), marked)?
+                }
+                13 => raw!(ptr, IrOp::GetLegalizedSPIRVGlobalParamAddr, mark!(state)),
+                14 => raw!(sampler, IrOp::GetElement, mark!(resources), index),
+                15 => raw!(ptr, IrOp::GetElementPtr, mark!(storage), index),
+                16 => raw!(i, IrOp::Select, b.get_bool_value(true)?, mark!(index), one),
+                17 => {
+                    let shared = mark!(index);
+                    get!(b.emit_add(i, shared, shared)?)
+                }
+                18 => {
+                    mark!(index);
+                    one
+                }
+                19..=30 => {
+                    let ops = [
+                        IrOp::Add,
+                        IrOp::Sub,
+                        IrOp::Mul,
+                        IrOp::Div,
+                        IrOp::IRem,
+                        IrOp::Lsh,
+                        IrOp::Rsh,
+                        IrOp::BitAnd,
+                        IrOp::BitOr,
+                        IrOp::BitXor,
+                        IrOp::BitNot,
+                        IrOp::Neg,
+                    ];
+                    let op = ops[mode - 19];
+                    let v = mark!(index);
+                    let arithmetic = if mode >= 29 {
+                        raw!(i, op, v)
+                    } else {
+                        raw!(i, op, v, one)
+                    };
+                    get!(arithmetic)
+                }
+                31 => {
+                    b.add_spirv_non_uniform_resource_decoration(resources)?;
+                    let first = get!(zero);
+                    unaffected = Some(raw!(sampler, IrOp::GetElement, other, zero));
+                    first
+                }
+                32..=34 => {
+                    let elem = b.emit_element_address_as(ptr, storage, index)?;
+                    b.add_spirv_non_uniform_resource_decoration(match mode {
+                        32 => storage,
+                        33 => index,
+                        _ => elem,
+                    })?;
+                    b.emit_load_as(Some(sampler), elem)?
+                }
+                35 | 36 => {
+                    b.add_spirv_non_uniform_resource_decoration(resources)?;
+                    if mode == 35 {
+                        raw!(ptr, IrOp::FieldAddress, resources, key)
+                    } else {
+                        raw!(sampler, IrOp::FieldExtract, resources, key)
+                    }
+                }
+                37 => {
+                    b.add_spirv_non_uniform_resource_decoration(texture)?;
+                    raw!(i, IrOp::ImageSubscript, texture, index, zero)
+                }
+                38 => {
+                    b.add_spirv_non_uniform_resource_decoration(index)?;
+                    raw!(ptr, IrOp::RWStructuredBufferGetElementPtr, storage, index)
+                }
+                39 => mark!(b.emit_load_as(Some(sampler), address)?),
+                40 => {
+                    let shared = mark!(index);
+                    get!(shared);
+                    get!(b.emit_add(i, shared, one)?)
+                }
+                41 => {
+                    let elem = b.emit_element_address_as(ptr, storage, index)?;
+                    mark!(b.emit_load_as(Some(sampler), elem)?)
+                }
+                42 => {
+                    let v = mark!(texture);
+                    b.emit_make_combined_texture_sampler(combined, v, None)?
+                }
+                43 => {
+                    let v = mark!(state);
+                    b.emit_make_combined_texture_sampler(combined, None, v)?
+                }
+                44 => {
+                    let v = mark!(texture);
+                    b.emit_make_combined_texture_sampler(None, v, state)?;
+                    one
+                }
+                45 => {
+                    let selected = raw!(tex, IrOp::GetElement, images.unwrap(), mark!(index));
+                    let legal = raw!(
+                        b.get_type(IrOp::PtrType, &[Some(tex)])?,
+                        IrOp::GetLegalizedSPIRVGlobalParamAddr,
+                        selected
+                    );
+                    raw!(
+                        b.get_type(IrOp::PtrType, &[Some(i)])?,
+                        IrOp::ImageTexelPointer,
+                        legal,
+                        index,
+                        zero
+                    )
+                }
+                _ => unreachable!(),
+            };
+            let sig = b.get_func_type(b.module().data_type(result)?, &[i], None)?;
+            b.set_full_type(f, sig)?;
+            b.emit_return_value(Some(result))?;
+            if let Some(marker) = single {
+                process_non_uniform_resource_index(&mut m, marker, stage)?;
+            } else {
+                float_non_uniform_resource_index(&mut m, stage)?;
+            }
+            for phase in 0..=spirv {
+                if phase == 1 {
+                    propagate_non_uniform_decorations(&mut m)?;
+                }
+                write!(output, "case {spirv} {mode} {phase} ").unwrap();
+                for id in [
+                    zero, index, resources, other, storage, texture, state, address,
+                ]
+                .map(Some)
+                .into_iter()
+                .chain([unaffected])
+                {
+                    let marked = match id {
+                        Some(id) => m
+                            .find_decoration(id, IrOp::SPIRVNonUniformResourceDecoration)?
+                            .is_some(),
+                        None => false,
+                    };
+                    if id == Some(zero) || id == unaffected {
+                        assert!(!marked);
+                    }
+                    output.push(if marked { b'1' } else { b'0' });
+                }
+                output.push(b'\n');
+                show_function(&m, f, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-non-uniform-index")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

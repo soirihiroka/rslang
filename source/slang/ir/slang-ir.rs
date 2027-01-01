@@ -3510,14 +3510,14 @@ impl IrBuilder<'_> {
 
     pub fn emit_make_combined_texture_sampler(
         &mut self,
-        ty: InstId,
-        texture: InstId,
-        sampler: InstId,
+        ty: impl Into<Option<InstId>>,
+        texture: impl Into<Option<InstId>>,
+        sampler: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
         self.emit_inst(
             IrOp::MakeCombinedTextureSampler,
-            Some(ty),
-            &[Some(texture), Some(sampler)],
+            ty.into(),
+            &[texture.into(), sampler.into()],
         )
     }
 
@@ -8215,6 +8215,24 @@ impl IrBuilder<'_> {
             Some(ty),
             &[Some(buffer), index.into()],
         )
+    }
+
+    /// IR constants are interned. Marking one index would also mark every
+    /// unrelated access that uses the same dynamically uniform constant.
+    pub fn add_spirv_non_uniform_resource_decoration(
+        &mut self,
+        value: InstId,
+    ) -> Result<(), IrError> {
+        if self
+            .module
+            .match_through_attributed_type(Some(value), |op| {
+                op.is_in(IrOp::FirstConstant, IrOp::LastConstant)
+            })?
+            .is_none()
+        {
+            self.add_decoration(value, IrOp::SPIRVNonUniformResourceDecoration, &[])?;
+        }
+        Ok(())
     }
 
     pub fn emit_non_uniform_resource_index_inst(
