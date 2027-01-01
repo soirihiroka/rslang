@@ -9029,13 +9029,13 @@ static int exerciseMatrixTypes()
 }
 
 
-static int exerciseSimplifyCfg()
+static int exerciseSimplifyCfg(int mode)
 {
     RefPtr<Session> session = new Session();
     session->init();
     SourceManager sources;
     sources.initialize(nullptr, nullptr);
-    for (int mode = 0; mode < 24; mode++)
+    std::cerr << "building CFG\n";
     {
         auto m = IRModule::create(session);
         IRBuilder b(m);
@@ -9208,13 +9208,16 @@ static int exerciseSimplifyCfg()
         }
         // Retain the tree in the module. With a null argument the pinned helper
         // assigns a temporary RefPtr to a raw pointer before traversing it.
+        std::cerr << "analyzing CFG\n";
         auto tree = m->findOrCreateDominatorTree(f);
         int trivial = candidate ? int(isTrivialSingleIterationLoop(tree, f, candidate)) : -1;
+        std::cerr << "simplifying CFG\n";
         bool changed = mode == 20 ? simplifyCFG(generic, options)
                        : mode % 2 ? simplifyCFG(m, options)
                                   : simplifyCFG(f, options);
         std::cout << mode << " " << trivial << " " << int(changed) << " "
                   << int(m->findDominatorTree(f) != nullptr) << "\n";
+        std::cerr << "dumping CFG\n";
         showFunction(f, sources);
     }
     return 0;
@@ -9394,8 +9397,8 @@ int main(int argc, char** argv)
         return exerciseGlobalValues();
     if (argc == 2 && std::strcmp(argv[1], "ir-matrices") == 0)
         return exerciseMatrixTypes();
-    if (argc == 2 && std::strcmp(argv[1], "ir-cfg-simplify") == 0)
-        return exerciseSimplifyCfg();
+    if (argc == 3 && std::strcmp(argv[1], "ir-cfg-simplify") == 0)
+        return exerciseSimplifyCfg(std::atoi(argv[2]));
     if (argc == 2 && std::strcmp(argv[1], "ir-single-return") == 0)
         return exerciseSingleReturn();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)

@@ -14405,9 +14405,10 @@ fn native_and_rust_match_cfg_simplification() -> Result<(), crate::ir::IrError> 
         },
     };
     use std::io::Write as _;
-    let mut output = Vec::new();
+    let mut failures = Vec::new();
     let sources = SourceManager::default();
     for mode in 0..24 {
+        let mut output = Vec::new();
         let mut m = IrModule::new();
         let root = m.root();
         let mut b = IrBuilder::new(&mut m);
@@ -14601,20 +14602,22 @@ fn native_and_rust_match_cfg_simplification() -> Result<(), crate::ir::IrError> 
         )
         .unwrap();
         show_function(&m, f, &sources, &mut output);
+        let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+            .arg("ir-cfg-simplify")
+            .arg(mode.to_string())
+            .output()
+            .unwrap();
+        if !native.status.success() || native.stdout != output {
+            failures.push(format!(
+                "CFG {mode} ({})\n{}Rust\n{}Native\n{}",
+                native.status,
+                String::from_utf8_lossy(&native.stderr),
+                String::from_utf8_lossy(&output),
+                String::from_utf8_lossy(&native.stdout)
+            ));
+        }
     }
-    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
-        .arg("ir-cfg-simplify")
-        .output()
-        .unwrap();
-    assert!(
-        native.status.success(),
-        "{}",
-        String::from_utf8_lossy(&native.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(output).unwrap(),
-        String::from_utf8(native.stdout).unwrap()
-    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 
