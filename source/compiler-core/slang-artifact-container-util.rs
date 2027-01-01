@@ -309,7 +309,7 @@ impl Reader<'_> {
     fn read_directory(&self, index: usize) -> Result<Option<Artifact>> {
         let dir = &self.entries[index];
         let mut artifact = None;
-        let mut groups = [None; 2];
+        let mut groups = [const { None }; 2];
         for i in dir.entries.clone().expect("expected a directory") {
             let entry = &self.entries[i];
             if let Some(range) = &entry.entries {
