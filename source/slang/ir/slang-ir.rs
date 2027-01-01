@@ -390,6 +390,18 @@ pub enum IrError {
     Capacity,
 }
 
+// Both legalization and builtin storage conversion append mappings to
+// ordered type caches. Rewind them with the IR that owns the cached IDs.
+trait TypeCache: Send + Sync {
+    fn rewind(&self, len: usize);
+}
+
+impl<T: Send> TypeCache for Mutex<IndexMap<InstId, T>> {
+    fn rewind(&self, len: usize) {
+        self.lock().unwrap().truncate(len);
+    }
+}
+
 enum GraphUndo {
     Use(UseId, IrUse),
     SourceLocation(InstId, SourceLoc),
@@ -401,10 +413,7 @@ enum GraphUndo {
         InstId,
         Option<Option<InstId>>,
     ),
-    LegalTypeCache(
-        Weak<Mutex<IndexMap<InstId, crate::legalize_types::LegalType>>>,
-        usize,
-    ),
+    LegalTypeCache(Weak<dyn TypeCache>, usize),
     LocalNumbering(Weak<Mutex<HashMap<u64, Vec<InstId>>>>, u64),
     Placement(InstId, InsertLocation),
     Replacement(InstId, Option<InstId>),
@@ -980,7 +989,7 @@ impl IrModule {
                 }
                 GraphUndo::LegalTypeCache(cache, len) => {
                     if let Some(cache) = cache.upgrade() {
-                        cache.lock().unwrap().truncate(len);
+                        cache.rewind(len);
                     }
                 }
                 GraphUndo::LocalNumbering(table, hash) => {
@@ -2183,14 +2192,14 @@ impl<'a> IrBuilder<'a> {
         ));
     }
 
-    pub(crate) fn record_legal_type_cache(
+    pub(crate) fn record_legal_type_cache<T: Send + 'static>(
         &mut self,
-        cache: &Arc<Mutex<IndexMap<InstId, crate::legalize_types::LegalType>>>,
+        cache: &Arc<Mutex<IndexMap<InstId, T>>>,
         len: usize,
     ) {
         if self.transaction_depth != 0 {
-            self.undo
-                .push(GraphUndo::LegalTypeCache(Arc::downgrade(cache), len));
+            let weak = Arc::downgrade(cache);
+            self.undo.push(GraphUndo::LegalTypeCache(weak, len));
         }
     }
 

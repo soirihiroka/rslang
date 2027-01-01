@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-cuda-builtin-types.h"
 #include "slang/ir-passes/slang-ir-any-value-inference.h"
 #include "slang/ir-passes/slang-ir-lower-tuple-types.h"
 #include "slang/ir-passes/slang-ir-loop-inversion.h"
@@ -8683,6 +8684,71 @@ static int exerciseAnyValue()
     return 0;
 }
 
+static int exerciseCudaStorage()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 10; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto scalar = b.getFloatType();
+        auto two = b.getIntValue(2);
+        auto three = b.getIntValue(3);
+        auto layout = b.getIntValue(
+            mode == 1 ? SLANG_MATRIX_LAYOUT_COLUMN_MAJOR : SLANG_MATRIX_LAYOUT_ROW_MAJOR);
+        IRInst* shape[] = {scalar, two, three, layout};
+        auto matrix = b.getType(kIROp_MatrixType, 4, shape);
+        auto vector = b.getVectorType(scalar, 3);
+        IRInst* elements[] = {vector, two};
+        auto array = b.getType(kIROp_ArrayType, 2, elements);
+        auto record = b.createStructType();
+        b.addNameHintDecoration(record, toSlice("Record"));
+        b.addNameHintDecoration(record, toSlice("Tagged"));
+        b.createStructField(record, b.createStructKey(), i);
+        if (mode == 4)
+        {
+            b.createStructField(record, b.createStructKey(), matrix);
+            b.createStructField(record, b.createStructKey(), array);
+            b.createStructField(record, b.createStructKey(), vector);
+            b.createStructField(record, b.createStructKey(), array);
+        }
+        if (mode == 7)
+        {
+            b.createStructField(record, b.createStructKey(), nullptr);
+            b.createStructField(record, b.createStructKey(), vector);
+        }
+        IRInst* strided[] = {i, two, b.getIntValue(16)};
+        auto scalarArray = b.getType(kIROp_ArrayType, 3, strided);
+        IRInst* raw[] = {nullptr, two};
+        auto rawArray = b.getType(kIROp_ArrayType, 2, raw);
+        IRInst* noCount[] = {i, nullptr};
+        auto unknown = b.getType(kIROp_ArrayType, 2, noCount);
+        IRType* types[] = {
+            matrix, matrix, vector, array, record, record, scalarArray, record, rawArray, unknown};
+
+        auto type = types[mode];
+        BuiltinTypeLoweringEnv env;
+        auto info = lowerType(&env, &b, type, String("_cuda"));
+        auto again = lowerType(&env, &b, type, String("_unused"));
+        std::cout << mode << ' ' << env.loweredTypes.getCount() << ' '
+                  << (info.originalType == type) << (info.loweredType == type)
+                  << (info.loweredInnerArrayType != nullptr)
+                  << (info.loweredInnerStructKey != nullptr)
+                  << (info.convertOriginalToLowered != nullptr)
+                  << (info.convertLoweredToOriginal != nullptr)
+                  << (info.loweredType == again.loweredType)
+                  << (info.convertOriginalToLowered == again.convertOriginalToLowered)
+                  << (info.convertLoweredToOriginal == again.convertLoweredToOriginal) << '\n';
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -8759,6 +8825,8 @@ int main(int argc, char** argv)
         return exerciseTuples();
     if (argc == 2 && std::strcmp(argv[1], "ir-any-value") == 0)
         return exerciseAnyValue();
+    if (argc == 2 && std::strcmp(argv[1], "ir-cuda-storage") == 0)
+        return exerciseCudaStorage();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

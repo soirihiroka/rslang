@@ -13862,3 +13862,122 @@ fn native_and_rust_match_any_value_inference() -> Result<(), crate::ir::IrDiagno
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_cuda_storage() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        compiler_options::{MATRIX_LAYOUT_COLUMN_MAJOR, MATRIX_LAYOUT_ROW_MAJOR},
+        ir::IrBuilder,
+        ir_lower_cuda_builtin_types::{BuiltinTypeLoweringEnv, lower_type},
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..10 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let scalar = b.get_type(IrOp::FloatType, &[])?;
+        let two = b.get_default_int_value(2)?;
+        let three = b.get_default_int_value(3)?;
+        let layout = b.get_default_int_value(i64::from(if mode == 1 {
+            MATRIX_LAYOUT_COLUMN_MAJOR
+        } else {
+            MATRIX_LAYOUT_ROW_MAJOR
+        }))?;
+        let matrix = b.get_type(IrOp::MatrixType, &[scalar, two, three, layout].map(Some))?;
+        let vector = b.get_vector_type(scalar, 3)?;
+        let array = b.get_array_type_base(IrOp::ArrayType, vector, Some(two), None)?;
+        let record = b.create_struct_type()?;
+        b.add_name_hint_decoration(record, b"Record")?;
+        b.add_name_hint_decoration(record, b"Tagged")?;
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(record), key, i)?;
+        if mode == 4 {
+            for field in [matrix, array, vector, array] {
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(record), key, field)?;
+            }
+        }
+        if mode == 7 {
+            for field in [None, Some(vector)] {
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(record), key, field)?;
+            }
+        }
+        let stride = b.get_default_int_value(16)?;
+        let scalar_array = b.get_array_type_base(IrOp::ArrayType, i, Some(two), Some(stride))?;
+        let raw = b.get_array_type_base(IrOp::ArrayType, None, Some(two), None)?;
+        let unknown = b.get_array_type_base(IrOp::ArrayType, i, None, None)?;
+        let ty = [
+            matrix, matrix, vector, array, record, record, scalar_array, record, raw, unknown,
+        ][mode];
+        let mut env = BuiltinTypeLoweringEnv::default();
+        let info = lower_type(&mut env, &mut b, ty, b"_cuda")?;
+        let again = lower_type(&mut env, &mut b, ty, b"_unused")?;
+        write!(output, "{} {} ", mode, env.cached_type_count()).unwrap();
+        for flag in [
+            info.original_type == Some(ty),
+            info.lowered_type == Some(ty),
+            info.lowered_inner_array_type.is_some(),
+            info.lowered_inner_struct_key.is_some(),
+            info.convert_original_to_lowered.is_some(),
+            info.convert_lowered_to_original.is_some(),
+            info.lowered_type == again.lowered_type,
+            info.convert_original_to_lowered == again.convert_original_to_lowered,
+            info.convert_lowered_to_original == again.convert_lowered_to_original,
+        ] {
+            write!(output, "{}", u8::from(flag)).unwrap();
+        }
+        writeln!(output).unwrap();
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-cuda-storage")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_outer_transaction_rewinds_cuda_type_cache() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_lower_cuda_builtin_types::{BuiltinTypeLoweringEnv, lower_type},
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let mut env = BuiltinTypeLoweringEnv::default();
+    let int = b.get_type(IrOp::IntType, &[])?;
+    let pair = b.get_vector_type(int, 2)?;
+    let triple = b.get_vector_type(int, 3)?;
+    let prev = lower_type(&mut env, &mut b, pair, b"")?;
+    let before = b.module().children(root)?.collect::<Vec<_>>();
+    let result = b.transact(|b| {
+        lower_type(&mut env, b, triple, b"_discarded")?;
+        assert_eq!(env.cached_type_count(), 2);
+        Err::<(), _>(IrError::InvalidOperand)
+    });
+    assert_eq!(result, Err(IrError::InvalidOperand));
+    assert!(b.module().children(root)?.eq(before));
+    assert_eq!(env.cached_type(pair), Some(prev));
+    assert!(env.cached_type(triple).is_none());
+    let retry = lower_type(&mut env, &mut b, triple, b"_retry")?;
+    assert_eq!(b.module().require(retry.convert_original_to_lowered.unwrap())?.op(), IrOp::Func);
+    Ok(())
+}
