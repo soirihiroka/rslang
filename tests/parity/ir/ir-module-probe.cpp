@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-legalize-vector-types.h"
+#include "slang/ir-passes/slang-ir-legalize-empty-array.h"
 #include "slang/ir-passes/slang-ir-legalize-composite-select.h"
 #include "slang/ir-passes/slang-ir-lower-dynamic-resource-heap.h"
 #include "slang/layout-and-binding/slang-type-layout.h"
@@ -5721,6 +5723,99 @@ static int exerciseCompositeSelect()
     return 0;
 }
 
+static int exerciseShapeLegalization()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 5; ++mode)
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        IRInst* shape[] = {i, b.getIntValue(mode % 3)};
+        if (mode == 1)
+            shape[1] = b.getType(kIROp_AttributedType, shape[1]);
+        bool array = mode >= 3;
+        auto ty = b.getType(array ? kIROp_ArrayType : kIROp_VectorType, 2, shape);
+        auto ptr = b.getPtrType(ty);
+        auto ip = b.getPtrType(i);
+        auto wide = b.getVectorType(i, 2);
+        IRType* params[] = {ty, ptr, i};
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(3, params, i));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* value = b.emitParam(ty);
+        IRInst* dest = b.emitParam(ptr);
+        IRInst* scalar = b.emitParam(i);
+        auto emit = [&](IRType* result, IROp op, std::initializer_list<IRInst*> operands)
+        { return b.emitIntrinsicInst(result, op, operands.size(), operands.begin()); };
+        auto read = emit(i, kIROp_GetElement, {value, zero});
+        auto addr = emit(ip, kIROp_GetElementPtr, {dest, zero});
+        auto load = b.emitLoad(addr);
+        b.emitStore(addr, scalar);
+        if (array)
+        {
+            emit(ty, kIROp_MakeArrayFromElement, {scalar});
+            if (mode == 3)
+            {
+                emit(ty, kIROp_MakeArray, {});
+                auto typed = cast<IRType>(emit(ty, kIROp_ArrayType, {i, one}));
+                emit(typed, kIROp_MakeArray, {scalar});
+                emit(typed, kIROp_MakeArrayFromElement, {scalar});
+                emit(nullptr, kIROp_Annotation, {b.getPoison(i), one, zero});
+                emit(nullptr, kIROp_Annotation, {read, one, zero});
+            }
+            emit(i, kIROp_AtomicAdd, {addr, scalar});
+            emit(nullptr, kIROp_AtomicStore, {addr, scalar});
+            auto image = b.getPoison(ip);
+            emit(ip, kIROp_ImageSubscript, {image, zero, nullptr});
+            emit(i, kIROp_ImageLoad, {image, zero, nullptr, nullptr});
+            emit(nullptr, kIROp_ImageStore, {image, zero, scalar});
+            auto field = emit(ptr, kIROp_FieldAddress, {dest, b.createStructKey()});
+            b.emitLoad(field);
+        }
+        else
+        {
+            auto made = emit(ty, kIROp_MakeVectorFromScalar, {scalar});
+            emit(i, kIROp_Swizzle, {made, zero});
+            emit(wide, kIROp_Swizzle, {made, zero, zero});
+            emit(nullptr, kIROp_SwizzledStore, {dest, scalar, zero});
+            IRInst* elems[] = {scalar, scalar};
+            auto vec = b.emitMakeVector(ty, mode, elems);
+            emit(i, kIROp_GetElement, {vec, zero});
+            if (mode == 1)
+            {
+                IRInst* nestedArgs[] = {ty, one};
+                auto nested = b.getType(kIROp_VectorType, 2, nestedArgs);
+                auto outer = emit(nested, kIROp_MakeVector, {vec});
+                emit(ty, kIROp_GetElement, {outer, zero});
+            }
+        }
+        b.emitReturn(b.emitAdd(i, read, load));
+        b.setInsertInto(m->getModuleInst());
+        auto generic = b.emitGeneric();
+        b.setInsertInto(generic);
+        b.emitBlock();
+        auto arg = b.emitParam(ty);
+        auto untouched = emit(i, kIROp_GetElement, {arg, zero});
+        auto ret = b.emitReturn(untouched);
+        if (array)
+            legalizeEmptyArray(m, &sink);
+        else
+            legalizeVectorTypes(m, &sink);
+        std::cout << sink.getErrorCount() << (ret->getOperand(0) == untouched) << '\n';
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5745,6 +5840,8 @@ int main(int argc, char** argv)
         return exerciseResourceHeap();
     if (argc == 2 && std::strcmp(argv[1], "ir-composite-select") == 0)
         return exerciseCompositeSelect();
+    if (argc == 2 && std::strcmp(argv[1], "ir-shape-legalization") == 0)
+        return exerciseShapeLegalization();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

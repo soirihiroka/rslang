@@ -9859,3 +9859,139 @@ fn native_and_rust_match_composite_selects() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_vector_and_empty_array_legalization() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink, ir::IrBuilder,
+        ir_legalize_empty_array::legalize_empty_array,
+        ir_legalize_vector_types::legalize_vector_types,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for mode in 0..5 {
+        let mut m = IrModule::new();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let n = b.get_default_int_value(mode % 3)?;
+        let n = if mode == 1 {
+            b.get_type(IrOp::AttributedType, &[Some(n)])?
+        } else {
+            n
+        };
+        let array = mode >= 3;
+        let ty = b.get_type(
+            if array {
+                IrOp::ArrayType
+            } else {
+                IrOp::VectorType
+            },
+            &[Some(i), Some(n)],
+        )?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(ty)])?;
+        let ip = b.get_type(IrOp::PtrType, &[Some(i)])?;
+        let two = b.get_default_int_value(2)?;
+        let wide = b.get_type(IrOp::VectorType, &[Some(i), Some(two)])?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[ty, ptr, i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let value = b.emit_param(Some(ty))?;
+        let dest = b.emit_param(Some(ptr))?;
+        let scalar = b.emit_param(Some(i))?;
+        let read = b.emit_inst(IrOp::GetElement, Some(i), &[Some(value), Some(zero)])?;
+        let addr = b.emit_inst(IrOp::GetElementPtr, Some(ip), &[Some(dest), Some(zero)])?;
+        let load = b.emit_load(addr)?;
+        b.emit_store(addr, scalar)?;
+        if array {
+            b.emit_inst(IrOp::MakeArrayFromElement, Some(ty), &[Some(scalar)])?;
+            if mode == 3 {
+                b.emit_inst(IrOp::MakeArray, Some(ty), &[])?;
+                let typed = b.emit_inst(IrOp::ArrayType, Some(ty), &[Some(i), Some(one)])?;
+                b.emit_inst(IrOp::MakeArray, Some(typed), &[Some(scalar)])?;
+                b.emit_inst(IrOp::MakeArrayFromElement, Some(typed), &[Some(scalar)])?;
+                let poison = b.get_poison(i)?;
+                for target in [poison, read] {
+                    b.emit_inst(IrOp::Annotation, None, &[Some(target), Some(one), Some(zero)])?;
+                }
+            }
+            b.emit_inst(IrOp::AtomicAdd, Some(i), &[Some(addr), Some(scalar)])?;
+            b.emit_inst(IrOp::AtomicStore, None, &[Some(addr), Some(scalar)])?;
+            let image = b.get_poison(ip)?;
+            b.emit_inst(
+                IrOp::ImageSubscript,
+                Some(ip),
+                &[Some(image), Some(zero), None],
+            )?;
+            b.emit_inst(
+                IrOp::ImageLoad,
+                Some(i),
+                &[Some(image), Some(zero), None, None],
+            )?;
+            b.emit_inst(
+                IrOp::ImageStore,
+                None,
+                &[Some(image), Some(zero), Some(scalar)],
+            )?;
+            let key = b.create_struct_key()?;
+            let field = b.emit_inst(IrOp::FieldAddress, Some(ptr), &[Some(dest), Some(key)])?;
+            b.emit_load(field)?;
+        } else {
+            let made = b.emit_make_vector_from_scalar(ty, scalar)?;
+            b.emit_swizzle(i, made, &[Some(zero)])?;
+            b.emit_swizzle(wide, made, &[Some(zero), Some(zero)])?;
+            b.emit_inst(
+                IrOp::SwizzledStore,
+                None,
+                &[Some(dest), Some(scalar), Some(zero)],
+            )?;
+            let vec = b.emit_make_vector(Some(ty), &[Some(scalar); 2][..mode as usize])?;
+            b.emit_inst(IrOp::GetElement, Some(i), &[Some(vec), Some(zero)])?;
+            if mode == 1 {
+                let nested = b.get_type(IrOp::VectorType, &[Some(ty), Some(one)])?;
+                let outer = b.emit_make_vector(Some(nested), &[Some(vec)])?;
+                b.emit_inst(IrOp::GetElement, Some(ty), &[Some(outer), Some(zero)])?;
+            }
+        }
+        let sum = b.emit_add(i, read, load)?;
+        b.emit_return_value(Some(sum))?;
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let generic = b.emit_generic()?;
+        b.set_insert_location(InsertLocation::AtEnd(generic));
+        b.emit_block()?;
+        let arg = b.emit_param(Some(ty))?;
+        let untouched = b.emit_inst(IrOp::GetElement, Some(i), &[Some(arg), Some(zero)])?;
+        let ret = b.emit_return_value(Some(untouched))?;
+        if array {
+            legalize_empty_array(&mut m, &mut sink)?;
+        } else {
+            legalize_vector_types(&mut m, &mut sink)?;
+        }
+        let kept = m.require(ret)?.operand(0) == Some(untouched);
+        writeln!(output, "{}{}", sink.error_count(), u8::from(kept)).unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-shape-legalization")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

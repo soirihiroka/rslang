@@ -5209,10 +5209,10 @@ impl IrBuilder<'_> {
 
     pub fn emit_make_vector_from_scalar(
         &mut self,
-        ty: InstId,
+        ty: impl Into<Option<InstId>>,
         scalar: InstId,
     ) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::MakeVectorFromScalar, Some(ty), &[Some(scalar)])
+        self.emit_inst(IrOp::MakeVectorFromScalar, ty.into(), &[Some(scalar)])
     }
 
     pub fn emit_make_composite_from_scalar(
@@ -5634,9 +5634,24 @@ impl IrBuilder<'_> {
         &mut self,
         mut visit: impl FnMut(&mut Self, InstId) -> Result<(), E>,
     ) -> Result<(), E> {
+        self.process_inst_worklist(|b, id, _| visit(b, id), false)
+    }
+
+    pub(crate) fn process_inst_worklist<E: From<IrError>>(
+        &mut self,
+        mut visit: impl FnMut(&mut Self, InstId, &mut indexmap::IndexSet<InstId>) -> Result<(), E>,
+        skip_generic_bodies: bool,
+    ) -> Result<(), E> {
         let mut work = indexmap::IndexSet::from([self.module().root()]);
         while let Some(id) = work.pop() {
-            visit(self, id)?;
+            // Replacing an earlier operand can merge and retire a queued annotation.
+            if self.module().inst(id).is_none() {
+                continue;
+            }
+            if skip_generic_bodies && self.module().find_outer_generic(Some(id))?.is_some() {
+                continue;
+            }
+            visit(self, id, &mut work)?;
             if self.module().inst(id).is_none() {
                 continue;
             }
