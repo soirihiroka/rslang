@@ -192,6 +192,12 @@ pub mod ir_bit_field_accessors;
 #[path = "../source/slang/ir-passes/slang-ir-lower-expand-type.rs"]
 pub mod ir_lower_expand_type;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-conditional-type.rs"]
+pub mod ir_lower_conditional_type;
+
+#[path = "../source/slang/ir-passes/slang-ir-lower-error-handling.rs"]
+pub mod ir_lower_error_handling;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

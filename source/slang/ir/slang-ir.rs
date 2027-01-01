@@ -3381,8 +3381,8 @@ impl IrBuilder<'_> {
         self.emit_inst(IrOp::LoadFromUninitializedMemory, Some(ty), &[])
     }
 
-    pub fn get_poison(&mut self, ty: InstId) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::Poison, Some(ty), &[])
+    pub fn get_poison(&mut self, ty: impl Into<Option<InstId>>) -> Result<InstId, IrError> {
+        self.emit_inst(IrOp::Poison, ty.into(), &[])
     }
 
     pub fn emit_byte_address_buffer_store(
@@ -5153,17 +5153,17 @@ impl IrBuilder<'_> {
     pub fn emit_make_result_error(
         &mut self,
         result_type: InstId,
-        error: InstId,
+        error: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::MakeResultError, Some(result_type), &[Some(error)])
+        self.emit_inst(IrOp::MakeResultError, Some(result_type), &[error.into()])
     }
 
     pub fn emit_make_result_value(
         &mut self,
         result_type: InstId,
-        value: InstId,
+        value: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::MakeResultValue, Some(result_type), &[Some(value)])
+        self.emit_inst(IrOp::MakeResultValue, Some(result_type), &[value.into()])
     }
 
     pub fn emit_is_result_error(&mut self, result: InstId) -> Result<InstId, IrError> {

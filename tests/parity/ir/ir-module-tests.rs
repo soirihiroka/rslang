@@ -9493,3 +9493,146 @@ fn native_and_rust_match_bit_field_accessors_and_expansion() -> Result<(), crate
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_conditional_types_and_throwing_calls()
+-> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink, ir::IrBuilder,
+        ir_lower_conditional_type::lower_conditional_type,
+        ir_lower_error_handling::lower_error_handling,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"conditional.slang".to_vec()),
+        b"type\nmake\nget\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    for mode in 0..6 {
+        let mut m = IrModule::new();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let flag = b.get_bool_value(true)?;
+        let test = match mode {
+            1 | 3 => b.get_bool_value(false)?,
+            2 => b.get_default_int_value(-1)?,
+            4 => {
+                let boolean = b.get_type(IrOp::BoolType, &[])?;
+                b.create_global_param(Some(boolean))?
+            }
+            5 => b.get_default_int_value(0)?,
+            _ => flag,
+        };
+        let inner = b.get_type(IrOp::ConditionalType, &[Some(i), Some(test)])?;
+        b.set_inst_source_loc(inner, loc(0))?;
+        let outer = b.get_type(IrOp::ConditionalType, &[Some(inner), Some(flag)])?;
+        let global = b.create_global_param(Some(outer))?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[i, inner], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let input = b.emit_param(Some(i))?;
+        let param = b.emit_param(Some(inner))?;
+        let make = b.emit_inst(IrOp::MakeConditionalValue, Some(inner), &[Some(input)])?;
+        b.set_inst_source_loc(make, loc(5))?;
+        let get = b.emit_inst(IrOp::GetConditionalValue, Some(i), &[Some(make)])?;
+        b.set_inst_source_loc(get, loc(10))?;
+        // A raw read without a result type must preserve that slot on the poison.
+        let read_ty = (mode != 5).then_some(i);
+        let from_param = b.emit_inst(IrOp::GetConditionalValue, read_ty, &[Some(param)])?;
+        let sum = b.emit_add(i, get, from_param)?;
+        b.emit_return_value(Some(sum))?;
+        if mode >= 3 {
+            m.insert(f, InsertLocation::Before(inner))?;
+        }
+        lower_conditional_type(&mut m, &mut sink)?;
+        let lowered = m.require(global)?.full_type();
+        writeln!(
+            output,
+            "{} {}{}",
+            sink.error_count(),
+            u8::from(lowered == m.require(param)?.full_type()),
+            u8::from(lowered == Some(i))
+        )
+        .unwrap();
+        output.extend_from_slice(sink.output());
+        show_function(&m, f, &sources, &mut output);
+    }
+    for (bound, nullable) in [(false, false), (true, false), (true, true)] {
+        let mut m = IrModule::new();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let error = b.get_type(IrOp::UIntType, &[])?;
+        let attr = b.get_attr(IrOp::FuncThrowTypeAttr, &[Some(error)])?;
+        let sig = b.get_func_type(i, &[i], Some(attr))?;
+        let callee = b.create_func()?;
+        b.set_full_type(callee, sig)?;
+        let caller = b.create_func()?;
+        let caller_ty = if bound {
+            sig
+        } else {
+            b.get_func_type(i, &[i], None)?
+        };
+        b.set_full_type(caller, caller_ty)?;
+        b.set_insert_location(InsertLocation::AtEnd(callee));
+        b.emit_block()?;
+        let param = b.emit_param(Some(i))?;
+        b.emit_return_value((!nullable).then_some(param))?;
+        b.set_insert_location(InsertLocation::AtEnd(caller));
+        b.emit_block()?;
+        let arg = b.emit_param(Some(i))?;
+        let success = b.create_block()?;
+        let failure = b.create_block()?;
+        let call = b.emit_try_call(Some(v), success, failure, callee, &[Some(arg)])?;
+        let name = b.get_string_value(b"attempt")?;
+        b.add_decoration(call, IrOp::NameHintDecoration, &[Some(name)])?;
+        b.insert_block(success)?;
+        let value = b.emit_param(Some(i))?;
+        b.emit_return_value(Some(value))?;
+        b.insert_block(failure)?;
+        if bound {
+            let err = b.emit_param(Some(error))?;
+            b.emit_throw((!nullable).then_some(err))?;
+        } else {
+            let missing = b.get_default_int_value(-1)?;
+            b.emit_return_value(Some(missing))?;
+        }
+        lower_error_handling(&mut m, &mut sink)?;
+        writeln!(
+            output,
+            "{} {}",
+            sink.error_count(),
+            u8::from(m.require(callee)?.full_type() == m.require(caller)?.full_type())
+        )
+        .unwrap();
+        show_function(&m, callee, &sources, &mut output);
+        show_function(&m, caller, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-conditional-errors")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

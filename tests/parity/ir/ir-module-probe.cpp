@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-conditional-type.h"
+#include "slang/ir-passes/slang-ir-lower-error-handling.h"
 #include "slang/ir-passes/slang-ir-bit-field-accessors.h"
 #include "slang/ir-passes/slang-ir-lower-expand-type.h"
 #include "slang/ir-passes/slang-ir-lower-com-methods.h"
@@ -5450,6 +5452,112 @@ static int exerciseBitExpand()
     return 0;
 }
 
+static int exerciseConditionalAndErrors()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("conditional.slang"),
+        String("type\nmake\nget\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int n) { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + n); };
+    for (int mode = 0; mode < 6; ++mode)
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto flag = b.getBoolValue(true);
+        IRInst* test = flag;
+        if (mode == 1 || mode == 3)
+            test = b.getBoolValue(false);
+        if (mode == 2)
+            test = b.getIntValue(-1);
+        if (mode == 4)
+            test = b.createGlobalParam(b.getBoolType());
+        if (mode == 5)
+            test = b.getIntValue(0);
+        IRInst* args[] = {i, test};
+        auto inner = b.getType(kIROp_ConditionalType, 2, args);
+        inner->sourceLoc = loc(0);
+        IRInst* outerArgs[] = {inner, flag};
+        auto outer = b.getType(kIROp_ConditionalType, 2, outerArgs);
+        auto global = b.createGlobalParam(outer);
+        auto f = b.createFunc();
+        IRType* types[] = {i, inner};
+        f->setFullType(b.getFuncType(2, types, i));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* input = b.emitParam(i);
+        IRInst* param = b.emitParam(inner);
+        auto make = b.emitIntrinsicInst(inner, kIROp_MakeConditionalValue, 1, &input);
+        make->sourceLoc = loc(5);
+        auto get = b.emitIntrinsicInst(i, kIROp_GetConditionalValue, 1, &make);
+        get->sourceLoc = loc(10);
+        auto fromParam =
+            b.emitIntrinsicInst(mode == 5 ? nullptr : i, kIROp_GetConditionalValue, 1, &param);
+        auto sum = b.emitAdd(i, get, fromParam);
+        b.emitReturn(sum);
+        if (mode >= 3)
+            f->insertBefore(inner);
+        lowerConditionalType(m, &sink);
+        std::cout << sink.getErrorCount() << ' ' << (global->getFullType() == param->getFullType())
+                  << (global->getFullType() == i) << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(f, sources);
+    }
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        const bool bound = mode != 0;
+        const bool nullable = mode == 2;
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto v = b.getVoidType();
+        auto error = b.getUIntType();
+        IRInst* errors[] = {error};
+        auto attr = b.getAttr(kIROp_FuncThrowTypeAttr, 1, errors);
+        IRType* params[] = {i};
+        auto sig = b.getFuncType(1, params, i, attr);
+        auto callee = b.createFunc();
+        callee->setFullType(sig);
+        auto caller = b.createFunc();
+        caller->setFullType(bound ? sig : b.getFuncType(1, params, i));
+        b.setInsertInto(callee);
+        b.emitBlock();
+        auto param = b.emitParam(i);
+        b.emitReturn(nullable ? nullptr : param);
+        b.setInsertInto(caller);
+        b.emitBlock();
+        IRInst* args[] = {b.emitParam(i)};
+        auto success = b.createBlock();
+        auto failure = b.createBlock();
+        auto call = b.emitTryCallInst(v, success, failure, callee, 1, args);
+        b.addNameHintDecoration(call, toSlice("attempt"));
+        b.insertBlock(success);
+        b.emitReturn(b.emitParam(i));
+        b.insertBlock(failure);
+        if (bound)
+        {
+            auto err = b.emitParam(error);
+            b.emitThrow(nullable ? nullptr : err);
+        }
+        else
+            b.emitReturn(b.getIntValue(-1));
+        lowerErrorHandling(m, &sink);
+        std::cout << sink.getErrorCount() << ' ' << (callee->getFullType() == caller->getFullType())
+                  << '\n';
+        showFunction(callee, sources);
+        showFunction(caller, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5468,6 +5576,8 @@ int main(int argc, char** argv)
         return exerciseComInterfaces();
     if (argc == 2 && std::strcmp(argv[1], "ir-bit-expand") == 0)
         return exerciseBitExpand();
+    if (argc == 2 && std::strcmp(argv[1], "ir-conditional-errors") == 0)
+        return exerciseConditionalAndErrors();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
