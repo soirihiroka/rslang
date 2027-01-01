@@ -11210,3 +11210,110 @@ fn native_and_rust_match_typeflow_set_conversions() -> Result<(), crate::ir::IrE
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_matrix_buffer_wrappers() -> Result<(), crate::ir::IrError> {
+    use crate::{ir::IrBuilder, ir_wrap_structured_buffers::wrap_structured_buffers_of_matrices};
+    use crate::type_system_shared::{AccessQualifier, AddressSpace};
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for layout_value in [1, 2] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let scalar = b.get_type(IrOp::FloatType, &[])?;
+        let uint = b.get_type(IrOp::UIntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let layout = b.get_type(IrOp::ScalarBufferLayoutType, &[])?;
+        let rows = b.get_default_int_value(2)?;
+        let cols = b.get_default_int_value(3)?;
+        let order = b.get_default_int_value(layout_value)?;
+        let mat = b.get_type(IrOp::MatrixType, &[scalar, rows, cols, order].map(Some))?;
+        let args = [mat, layout].map(Some);
+        let read_type = b.get_type(IrOp::HLSLStructuredBufferType, &args)?;
+        let write_type = b.get_type(IrOp::HLSLRWStructuredBufferType, &args)?;
+        let default_layout = b.get_type(IrOp::DefaultBufferLayoutType, &[])?;
+        let alt_ty = b.get_type(IrOp::HLSLStructuredBufferType, &[Some(mat), Some(default_layout)])?;
+        let alt = b.create_global_param(Some(alt_ty))?;
+        let read = b.create_global_param(Some(read_type))?;
+        let write = b.create_global_param(Some(write_type))?;
+        let plain = b.get_type(IrOp::HLSLStructuredBufferType, &[Some(scalar)])?;
+        let control = b.create_global_param(Some(plain))?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(mat, &[], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let status = b.emit_var(uint, None)?;
+        let mut operands = [read, zero, status].map(Some);
+        let value = b.emit_inst(IrOp::StructuredBufferLoad, Some(mat), &operands[..2])?;
+        b.emit_inst(IrOp::StructuredBufferLoadStatus, Some(mat), &operands)?;
+        operands[0] = Some(write);
+        b.emit_inst(IrOp::RWStructuredBufferLoadStatus, Some(mat), &operands)?;
+        b.emit_inst(IrOp::RWStructuredBufferLoad, Some(mat), &operands[..2])?;
+        let ptr_ty = if layout_value == 2 {
+            b.get_pointer_type(
+                IrOp::PtrType,
+                mat,
+                AccessQualifier::ReadWrite,
+                AddressSpace::StorageBuffer,
+                Some(default_layout),
+            )?
+        } else {
+            b.get_type(IrOp::PtrType, &[Some(mat)])?
+        };
+        let ptr = b.emit_inst(
+            IrOp::RWStructuredBufferGetElementPtr,
+            Some(ptr_ty),
+            &operands[..2],
+        )?;
+        let load = b.emit_load(ptr)?;
+        operands[2] = Some(value);
+        let void = b.get_type(IrOp::VoidType, &[])?;
+        b.emit_inst(IrOp::RWStructuredBufferStore, Some(void), &operands)?;
+        b.emit_return_value(Some(value))?;
+        wrap_structured_buffers_of_matrices(&mut m)?;
+        let buffer = |id| {
+            m.require(m.require(id).unwrap().full_type().unwrap())
+                .unwrap()
+        };
+        let other = buffer(alt).required_operand(0)?;
+        let left = buffer(read).required_operand(0)?;
+        let right = buffer(write).required_operand(0)?;
+        let field = |id| m.require(m.children(id).unwrap().next().unwrap()).unwrap();
+        writeln!(
+            output,
+            "{}{}{}{}{}{}{}{} {} {}",
+            u8::from(left != other),
+            u8::from(field(left).operand(0) == field(other).operand(0)),
+            buffer(ptr).operand_count(),
+            u8::from(m.require(m.require(load)?.required_operand(0)?)?.full_type() == Some(ptr_ty)),
+            u8::from(left != right),
+            u8::from(field(left).operand(0) == field(right).operand(0)),
+            u8::from(field(left).operand(1) == Some(mat)),
+            u8::from(buffer(control).operand(0) == Some(scalar)),
+            buffer(read).operand_count(),
+            buffer(write).operand_count()
+        )
+        .unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-matrix-buffers")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

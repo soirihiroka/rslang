@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-wrap-structured-buffers.h"
 #include "slang/ir-passes/slang-ir-typeflow-set.h"
 #include "slang/ir-passes/slang-ir-expand-autodiff-parameter-contexts.h"
 #include "slang/ir-passes/slang-ir-glsl-liveness.h"
@@ -6716,6 +6717,70 @@ static int exerciseUpcasts()
     return 0;
 }
 
+static int exerciseMatrixBuffers()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto scalar = b.getFloatType();
+        auto uintType = b.getUIntType();
+        auto zero = b.getIntValue(0);
+        auto layout = b.getType(kIROp_ScalarBufferLayoutType);
+        IRInst* shape[] = {scalar, b.getIntValue(2), b.getIntValue(3), b.getIntValue(mode ? 2 : 1)};
+        auto mat = b.getType(kIROp_MatrixType, 4, shape);
+        IRInst* args[] = {mat, layout};
+        auto readType = b.getType(kIROp_HLSLStructuredBufferType, 2, args);
+        auto writeType = b.getType(kIROp_HLSLRWStructuredBufferType, 2, args);
+        args[1] = b.getDefaultBufferLayoutType();
+        auto alt = b.createGlobalParam(b.getType(kIROp_HLSLStructuredBufferType, 2, args));
+        auto read = b.createGlobalParam(readType);
+        auto write = b.createGlobalParam(writeType);
+        auto control = b.createGlobalParam(b.getType(kIROp_HLSLStructuredBufferType, scalar));
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, mat));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto status = b.emitVar(uintType);
+        IRInst* operands[] = {read, zero, status};
+        auto value = b.emitIntrinsicInst(mat, kIROp_StructuredBufferLoad, 2, operands);
+        b.emitIntrinsicInst(mat, kIROp_StructuredBufferLoadStatus, 3, operands);
+        operands[0] = write;
+        b.emitIntrinsicInst(mat, kIROp_RWStructuredBufferLoadStatus, 3, operands);
+        b.emitIntrinsicInst(mat, kIROp_RWStructuredBufferLoad, 2, operands);
+        auto ptrType = mode ? b.getPtrType(mat, AddressSpace::StorageBuffer) : b.getPtrType(mat);
+        auto ptr = b.emitIntrinsicInst(
+            ptrType,
+            kIROp_RWStructuredBufferGetElementPtr,
+            2,
+            operands);
+        auto load = b.emitLoad(ptr);
+        operands[2] = value;
+        b.emitIntrinsicInst(b.getVoidType(), kIROp_RWStructuredBufferStore, 3, operands);
+        b.emitReturn(value);
+        wrapStructuredBuffersOfMatrices(m);
+        auto left = read->getFullType()->getOperand(0);
+        auto right = write->getFullType()->getOperand(0);
+        auto other = alt->getFullType()->getOperand(0);
+        std::cout << (left != other)
+                  << (left->getFirstChild()->getOperand(0) == other->getFirstChild()->getOperand(0))
+                  << ptr->getFullType()->getOperandCount()
+                  << (load->getOperand(0)->getFullType() == ptrType) << (left != right)
+                  << (left->getFirstChild()->getOperand(0) == right->getFirstChild()->getOperand(0))
+                  << (left->getFirstChild()->getOperand(1) == mat)
+                  << (control->getFullType()->getOperand(0) == scalar) << ' '
+                  << read->getFullType()->getOperandCount() << ' '
+                  << write->getFullType()->getOperandCount() << '\n';
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -6756,6 +6821,8 @@ int main(int argc, char** argv)
         return exerciseAutodiffParameters();
     if (argc == 2 && std::strcmp(argv[1], "ir-upcasts") == 0)
         return exerciseUpcasts();
+    if (argc == 2 && std::strcmp(argv[1], "ir-matrix-buffers") == 0)
+        return exerciseMatrixBuffers();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

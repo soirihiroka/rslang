@@ -246,6 +246,9 @@ pub mod ir_expand_autodiff_parameter_contexts;
 #[path = "../source/slang/ir-passes/slang-ir-typeflow-set.rs"]
 pub mod ir_typeflow_set;
 
+#[path = "../source/slang/ir-passes/slang-ir-wrap-structured-buffers.rs"]
+pub mod ir_wrap_structured_buffers;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 
