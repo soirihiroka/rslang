@@ -3686,23 +3686,21 @@ pub fn is_inst_available_at_block(
     Ok(dom.dominates(def, block) || is_child_inst_of(module, block, def)?)
 }
 
-pub fn does_target_support_unrestricted_pointers(target: i32, emit_cpu_via_llvm: bool) -> bool {
+pub(crate) fn is_cpu_target_via_llvm(target: i32, emit_cpu_via_llvm: bool) -> bool {
     use crate::type_text_util::compile_target as t;
-    ArtifactDesc::for_compile_target(target).is_cpu_like_target()
-        || matches!(
-            target,
-            t::CUDA_SOURCE
-                | t::CUDA_HEADER
-                | t::PTX
-                | t::HOST_LLVM_IR
-                | t::SHADER_LLVM_IR
-                | t::HOST_OBJECT_CODE
-        )
+    matches!(target, t::HOST_LLVM_IR | t::SHADER_LLVM_IR | t::HOST_OBJECT_CODE)
         || (emit_cpu_via_llvm
             && matches!(
                 target,
                 t::OBJECT_CODE | t::HOST_HOST_CALLABLE | t::SHADER_HOST_CALLABLE
             ))
+}
+
+pub fn does_target_support_unrestricted_pointers(target: i32, emit_cpu_via_llvm: bool) -> bool {
+    use crate::type_text_util::compile_target as t;
+    ArtifactDesc::for_compile_target(target).is_cpu_like_target()
+        || matches!(target, t::CUDA_SOURCE | t::CUDA_HEADER | t::PTX)
+        || is_cpu_target_via_llvm(target, emit_cpu_via_llvm)
 }
 
 pub fn can_inst_be_stored(module: &IrModule, inst: InstId) -> Result<bool, IrError> {

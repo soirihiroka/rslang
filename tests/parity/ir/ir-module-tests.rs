@@ -14254,3 +14254,141 @@ fn global_inlining_restores_decisions_after_failure() -> Result<(), crate::ir::I
     assert_eq!(context.inline_inst(&mut b, &mut env, a)?, None);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_matrix_types() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        compiler_options::{MATRIX_LAYOUT_COLUMN_MAJOR, MATRIX_LAYOUT_ROW_MAJOR},
+        ir::IrBuilder,
+        ir_legalize_matrix_types::{
+            is_matrix_type_legalized_to_vector_array, legalize_matrix_types,
+        },
+        type_text_util::compile_target as target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let matrix = |b: &mut IrBuilder<'_>, element, rows, cols, layout| {
+        b.get_type(IrOp::MatrixType, &[element, rows, cols, layout].map(Some))
+    };
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let two = b.get_default_int_value(2)?;
+        let three = b.get_default_int_value(3)?;
+        let layout = b.get_default_int_value(i64::from(MATRIX_LAYOUT_ROW_MAJOR))?;
+        for format in 0..target::TARGET_COUNT_OF {
+            for llvm in [false, true] {
+                for k in IrOp::FirstBasicType.raw()..=IrOp::LastBasicType.raw() {
+                    let element = b.get_type(IrOp::from_raw(k), &[])?;
+                    let ty = matrix(&mut b, element, two, three, layout)?;
+                    let lower =
+                        is_matrix_type_legalized_to_vector_array(b.module(), format, llvm, ty)?;
+                    write!(output, "{}", u8::from(lower)).unwrap();
+                }
+                writeln!(output).unwrap();
+            }
+        }
+    }
+    for format in [target::HLSL, target::SPIRV, target::HOST_LLVM_IR] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let fp = b.get_type(IrOp::FloatType, &[])?;
+        let boolean = b.get_type(IrOp::BoolType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let uint = b.get_type(IrOp::UIntType, &[])?;
+        let two = b.get_int_value(uint, 2)?;
+        let three = b.get_default_int_value(3)?;
+        let layout = b.get_default_int_value(i64::from(MATRIX_LAYOUT_COLUMN_MAJOR))?;
+        b.get_type(IrOp::MatrixType, &[Some(i), None, Some(three), Some(layout)])?;
+        b.get_type(IrOp::MatrixType, &[Some(i), Some(two), None, Some(layout)])?;
+        let ints = matrix(&mut b, i, two, three, layout)?;
+        let floats = matrix(&mut b, fp, two, three, layout)?;
+        let bools = matrix(&mut b, boolean, two, three, layout)?;
+        let vec = b.get_type(IrOp::VectorType, &[Some(i), Some(three)])?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(ints, &[ints, floats, vec], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let x = b.emit_param(Some(ints))?;
+        let y = b.emit_param(Some(floats))?;
+        let row = b.emit_param(Some(vec))?;
+        let values =
+            b.emit_make_matrix(Some(ints), &[one, three, one, three, one, three].map(Some))?;
+        let pair = b.emit_make_matrix(Some(ints), &[Some(row); 2])?;
+        let splat = b.emit_make_matrix_from_scalar(ints, one)?;
+        let sum = b.emit_add(ints, x, values)?;
+        b.emit_inst(IrOp::Sub, Some(ints), &[Some(one), Some(pair)])?;
+        b.emit_inst(IrOp::BitOr, Some(ints), &[Some(splat), Some(row)])?;
+        b.emit_inst(IrOp::Mul, Some(ints), &[Some(row), Some(x)])?;
+        let casted = b.emit_inst(IrOp::CastFloatToInt, Some(ints), &[Some(y)])?;
+        b.emit_inst(IrOp::CastIntToFloat, Some(floats), &[Some(casted)])?;
+        b.emit_inst(IrOp::BitNot, Some(ints), &[Some(x)])?;
+        b.emit_inst(IrOp::Neg, Some(ints), &[Some(pair)])?;
+        let cmp = b.emit_inst(IrOp::Less, Some(bools), &[Some(one), Some(x)])?;
+        b.emit_inst(IrOp::Eql, Some(bools), &[Some(y), Some(y)])?;
+        b.emit_inst(IrOp::Geq, Some(bools), &[Some(values), Some(one)])?;
+        b.emit_inst(IrOp::Not, Some(bools), &[Some(cmp)])?;
+        b.emit_return_value(Some(sum))?;
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let generic = b.emit_generic()?;
+        b.set_insert_location(InsertLocation::AtEnd(generic));
+        b.emit_block()?;
+        let value = b.emit_make_matrix_from_scalar(ints, one)?;
+        b.emit_return_value(Some(value))?;
+        legalize_matrix_types(&mut m, format, false, None)?;
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-matrices")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn matrix_legalization_rolls_back_wrong_row_width() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        compiler_options::MATRIX_LAYOUT_ROW_MAJOR,
+        ir::{IrBuilder, IrError},
+        ir_legalize_matrix_types::legalize_matrix_types,
+        type_text_util::compile_target,
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let two = b.get_default_int_value(2)?;
+    let three = b.get_default_int_value(3)?;
+    let layout = b.get_default_int_value(i64::from(MATRIX_LAYOUT_ROW_MAJOR))?;
+    let ty = b.get_type(IrOp::MatrixType, &[i, two, three, layout].map(Some))?;
+    let short = b.get_vector_type(i, 2)?;
+    let row = b.emit_make_vector(Some(short), &[Some(two), Some(three)])?;
+    let value = b.emit_make_matrix(Some(ty), &[Some(row); 2])?;
+    let before = m.children(root)?.collect::<Vec<_>>();
+    assert_eq!(
+        legalize_matrix_types(&mut m, compile_target::SPIRV, false, None),
+        Err(IrError::InvalidOperand)
+    );
+    assert!(m.children(root)?.eq(before));
+    assert_eq!(m.data_type(value)?, Some(ty));
+    Ok(())
+}

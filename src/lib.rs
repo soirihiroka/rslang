@@ -309,6 +309,9 @@ pub mod ir_lower_cuda_builtin_types;
 #[path = "../source/slang/ir-passes/slang-ir-legalize-global-values.rs"]
 pub mod ir_legalize_global_values;
 
+#[path = "../source/slang/ir-passes/slang-ir-legalize-matrix-types.rs"]
+pub mod ir_legalize_matrix_types;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

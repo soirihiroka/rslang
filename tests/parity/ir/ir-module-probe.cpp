@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-legalize-matrix-types.h"
 #include "slang/ir-passes/slang-ir-legalize-global-values.h"
 #include "slang/ir-passes/slang-ir-lower-cuda-builtin-types.h"
 #include "slang/ir-passes/slang-ir-any-value-inference.h"
@@ -8921,6 +8922,110 @@ static int exerciseGlobalValues()
     return 0;
 }
 
+static int exerciseMatrixTypes()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    auto makeMatrix =
+        [](IRBuilder& b, IRType* element, IRInst* rows, IRInst* columns, IRInst* layout)
+    {
+        IRInst* args[] = {element, rows, columns, layout};
+        return as<IRMatrixType>(b.getType(kIROp_MatrixType, 4, args));
+    };
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto two = b.getIntValue(2);
+        auto three = b.getIntValue(3);
+        auto layout = b.getIntValue(SLANG_MATRIX_LAYOUT_ROW_MAJOR);
+        for (int n = 0; n < SLANG_TARGET_COUNT_OF; n++)
+        {
+            for (int llvm = 0; llvm < 2; llvm++)
+            {
+                TargetRequest req(linkage, CodeGenTarget(n));
+                if (llvm)
+                    req.getOptionSet().set(
+                        CompilerOptionName::EmitCPUMethod,
+                        SLANG_EMIT_CPU_VIA_LLVM);
+                TargetProgram target(program, &req);
+                for (int k = kIROp_FirstBasicType; k <= kIROp_LastBasicType; k++)
+                {
+                    auto type = makeMatrix(b, b.getType(IROp(k)), two, three, layout);
+                    std::cout << isMatrixTypeLegalizedToVectorArray(&target, type);
+                }
+                std::cout << '\n';
+            }
+        }
+    }
+    for (auto format : {CodeGenTarget::HLSL, CodeGenTarget::SPIRV, CodeGenTarget::HostLLVMIR})
+    {
+        TargetRequest req(linkage, format);
+        TargetProgram target(program, &req);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto fp = b.getFloatType();
+        auto boolean = b.getBoolType();
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(b.getUIntType(), 2);
+        auto three = b.getIntValue(3);
+        auto layout = b.getIntValue(SLANG_MATRIX_LAYOUT_COLUMN_MAJOR);
+        makeMatrix(b, i, nullptr, three, layout);
+        makeMatrix(b, i, two, nullptr, layout);
+        auto ints = makeMatrix(b, i, two, three, layout);
+        auto floats = makeMatrix(b, fp, two, three, layout);
+        auto bools = makeMatrix(b, boolean, two, three, layout);
+        auto vec = b.getVectorType(i, three);
+        auto f = b.createFunc();
+        IRType* params[] = {ints, floats, vec};
+        f->setFullType(b.getFuncType(3, params, ints));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto x = b.emitParam(ints);
+        auto y = b.emitParam(floats);
+        auto row = b.emitParam(vec);
+        IRInst* cells[] = {one, three, one, three, one, three};
+        auto values = b.emitMakeMatrix(ints, 6, cells);
+        IRInst* rows[] = {row, row};
+        auto pair = b.emitMakeMatrix(ints, 2, rows);
+        auto splat = b.emitMakeMatrixFromScalar(ints, one);
+        auto binary = [&](IRType* ty, IROp op, IRInst* a, IRInst* c)
+        {
+            IRInst* args[] = {a, c};
+            return b.emitIntrinsicInst(ty, op, 2, args);
+        };
+        auto unary = [&](IRType* ty, IROp op, IRInst* a)
+        { return b.emitIntrinsicInst(ty, op, 1, &a); };
+        auto sum = b.emitAdd(ints, x, values);
+        binary(ints, kIROp_Sub, one, pair);
+        binary(ints, kIROp_BitOr, splat, row);
+        binary(ints, kIROp_Mul, row, x);
+        auto casted = unary(ints, kIROp_CastFloatToInt, y);
+        unary(floats, kIROp_CastIntToFloat, casted);
+        unary(ints, kIROp_BitNot, x);
+        unary(ints, kIROp_Neg, pair);
+        auto cmp = binary(bools, kIROp_Less, one, x);
+        binary(bools, kIROp_Eql, y, y);
+        binary(bools, kIROp_Geq, values, one);
+        unary(bools, kIROp_Not, cmp);
+        b.emitReturn(sum);
+        b.setInsertInto(m->getModuleInst());
+        auto generic = b.emitGeneric();
+        b.setInsertInto(generic);
+        b.emitBlock();
+        b.emitReturn(b.emitMakeMatrixFromScalar(ints, one));
+        legalizeMatrixTypes(m, &target, nullptr);
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -9001,6 +9106,8 @@ int main(int argc, char** argv)
         return exerciseCudaStorage();
     if (argc == 2 && std::strcmp(argv[1], "ir-globals") == 0)
         return exerciseGlobalValues();
+    if (argc == 2 && std::strcmp(argv[1], "ir-matrices") == 0)
+        return exerciseMatrixTypes();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
