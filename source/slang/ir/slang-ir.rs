@@ -5702,10 +5702,19 @@ impl IrBuilder<'_> {
 
     pub(crate) fn process_inst_worklist<E: From<IrError>>(
         &mut self,
+        visit: impl FnMut(&mut Self, InstId, &mut indexmap::IndexSet<InstId>) -> Result<(), E>,
+        skip_generic_bodies: bool,
+    ) -> Result<(), E> {
+        self.process_inst_worklist_from(self.module().root(), visit, skip_generic_bodies)
+    }
+
+    pub(crate) fn process_inst_worklist_from<E: From<IrError>>(
+        &mut self,
+        root: InstId,
         mut visit: impl FnMut(&mut Self, InstId, &mut indexmap::IndexSet<InstId>) -> Result<(), E>,
         skip_generic_bodies: bool,
     ) -> Result<(), E> {
-        let mut work = indexmap::IndexSet::from([self.module().root()]);
+        let mut work = indexmap::IndexSet::from([root]);
         while let Some(id) = work.pop() {
             // Replacing an earlier operand can merge and retire a queued annotation.
             if self.module().inst(id).is_none() {

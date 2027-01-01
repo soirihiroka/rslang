@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-single-return.h"
 #include "slang/ir-passes/slang-ir-simplify-cfg.h"
 #include "slang/ir-passes/slang-ir-legalize-matrix-types.h"
 #include "slang/ir-passes/slang-ir-legalize-global-values.h"
@@ -9216,6 +9217,98 @@ static int exerciseSimplifyCfg()
     return 0;
 }
 
+
+static int exerciseSingleReturn()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file =
+        sources.createSourceFileWithString(PathInfo::makeFromString("return.slang"), String("f\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    for (int mode = 0; mode < 9; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        IRType* result = i;
+        if (mode == 1 || mode == 4)
+            result = b.getVoidType();
+        IRType* args[] = {i, i};
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(2, args, result));
+        f->sourceLoc = view->getRange().begin;
+        b.setInsertInto(f);
+        auto start = b.emitBlock();
+        auto x = b.emitParam(i);
+        auto y = b.emitParam(i);
+        b.addNameHintDecoration(x, toSlice("x"));
+        if (mode < 3)
+        {
+            auto cond = b.emitLess(x, y);
+            auto left = b.emitBlock();
+            auto right = b.emitBlock();
+            b.setInsertInto(start);
+            b.emitIfElse(cond, left, right, right);
+            b.setInsertInto(left);
+            if (mode == 0)
+                b.emitReturn(x);
+            else if (mode == 1)
+                b.emitReturn();
+            else
+                b.emitMissingReturn();
+            b.setInsertInto(right);
+            if (mode == 1)
+                b.emitReturn();
+            else
+                b.emitReturn(y);
+        }
+        else if (mode == 3)
+            b.emitUnreachable();
+        else if (mode == 4 || mode == 7)
+            b.emitIntrinsicInst(nullptr, kIROp_Return, 0, nullptr);
+        else if (mode == 8)
+        {
+            IRInst* nullValue = nullptr;
+            b.emitIntrinsicInst(nullptr, kIROp_Return, 1, &nullValue);
+        }
+        else if (mode == 5)
+        {
+            auto body = b.emitBlock();
+            auto leave = b.emitBlock();
+            b.setInsertInto(start);
+            b.emitLoop(body, leave, body);
+            b.setInsertInto(body);
+            auto cond = b.emitLess(x, y);
+            auto early = b.emitBlock();
+            b.setInsertInto(body);
+            b.emitIfElse(cond, early, leave, leave);
+            b.setInsertInto(early);
+            b.emitReturn(x);
+            b.setInsertInto(leave);
+            b.emitReturn(y);
+        }
+        else
+        {
+            auto body = b.emitBlock();
+            b.setInsertInto(start);
+            IRInst* arg = x;
+            b.emitBranch(body, 1, &arg);
+            b.setInsertInto(body);
+            b.emitReturn(b.emitParam(i));
+        }
+        auto report = [&]()
+        { std::cout << getReturnCount(f) << " " << int(isSingleReturnFunc(f)) << "\n"; };
+        report();
+        convertFuncToSingleReturnForm(m, f);
+        report();
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -9300,6 +9393,8 @@ int main(int argc, char** argv)
         return exerciseMatrixTypes();
     if (argc == 2 && std::strcmp(argv[1], "ir-cfg-simplify") == 0)
         return exerciseSimplifyCfg();
+    if (argc == 2 && std::strcmp(argv[1], "ir-single-return") == 0)
+        return exerciseSingleReturn();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

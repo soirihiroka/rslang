@@ -315,6 +315,9 @@ pub mod ir_legalize_matrix_types;
 #[path = "../source/slang/ir-passes/slang-ir-simplify-cfg.rs"]
 pub mod ir_simplify_cfg;
 
+#[path = "../source/slang/ir-passes/slang-ir-single-return.rs"]
+pub mod ir_single_return;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

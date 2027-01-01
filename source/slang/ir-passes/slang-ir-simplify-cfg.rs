@@ -775,13 +775,19 @@ pub fn simplify_cfg_in_func(
     func: InstId,
     options: CfgSimplificationOptions,
 ) -> Result<bool, IrError> {
-    IrBuilder::new(module).transact(|b| {
-        if b.module().require(func)?.op().main_op() == IrOp::Generic
-            && let Some(inner) = returned_func(b.module(), func)?
-        {
-            // Like the code-bearing overload, only report changes to the wrapper.
-            process_func(b, inner, options)?;
-        }
-        process_func(b, func, options)
-    })
+    IrBuilder::new(module).transact(|b| simplify_cfg_in_builder(b, func, options))
+}
+
+pub(crate) fn simplify_cfg_in_builder(
+    b: &mut IrBuilder<'_>,
+    func: InstId,
+    options: CfgSimplificationOptions,
+) -> Result<bool, IrError> {
+    if b.module().require(func)?.op().main_op() == IrOp::Generic
+        && let Some(inner) = returned_func(b.module(), func)?
+    {
+        // Like the code-bearing overload, only report changes to the wrapper.
+        process_func(b, inner, options)?;
+    }
+    process_func(b, func, options)
 }

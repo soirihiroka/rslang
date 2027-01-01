@@ -14620,3 +14620,145 @@ fn native_and_rust_match_cfg_simplification() -> Result<(), crate::ir::IrError> 
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_single_return() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder,
+        ir_single_return::{
+            convert_func_to_single_return_form, get_return_count, is_single_return_func,
+        },
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources
+        .create_source_file_with_string(PathInfo::from_string(b"return.slang".to_vec()), b"f\n");
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    for mode in 0..9 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let result = if mode == 1 || mode == 4 {
+            b.get_type(IrOp::VoidType, &[])?
+        } else {
+            i
+        };
+        let f = b.create_func()?;
+        let sig = b.get_func_type(result, &[i, i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_inst_source_loc(f, loc)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let start = b.emit_block()?;
+        let x = b.emit_param(Some(i))?;
+        let y = b.emit_param(Some(i))?;
+        b.add_name_hint_decoration(x, b"x")?;
+        if mode < 3 {
+            let cond = b.emit_less(x, y)?;
+            let left = b.emit_block()?;
+            let right = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            b.emit_if_else(cond, left, right, right)?;
+            b.set_insert_location(InsertLocation::AtEnd(left));
+            match mode {
+                0 => b.emit_return_value(Some(x))?,
+                1 => b.emit_return()?,
+                _ => b.emit_missing_return()?,
+            };
+            b.set_insert_location(InsertLocation::AtEnd(right));
+            if mode == 1 {
+                b.emit_return()?;
+            } else {
+                b.emit_return_value(Some(y))?;
+            }
+        } else if mode == 3 {
+            b.emit_unreachable()?;
+        } else if mode == 4 || mode == 7 {
+            b.emit_inst(IrOp::Return, None, &[])?;
+        } else if mode == 8 {
+            b.emit_return_value(None)?;
+        } else if mode == 5 {
+            let body = b.emit_block()?;
+            let leave = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            b.emit_loop(body, leave, body, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            let cond = b.emit_less(x, y)?;
+            let early = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            b.emit_if_else(cond, early, leave, leave)?;
+            b.set_insert_location(InsertLocation::AtEnd(early));
+            b.emit_return_value(Some(x))?;
+            b.set_insert_location(InsertLocation::AtEnd(leave));
+            b.emit_return_value(Some(y))?;
+        } else {
+            let body = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            b.emit_branch(body, &[Some(x)])?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            let value = b.emit_param(Some(i))?;
+            b.emit_return_value(Some(value))?;
+        }
+        let mut report = |m: &IrModule| -> Result<(), crate::ir::IrError> {
+            writeln!(
+                output,
+                "{} {}",
+                get_return_count(m, f)?,
+                u8::from(is_single_return_func(m, f)?)
+            )
+            .unwrap();
+            Ok(())
+        };
+        report(&m)?;
+        convert_func_to_single_return_form(&mut m, f)?;
+        report(&m)?;
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-single-return")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn single_return_restores_preceding_cfg_merge_on_type_error() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_single_return::convert_func_to_single_return_form,
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let f = b.create_func()?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    let first = b.emit_block()?;
+    let last = b.emit_block()?;
+    let ret = b.emit_return()?;
+    b.set_insert_location(InsertLocation::AtEnd(first));
+    let branch = b.emit_branch(last, &[])?;
+    assert_eq!(
+        convert_func_to_single_return_form(&mut m, f),
+        Err(IrError::InvalidInstruction)
+    );
+    assert_eq!(m.children(f)?.collect::<Vec<_>>(), [first, last]);
+    assert_eq!(m.block_terminator(first)?, Some(branch));
+    assert_eq!(m.block_terminator(last)?, Some(ret));
+    assert_eq!(m.require(branch)?.operand(0), Some(last));
+    Ok(())
+}
