@@ -575,6 +575,38 @@ impl DownstreamCompilerBase {
     }
 }
 
+/// Product lists preserve inactive owners like Slang List<ComPtr<IArtifact>>.
+/// Clearing the visible entries does not immediately delete owned files.
+#[derive(Default)]
+pub struct CompileProducts {
+    slots: Vec<Artifact>,
+    count: usize,
+}
+impl CompileProducts {
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
+    pub fn push(&mut self, artifact: Artifact) {
+        if self.count == self.slots.len() {
+            self.slots.push(artifact);
+        } else {
+            self.slots[self.count] = artifact;
+        }
+        self.count += 1;
+    }
+    fn remove_at(&mut self, i: usize) {
+        // List::removeAt moves ComPtr values by swapping.
+        self.slots[i..self.count].rotate_left(1);
+        self.count -= 1;
+    }
+}
+impl std::ops::Deref for CompileProducts {
+    type Target = [Artifact];
+    fn deref(&self) -> &Self::Target {
+        &self.slots[..self.count]
+    }
+}
+
 /// Hooks provided by a particular command-line compiler.
 pub trait CommandLineTool: 'static {
     /// # Safety
@@ -592,7 +624,7 @@ pub trait CommandLineTool: 'static {
         options: &DownstreamCompileOptions<'_>,
         flags: u32,
         lock: &FileRepresentation,
-        products: &mut Vec<Artifact>,
+        products: &mut CompileProducts,
     ) -> SlangResult;
     fn parse_output(&self, execution: &ExecuteResult, diagnostics: &mut Diagnostics)
     -> SlangResult;
@@ -603,10 +635,10 @@ pub trait CommandLineTool: 'static {
 // products returned by an unsuccessful calcCompileProducts.
 #[derive(Default)]
 struct JobArtifacts {
-    predicted: Vec<Artifact>,
+    predicted: CompileProducts,
     product: Option<Artifact>,
     lock: FileRepresentation,
-    artifacts: Vec<Artifact>,
+    artifacts: CompileProducts,
 }
 
 pub struct CommandLineDownstreamCompiler<T> {
@@ -714,7 +746,7 @@ impl<T: CommandLineTool> CommandLineDownstreamCompiler<T> {
                 &mut job.predicted,
             )
         })?;
-        for artifact in &job.predicted {
+        for artifact in job.predicted.iter() {
             if artifact.desc() == result.desc() {
                 debug_assert!(
                     job.product.is_none(),
@@ -724,7 +756,7 @@ impl<T: CommandLineTool> CommandLineDownstreamCompiler<T> {
             }
             artifacts.push(artifact.clone());
         }
-        job.predicted.clear();
+        job.predicted = CompileProducts::default();
         if job.product.is_none() {
             return Err(FAIL);
         }
@@ -733,9 +765,8 @@ impl<T: CommandLineTool> CommandLineDownstreamCompiler<T> {
 
         // The predicted outputs can include optional files. Do not let an
         // absent output's owner remove a subsequently created file on release.
-        let mut active = artifacts.len();
         let mut i = 0;
-        while i < active {
+        while i < artifacts.len() {
             let artifact = &artifacts[i];
             let p = artifact.get();
             if unsafe { ((*(*p).vtable).exists)(p.cast()) } {
@@ -749,10 +780,7 @@ impl<T: CommandLineTool> CommandLineDownstreamCompiler<T> {
             if job.product.as_ref().is_some_and(|a| a.get() == p) {
                 job.product = None;
             }
-            // List::removeAt moves ComPtr values by swapping. Keep
-            // the removed owner in the inactive tail through parseOutput.
-            artifacts[i..active].rotate_left(1);
-            active -= 1;
+            artifacts.remove_at(i);
         }
         check(self.tool.parse_output(&execution, diagnostics))?;
 
@@ -768,12 +796,7 @@ impl<T: CommandLineTool> CommandLineDownstreamCompiler<T> {
                     && !unsafe { ((*(*file).vtable).get_lock_file)(file.cast()) }.is_null()
                 {
                     let source = unsafe { Artifact::from_borrowed(p) };
-                    if active == artifacts.len() {
-                        artifacts.push(source);
-                    } else {
-                        artifacts[active] = source;
-                    }
-                    active += 1;
+                    artifacts.push(source);
                 }
             }
         }
@@ -784,12 +807,12 @@ impl<T: CommandLineTool> CommandLineDownstreamCompiler<T> {
                 unsafe { ((*(*p).vtable).add_representation)(p.cast(), file.cast()) };
             }
         }
-        if active != 0 {
+        if !artifacts.is_empty() {
             let container = Artifact::new(ArtifactDesc::new(
                 ArtifactKind::Container,
                 ArtifactPayload::Unknown,
             ));
-            let children = crate::slice_allocator::SliceUtil::as_com_slice(&artifacts[..active]);
+            let children = crate::slice_allocator::SliceUtil::as_com_slice(artifacts);
             let c = container.get();
             let p = result.get();
             unsafe {

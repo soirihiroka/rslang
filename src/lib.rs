@@ -114,6 +114,9 @@ pub mod hex_dump_util;
 #[path = "../source/core/slang-http.rs"]
 pub mod http;
 
+#[path = "../source/compiler-core/slang-gcc-compiler-util.rs"]
+pub mod gcc_compiler_util;
+
 #[path = "../source/slang/slang-hlsl-to-vulkan-layout-options.rs"]
 pub mod hlsl_to_vulkan_layout_options;
 
@@ -308,6 +311,9 @@ pub mod memory_arena;
 
 #[path = "../source/core/slang-memory-file-system.rs"]
 pub mod memory_file_system;
+
+#[path = "../source/compiler-core/slang-metal-compiler.rs"]
+pub mod metal_compiler;
 
 #[path = "../source/slang/slang-markdown.rs"]
 pub mod markdown;

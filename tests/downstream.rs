@@ -46,7 +46,7 @@ impl CommandLineTool for ShellTool {
         o: &DownstreamCompileOptions<'_>,
         flags: u32,
         lock: &FileRepresentation,
-        products: &mut Vec<Artifact>,
+        products: &mut CompileProducts,
     ) -> SlangResult {
         if o.flags == 3 {
             return NOT_FOUND;
@@ -55,18 +55,16 @@ impl CommandLineTool for ShellTool {
             return FAIL;
         }
         let path = o.module_path.bytes();
-        *products = vec![
-            product(
-                ArtifactDesc::for_compile_target(o.target_type),
-                &[path, b".bin"].concat(),
-                lock,
-            ),
-            product(
-                ArtifactDesc::new(ArtifactKind::Source, ArtifactPayload::HLSL),
-                &[path, b".unused"].concat(),
-                lock,
-            ),
-        ];
+        products.push(product(
+            ArtifactDesc::for_compile_target(o.target_type),
+            &[path, b".bin"].concat(),
+            lock,
+        ));
+        products.push(product(
+            ArtifactDesc::new(ArtifactKind::Source, ArtifactPayload::HLSL),
+            &[path, b".unused"].concat(),
+            lock,
+        ));
         self.0.replace(products[1].clone());
         OK
     }

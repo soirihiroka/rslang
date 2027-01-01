@@ -55,6 +55,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-lock-file.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-math-int-ops.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-memory-arena.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-metal-compile-args.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-name-convention.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-offset-container.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-path.cpp
@@ -198,6 +199,7 @@ add_library(
     com-compression.cpp
     com-downstream.cpp
     com-file-system.cpp
+    com-gcc.cpp
     com-profiler.cpp
     com-shared-library.cpp
     com-writer.cpp
