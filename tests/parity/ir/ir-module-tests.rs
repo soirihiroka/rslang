@@ -23384,3 +23384,209 @@ fn native_and_rust_match_ray_payloads() -> Result<(), crate::ir::IrError> {
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_active_mask() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_synthesize_active_mask::synthesize_active_mask,
+        profile::Stage,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for mode in 0..28 {
+        writeln!(output, "case {mode}").unwrap();
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let cond = b.get_bool_value(true)?;
+        let zero = b.get_int_value(u, 0)?;
+        let one = b.get_int_value(u, 1)?;
+        let two = b.get_int_value(u, 2)?;
+        let sig = b.get_func_type(u, &[u], None)?;
+        let make = |b: &mut IrBuilder<'_>| -> Result<_, IrError> {
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let f = b.create_func()?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            let entry = b.emit_block()?;
+            let p = b.emit_param(Some(u))?;
+            Ok((f, entry, p))
+        };
+        let query = |b: &mut IrBuilder<'_>| b.emit_inst(IrOp::WaveGetActiveMask, Some(u), &[]);
+        let mark = |b: &mut IrBuilder<'_>, f| -> Result<_, IrError> {
+            let name = b.get_string_value(b"main")?;
+            let stage = b.get_default_int_value(i64::from(Stage::Compute.raw()))?;
+            b.add_decoration(
+                f,
+                IrOp::EntryPointDecoration,
+                &[stage, name, name].map(Some),
+            )
+        };
+        let (f, entry, p) = make(&mut b)?;
+        if mode == 2 || mode == 9 {
+            mark(&mut b, f)?;
+        }
+        if mode == 5 {
+            b.add_decoration(f, IrOp::CudaKernelDecoration, &[])?;
+        }
+        if mode == 6 {
+            b.add_decoration(f, IrOp::CudaHostDecoration, &[])?;
+        }
+        if mode < 8 {
+            let mut result = if mode == 0 { p } else { query(&mut b)? };
+            if mode == 1 || mode == 2 {
+                let other = query(&mut b)?;
+                result = b.emit_bit_and(u, result, other)?;
+            }
+            if mode == 7 {
+                result = b.emit_call(Some(u), f, &[Some(result)])?;
+            }
+            b.emit_return_value(Some(result))?;
+            if (3..=6).contains(&mode) {
+                let (mid, _, arg) = make(&mut b)?;
+                let mut call = b.emit_call(Some(u), f, &[Some(arg)])?;
+                if mode == 4 {
+                    call = b.emit_call(Some(u), f, &[Some(call)])?;
+                }
+                b.emit_return_value(Some(call))?;
+                let (top, _, _) = make(&mut b)?;
+                mark(&mut b, top)?;
+                let call = b.emit_call(Some(u), mid, &[Some(zero)])?;
+                b.emit_return_value(Some(call))?;
+            }
+        } else if mode < 17 || mode == 26 {
+            let a = b.emit_block()?;
+            let other = b.emit_block()?;
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            b.emit_if_else(
+                cond,
+                a,
+                if mode == 10 || mode == 11 { end } else { other },
+                end,
+            )?;
+            b.set_insert_location(InsertLocation::AtEnd(a));
+            let val = query(&mut b)?;
+            match mode {
+                11 | 12 => b.emit_return_value(Some(val))?,
+                13 => b.emit_unreachable()?,
+                14 => b.emit_missing_return()?,
+                15 => b.emit_branch(end, &[Some(val)])?,
+                _ => b.emit_branch(end, &[])?,
+            };
+            b.set_insert_location(InsertLocation::AtEnd(other));
+            if mode == 10 || mode == 11 {
+                b.emit_unreachable()?;
+            } else if mode == 15 {
+                b.emit_branch(end, &[Some(p)])?;
+            } else {
+                if mode == 9 || mode == 16 {
+                    query(&mut b)?;
+                }
+                b.emit_branch(end, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            if mode == 15 {
+                b.emit_param(Some(u))?;
+            }
+            let result = if mode == 16 { p } else { query(&mut b)? };
+            b.emit_return_value(Some(result))?;
+        } else if mode < 21 || mode == 27 {
+            let a = b.emit_block()?;
+            let other = b.emit_block()?;
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            let cases = [
+                one,
+                a,
+                two,
+                match mode {
+                    18 => a,
+                    19 => end,
+                    _ => other,
+                },
+            ]
+            .map(Some);
+            b.emit_switch(p, end, if mode == 20 { end } else { other }, &cases)?;
+            b.set_insert_location(InsertLocation::AtEnd(a));
+            query(&mut b)?;
+            b.emit_branch(end, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(other));
+            query(&mut b)?;
+            b.emit_branch(end, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            let result = query(&mut b)?;
+            b.emit_return_value(Some(result))?;
+        } else {
+            let header = b.emit_block()?;
+            let body = b.emit_block()?;
+            let latch = b.emit_block()?;
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            b.emit_loop(
+                header,
+                end,
+                if mode == 23 { header } else { latch },
+                &[Some(p)],
+            )?;
+            b.set_insert_location(InsertLocation::AtEnd(header));
+            let iter = b.emit_param(Some(u))?;
+            query(&mut b)?;
+            b.emit_if_else(cond, body, end, end)?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            let val = query(&mut b)?;
+            if mode == 22 {
+                b.emit_return_value(Some(val))?;
+            } else if mode == 24 {
+                b.emit_if_else(cond, latch, end, latch)?;
+            } else {
+                b.emit_branch(latch, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(latch));
+            if mode == 22 {
+                b.emit_unreachable()?;
+            } else {
+                query(&mut b)?;
+                b.emit_branch(header, &[Some(iter)])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            let result = if mode == 25 { p } else { query(&mut b)? };
+            b.emit_return_value(Some(result))?;
+        }
+        if mode >= 26 {
+            let term = m.block_terminator(entry)?.unwrap();
+            m.set_operand(term, 0, None)?;
+        }
+        synthesize_active_mask(&mut m, None).unwrap_or_else(|err| panic!("mode {mode} {err:?}"));
+        for inst in m.children(root)? {
+            if m.require(inst)?.op() == IrOp::Func {
+                show_function(&m, inst, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-active-mask")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

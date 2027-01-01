@@ -7834,12 +7834,12 @@ impl IrBuilder<'_> {
         &mut self,
         ty: InstId,
         mask: InstId,
-        condition: InstId,
+        condition: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
         self.emit_inst(
             IrOp::WaveMaskBallot,
             Some(ty),
-            &[Some(mask), Some(condition)],
+            &[Some(mask), condition.into()],
         )
     }
 
@@ -7847,9 +7847,9 @@ impl IrBuilder<'_> {
         &mut self,
         ty: InstId,
         mask: InstId,
-        value: InstId,
+        value: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::WaveMaskMatch, Some(ty), &[Some(mask), Some(value)])
+        self.emit_inst(IrOp::WaveMaskMatch, Some(ty), &[Some(mask), value.into()])
     }
 
     pub fn emit_constexpr_select(

@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-synthesize-active-mask.h"
 #include "slang/ir-passes/slang-ir-ray-tracing-legalize.h"
 #include "slang/ir-passes/slang-ir-lower-binding-query.h"
 #include "slang/ir-passes/slang-ir-fuse-satcoop.h"
@@ -15846,6 +15847,177 @@ static int exerciseRayPayloads()
     return 0;
 }
 
+static int exerciseActiveMask()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 28; mode++)
+    {
+        std::cout << "case " << mode << "\n" << std::flush;
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        auto root = m->getModuleInst();
+        b.setInsertInto(root);
+        IRType* u = b.getUIntType();
+        auto cond = b.getBoolValue(true);
+        IRInst* zero = b.getIntValue(u, 0);
+        auto one = b.getIntValue(u, 1);
+        auto two = b.getIntValue(u, 2);
+        auto sig = b.getFuncType(1, &u, u);
+        auto make = [&]()
+        {
+            b.setInsertInto(root);
+            auto f = b.createFunc();
+            f->setFullType(sig);
+            b.setInsertInto(f);
+            b.emitBlock();
+            b.emitParam(u);
+            return f;
+        };
+        auto query = [&]() { return b.emitIntrinsicInst(u, kIROp_WaveGetActiveMask, 0, nullptr); };
+        auto mark = [&](IRFunc* f)
+        {
+            auto name = b.getStringValue(toSlice("main"));
+            b.addDecoration(
+                f,
+                kIROp_EntryPointDecoration,
+                b.getIntValue((IRIntegerValue)Stage::Compute),
+                name,
+                name);
+        };
+        auto f = make();
+        auto entry = f->getFirstBlock();
+        IRInst* p = entry->getFirstParam();
+        if (mode == 2 || mode == 9)
+            mark(f);
+        if (mode == 5)
+            b.addDecoration(f, kIROp_CudaKernelDecoration);
+        if (mode == 6)
+            b.addDecoration(f, kIROp_CudaHostDecoration);
+        if (mode < 8)
+        {
+            IRInst* result = p;
+            if (mode != 0)
+                result = query();
+            if (mode == 1 || mode == 2)
+                result = b.emitBitAnd(u, result, query());
+            if (mode == 7)
+                result = b.emitCallInst(u, f, 1, &result);
+            b.emitReturn(result);
+            if (mode >= 3 && mode <= 6)
+            {
+                auto mid = make();
+                IRInst* arg = mid->getFirstBlock()->getFirstParam();
+                IRInst* call = b.emitCallInst(u, f, 1, &arg);
+                if (mode == 4)
+                    call = b.emitCallInst(u, f, 1, &call);
+                b.emitReturn(call);
+                auto top = make();
+                mark(top);
+                b.emitReturn(b.emitCallInst(u, mid, 1, &zero));
+            }
+        }
+        else if (mode < 17 || mode == 26)
+        {
+            auto a = b.emitBlock();
+            auto other = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitIfElse(cond, a, (mode == 10 || mode == 11) ? end : other, end);
+            b.setInsertInto(a);
+            auto val = query();
+            if (mode == 11 || mode == 12)
+                b.emitReturn(val);
+            else if (mode == 13)
+                b.emitUnreachable();
+            else if (mode == 14)
+                b.emitMissingReturn();
+            else if (mode == 15)
+                b.emitBranch(end, 1, &val);
+            else
+                b.emitBranch(end);
+            b.setInsertInto(other);
+            if (mode == 10 || mode == 11)
+                b.emitUnreachable();
+            else if (mode == 15)
+                b.emitBranch(end, 1, &p);
+            else
+            {
+                if (mode == 9 || mode == 16)
+                    query();
+                b.emitBranch(end);
+            }
+            b.setInsertInto(end);
+            if (mode == 15)
+                b.emitParam(u);
+            if (mode == 16)
+                b.emitReturn(p);
+            else
+                b.emitReturn(query());
+        }
+        else if (mode < 21 || mode == 27)
+        {
+            auto a = b.emitBlock();
+            auto other = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(entry);
+            IRInst* cases[] = {one, a, two, mode == 18 ? a : mode == 19 ? end : other};
+            b.emitSwitch(p, end, mode == 20 ? end : other, 4, cases);
+            b.setInsertInto(a);
+            query();
+            b.emitBranch(end);
+            b.setInsertInto(other);
+            query();
+            b.emitBranch(end);
+            b.setInsertInto(end);
+            b.emitReturn(query());
+        }
+        else
+        {
+            auto header = b.emitBlock();
+            auto body = b.emitBlock();
+            auto latch = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitLoop(header, end, mode == 23 ? header : latch, 1, &p);
+            b.setInsertInto(header);
+            IRInst* iter = b.emitParam(u);
+            query();
+            b.emitIfElse(cond, body, end, end);
+            b.setInsertInto(body);
+            auto val = query();
+            if (mode == 22)
+                b.emitReturn(val);
+            else if (mode == 24)
+                b.emitIfElse(cond, latch, end, latch);
+            else
+                b.emitBranch(latch);
+            b.setInsertInto(latch);
+            if (mode == 22)
+                b.emitUnreachable();
+            else
+            {
+                query();
+                b.emitBranch(header, 1, &iter);
+            }
+            b.setInsertInto(end);
+            if (mode == 25)
+                b.emitReturn(p);
+            else
+                b.emitReturn(query());
+        }
+        if (mode >= 26)
+            entry->getTerminator()->setOperand(0, nullptr);
+        synthesizeActiveMask(m, nullptr);
+        for (auto inst : m->getGlobalInsts())
+            if (as<IRFunc>(inst))
+                showFunction(inst, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -15998,6 +16170,8 @@ int main(int argc, char** argv)
         return exerciseBindingQueries();
     if (argc == 2 && std::strcmp(argv[1], "ir-ray-payloads") == 0)
         return exerciseRayPayloads();
+    if (argc == 2 && std::strcmp(argv[1], "ir-active-mask") == 0)
+        return exerciseActiveMask();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
