@@ -23590,3 +23590,512 @@ fn native_and_rust_match_active_mask() -> Result<(), crate::ir::IrError> {
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_uninitialized_uses() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_use_uninitialized_values::{
+            GeneratedResourceLocalUseEffect as Effect,
+            check_for_using_uninitialized_generated_resource_local,
+            check_for_using_uninitialized_values,
+        },
+        ir_util::KnownBuiltinDeclName as Builtin,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"uninitialized.slang".to_vec()),
+        b"func\ntype\nkey\nstore\nload\nread\nreturn\n",
+    );
+    let start = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let loc = |offset: u32| SourceLoc::from_raw(start.raw() + offset);
+    let mut output = Vec::new();
+    for mode in 0..78 {
+        writeln!(output, "case {mode}").unwrap();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let flag = b.get_type(IrOp::BoolType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let yes = b.get_bool_value(true)?;
+        let no = b.get_bool_value(false)?;
+        let record = b.create_struct_type()?;
+        b.add_name_hint_decoration(record, b"Data")?;
+        let a = b.create_struct_key()?;
+        b.add_name_hint_decoration(a, b"a")?;
+        let d = b.create_struct_key()?;
+        b.add_name_hint_decoration(d, b"d")?;
+        if mode != 8 {
+            let first = if mode == 9 {
+                b.get_type(IrOp::PtrType, &[Some(record)])?
+            } else {
+                i
+            };
+            b.create_struct_field(Some(record), a, first)?;
+            if mode != 9 {
+                let second = if mode == 39 {
+                    b.create_struct_type()?
+                } else {
+                    i
+                };
+                let field = b.create_struct_field(Some(record), d, second)?;
+                if mode == 77 {
+                    b.module_mut().set_operand(field, 0, None)?;
+                }
+            }
+        }
+        let ctor = (30..40).contains(&mode) || mode == 77;
+        let result = if ctor { record } else { i };
+        let param = b.get_type(
+            if mode == 15 {
+                IrOp::BorrowInOutParamType
+            } else {
+                IrOp::OutParamType
+            },
+            &[Some(i)],
+        )?;
+        let has_out = (10..20).contains(&mode) || (73..=75).contains(&mode);
+        let param = if (73..=75).contains(&mode) {
+            let op = match mode {
+                73 => IrOp::VerticesType,
+                74 => IrOp::IndicesType,
+                _ => IrOp::PrimitivesType,
+            };
+            let count = b.get_default_int_value(3)?;
+            let mesh = b.get_type(op, &[Some(i), Some(count)])?;
+            b.get_type(IrOp::OutParamType, &[Some(mesh)])?
+        } else {
+            param
+        };
+        if mode == 66 {
+            let gen_inst = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(gen_inst));
+            b.emit_block()?;
+        }
+        let f = b.create_func()?;
+        let sig = b.get_func_type(result, &[param][..usize::from(has_out)], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_inst_source_loc(f, loc(0))?;
+        if mode == 66 {
+            b.emit_return_value(Some(f))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let mut global = None;
+        let mut resource = None;
+        let mut effects = Vec::new();
+        let read = |b: &mut IrBuilder<'_>, ptr, offset| -> Result<_, IrError> {
+            let v = b.emit_load(ptr)?;
+            b.set_inst_source_loc(v, loc(offset))?;
+            Ok(v)
+        };
+        let finish = |b: &mut IrBuilder<'_>, v| -> Result<_, IrError> {
+            let ret = b.emit_return_value(Some(v))?;
+            b.set_inst_source_loc(ret, loc(30))
+        };
+        if mode < 10 {
+            if mode == 6 || mode == 7 {
+                let v = b.emit_load_from_uninitialized_memory(i)?;
+                if mode == 7 {
+                    b.add_name_hint_decoration(v, b"temp")?;
+                }
+                let add = b.emit_add(i, v, v)?;
+                b.set_inst_source_loc(add, loc(25))?;
+                finish(&mut b, add)?;
+            } else {
+                let v = b.emit_var(if mode >= 8 { record } else { i }, None)?;
+                if mode != 0 {
+                    b.add_name_hint_decoration(v, b"local")?;
+                }
+                if mode == 2 {
+                    b.emit_store(v, zero)?;
+                }
+                if mode != 5 {
+                    read(&mut b, v, 20)?;
+                }
+                if mode == 3 {
+                    b.emit_store(v, zero)?;
+                }
+                if mode == 3 || mode == 4 {
+                    read(&mut b, v, 25)?;
+                }
+                finish(&mut b, zero)?;
+            }
+        } else if has_out {
+            let p = b.emit_param(Some(param))?;
+            if mode != 10 {
+                b.add_name_hint_decoration(p, b"outputValue")?;
+            }
+            if mode == 13 {
+                b.emit_store(p, zero)?;
+            }
+
+            if mode == 16 {
+                let op = b.get_default_int_value(i64::from(IrOp::Unmodified.raw()))?;
+                b.add_decoration(f, IrOp::IntrinsicOpDecoration, &[Some(op)])?;
+            }
+            if (17..=19).contains(&mode) {
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let callee = b.create_func()?;
+                let formal = b.get_type(
+                    match mode {
+                        17 => IrOp::OutParamType,
+                        18 => IrOp::RefParamType,
+                        _ => IrOp::BorrowInParamType,
+                    },
+                    &[Some(i)],
+                )?;
+                let sig = b.get_func_type(i, &[formal], None)?;
+                b.set_full_type(callee, sig)?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                let call = b.emit_call(Some(i), callee, &[Some(p)])?;
+                b.set_inst_source_loc(call, loc(14))?;
+            }
+            if mode != 11 && mode < 73 {
+                read(&mut b, p, 20)?;
+            }
+            if mode == 12 {
+                b.emit_store(p, zero)?;
+            }
+            if mode == 14 {
+                b.emit_generic_asm(b"code")?;
+            } else {
+                finish(&mut b, zero)?;
+            }
+        } else if mode < 30 {
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let g = b.create_global_var(i, None)?;
+            global = Some(g);
+            b.add_name_hint_decoration(g, b"sharedValue")?;
+            if mode == 21 || mode == 22 {
+                b.add_decoration(g, IrOp::FileOrNamespaceScopeMutableVarDecoration, &[])?;
+            }
+            if mode == 23 {
+                b.add_decoration(g, IrOp::GlobalInputDecoration, &[])?;
+            }
+            if mode == 24 {
+                b.add_decoration(g, IrOp::VulkanHitAttributesDecoration, &[])?;
+            }
+            if mode == 25 {
+                let text = b.get_string_value(b"TEXCOORD")?;
+                b.add_decoration(g, IrOp::SemanticDecoration, &[Some(text), Some(zero)])?;
+            }
+            if (26..=28).contains(&mode) {
+                let text = b.get_string_value(b"external")?;
+                b.add_decoration(g, IrOp::ExternCppDecoration, &[Some(text)])?;
+            }
+            if mode == 27 {
+                b.add_decoration(g, IrOp::PublicDecoration, &[])?;
+            }
+            if mode == 28 {
+                b.add_decoration(g, IrOp::HLSLExportDecoration, &[])?;
+            }
+            if mode == 29 {
+                b.set_insert_location(InsertLocation::AtEnd(g));
+                b.emit_block()?;
+                b.emit_return_value(Some(zero))?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            read(&mut b, g, 20)?;
+            if mode == 22 {
+                b.emit_store(g, zero)?;
+            }
+            finish(&mut b, zero)?;
+        } else if ctor {
+            let synthesized = (34..=38).contains(&mode);
+            b.add_decoration(
+                f,
+                IrOp::ConstructorDecoration,
+                &[Some(if synthesized { yes } else { no })],
+            )?;
+            if mode == 35 || mode == 37 {
+                b.set_inst_source_loc(record, loc(5))?;
+            }
+            if mode == 35 || mode == 38 {
+                b.set_inst_source_loc(d, loc(10))?;
+            }
+            let v = b.emit_var(record, None)?;
+            if mode != 30 {
+                let field = b.emit_field_address(v, a)?;
+                b.emit_store(field, zero)?;
+            }
+            if mode == 32 {
+                let field = b.emit_field_address(v, d)?;
+                b.emit_store(field, zero)?;
+            }
+            if mode == 33 {
+                let poison = b.get_poison(record)?;
+                b.emit_store(v, poison)?;
+            }
+            let value = read(&mut b, v, 20)?;
+            finish(&mut b, value)?;
+            if synthesized && mode != 34 {
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let caller = b.create_func()?;
+                let sig = b.get_func_type(record, &[], None)?;
+                b.set_full_type(caller, sig)?;
+                b.set_insert_location(InsertLocation::AtEnd(caller));
+                b.emit_block()?;
+                let call = b.emit_call(Some(record), f, &[])?;
+                b.emit_return_value(Some(call))?;
+            }
+        } else if mode == 76 {
+            let v = b.emit_var(i, None)?;
+            resource = Some(v);
+            let value = read(&mut b, v, 20)?;
+            effects.push(Effect {
+                pointer_use: UseId {
+                    user: value,
+                    slot: UseSlot::Operand(0),
+                },
+                reads_value: true,
+                may_write_value: false,
+                stops_uninitialized_state_propagation: false,
+            });
+            let untyped = b.get_type(IrOp::PtrType, &[None])?;
+            b.set_full_type(v, untyped)?;
+            finish(&mut b, value)?;
+        } else if mode >= 66 {
+            let v = b.emit_var(i, None)?;
+            b.add_name_hint_decoration(v, b"object")?;
+            let ptr = b.module().require(v)?.full_type().unwrap();
+            if mode == 67 || mode == 68 {
+                if mode == 68 {
+                    read(&mut b, v, 14)?;
+                }
+                let assembly = b.emit_spirv_asm(Some(i))?;
+                b.set_insert_location(InsertLocation::AtEnd(assembly));
+                b.emit_spirv_asm_operand_inst(v)?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+            } else if mode == 69 {
+                let undef = b.emit_load_from_uninitialized_memory(i)?;
+                let store = b.emit_store(v, undef)?;
+                b.set_inst_source_loc(store, loc(14))?;
+            } else if mode == 70 {
+                let dst = b.emit_var(ptr, None)?;
+                b.emit_store(dst, v)?;
+            } else if mode >= 71 {
+                resource = Some(v);
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let f2 = b.create_func()?;
+                let sig = b.get_func_type(i, &[ptr, ptr], None)?;
+                b.set_full_type(f2, sig)?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                let call = b.emit_call(Some(i), f2, &[Some(v), Some(v)])?;
+                b.set_inst_source_loc(call, loc(14))?;
+                for slot in 1..=2 {
+                    effects.push(Effect {
+                        pointer_use: UseId {
+                            user: call,
+                            slot: UseSlot::Operand(slot),
+                        },
+                        reads_value: true,
+                        may_write_value: true,
+                        stops_uninitialized_state_propagation: slot == 2 && mode == 72,
+                    });
+                }
+            }
+            let value = read(&mut b, v, 20)?;
+            if resource.is_some() {
+                effects.push(Effect {
+                    pointer_use: UseId {
+                        user: value,
+                        slot: UseSlot::Operand(0),
+                    },
+                    reads_value: true,
+                    may_write_value: false,
+                    stops_uninitialized_state_propagation: false,
+                });
+            }
+            finish(&mut b, value)?;
+        } else {
+            let v = b.emit_var(i, None)?;
+            if mode != 59 {
+                b.add_name_hint_decoration(v, b"value")?;
+            }
+            let mut effect =
+                |user, reads_value, may_write_value, stops_uninitialized_state_propagation| {
+                    effects.push(Effect {
+                        pointer_use: UseId {
+                            user,
+                            slot: UseSlot::Operand(0),
+                        },
+                        reads_value,
+                        may_write_value,
+                        stops_uninitialized_state_propagation,
+                    });
+                };
+            if (50..60).contains(&mode) {
+                resource = Some(v);
+            }
+            if matches!(mode, 49 | 58 | 59) {
+                let head = b.emit_block()?;
+                let body = b.emit_block()?;
+                let end = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                b.emit_loop(head, end, body, &[])?;
+                b.set_insert_location(InsertLocation::AtEnd(head));
+                b.emit_if_else(yes, body, end, end)?;
+                b.set_insert_location(InsertLocation::AtEnd(body));
+                effect(b.emit_store(v, zero)?, false, mode == 59, mode != 59);
+                b.emit_branch(head, &[])?;
+                b.set_insert_location(InsertLocation::AtEnd(end));
+                let value = read(&mut b, v, 20)?;
+                effect(value, true, false, false);
+                finish(&mut b, value)?;
+            } else if (50..=55).contains(&mode) {
+                if mode == 53 {
+                    effect(read(&mut b, v, 14)?, true, false, false);
+                }
+                if mode != 50 {
+                    effect(
+                        b.emit_store(v, zero)?,
+                        mode == 54,
+                        mode == 51 || mode == 55,
+                        mode != 51 && mode != 55,
+                    );
+                }
+                let value = read(&mut b, v, 20)?;
+                effect(value, true, false, false);
+                if mode == 55 {
+                    effect(read(&mut b, v, 25)?, true, true, true);
+                }
+                finish(&mut b, value)?;
+            } else {
+                let mut cond = yes;
+                let mut broadcast = None;
+                if mode >= 60 {
+                    b.set_insert_location(InsertLocation::AtEnd(root));
+                    let elect = b.create_func()?;
+                    let sig = b.get_func_type(flag, &[], None)?;
+                    b.set_full_type(elect, sig)?;
+                    b.add_known_builtin_decoration(elect, Builtin::WaveIsFirstLane)?;
+                    let func = b.create_func()?;
+                    let sig = b.get_func_type(i, &[i], None)?;
+                    b.set_full_type(func, sig)?;
+                    b.add_known_builtin_decoration(func, Builtin::WaveReadLaneFirst)?;
+                    broadcast = Some(func);
+                    b.set_insert_location(InsertLocation::AtEnd(entry));
+                    cond = b.emit_call(Some(flag), elect, &[])?;
+                }
+                let left = b.emit_block()?;
+                let right = b.emit_block()?;
+                let join = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                b.emit_if_else(cond, left, right, join)?;
+                let phi = mode == 43 || mode == 44;
+                let test = (45..=48).contains(&mode);
+                b.set_insert_location(InsertLocation::AtEnd(left));
+                if mode != 42 && !phi && mode != 63 && mode != 65 {
+                    effect(b.emit_store(v, zero)?, false, true, mode != 57);
+                }
+                let lhs = if phi { v } else { yes };
+                let n = usize::from(phi || test);
+                b.emit_branch(join, &[Some(lhs)][..n])?;
+                b.set_insert_location(InsertLocation::AtEnd(right));
+                if mode == 41 || mode == 56 || mode == 65 {
+                    effect(b.emit_store(v, zero)?, false, false, true);
+                }
+                let mut rhs = if mode == 45 || mode == 47 { no } else { yes };
+                if phi {
+                    rhs = v;
+                    if mode == 44 {
+                        let other = b.emit_var(i, None)?;
+                        b.emit_store(other, zero)?;
+                        rhs = other;
+                    }
+                }
+                b.emit_branch(join, &[Some(rhs)][..n])?;
+                b.set_insert_location(InsertLocation::AtEnd(join));
+                let mut ptr = v;
+                if phi {
+                    let ty = b.module().require(v)?.full_type();
+                    ptr = b.emit_param(ty)?;
+                }
+                if test {
+                    let p = b.emit_param(Some(flag))?;
+                    let t = b.emit_block()?;
+                    let n = b.emit_block()?;
+                    let end = b.emit_block()?;
+                    b.set_insert_location(InsertLocation::AtEnd(join));
+                    b.emit_if_else(p, t, n, end)?;
+                    b.set_insert_location(InsertLocation::AtEnd(t));
+                    if mode <= 46 {
+                        read(&mut b, v, 20)?;
+                    }
+                    b.emit_branch(end, &[])?;
+                    b.set_insert_location(InsertLocation::AtEnd(n));
+                    if mode >= 47 {
+                        read(&mut b, v, 20)?;
+                    }
+                    b.emit_branch(end, &[])?;
+                    b.set_insert_location(InsertLocation::AtEnd(end));
+                    finish(&mut b, zero)?;
+                } else {
+                    let mut value = read(&mut b, ptr, 20)?;
+                    effect(value, true, false, false);
+                    if mode == 61 {
+                        b.emit_add(i, value, zero)?;
+                    }
+                    if mode == 64 {
+                        b.emit_inst(IrOp::IsInt, Some(flag), &[Some(value)])?;
+                    }
+                    if let Some(broadcast) = broadcast
+                        && mode != 62
+                    {
+                        value = b.emit_call(Some(i), broadcast, &[Some(value)])?;
+                    }
+                    finish(&mut b, value)?;
+                }
+            }
+        }
+        let result = if let Some(v) = resource {
+            check_for_using_uninitialized_generated_resource_local(&m, f, v, &effects, &mut sink)
+        } else {
+            check_for_using_uninitialized_values(&mut m, &mut sink)
+        };
+        result.unwrap_or_else(|e| panic!("mode {mode} {e:?}"));
+        let written = if let Some(g) = global {
+            m.find_decoration(
+                g,
+                IrOp::UninitializedGlobalCheckFoundPossibleWriteDecoration,
+            )?
+            .is_some()
+        } else {
+            false
+        };
+        writeln!(output, "{} {}", sink.error_count(), u8::from(written)).unwrap();
+        output.extend_from_slice(sink.output());
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-uninitialized-uses")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}
