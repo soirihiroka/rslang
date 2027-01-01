@@ -9380,3 +9380,116 @@ fn inst_pass_preserves_pending_order_when_siblings_move() -> Result<(), crate::i
     assert_eq!(order, [first, middle, last]);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_bit_field_accessors_and_expansion() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_bit_field_accessors::synthesize_bit_field_accessors,
+        ir_lower_expand_type::lower_expand_type,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for (base, field, width, offset) in [
+        (IrOp::UIntType, IrOp::IntType, 9, 5),
+        (IrOp::Int16Type, IrOp::UInt8Type, 6, 10),
+        (IrOp::UInt64Type, IrOp::UInt64Type, 64, 0),
+        (IrOp::Int8Type, IrOp::Int8Type, 0, 4),
+        (IrOp::UIntType, IrOp::UIntType, 0, 0),
+        (IrOp::UIntPtrType, IrOp::IntPtrType, 6, 3),
+    ] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let backing = b.get_type(base, &[])?;
+        let ty = b.get_type(field, &[])?;
+        let record = b.create_struct_type()?;
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(record), key, backing)?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(record)])?;
+        let make = |b: &mut IrBuilder<'_>, result, params: &[InstId]| -> Result<InstId, IrError> {
+            let func = b.create_func()?;
+            let sig = b.get_func_type(result, params, None)?;
+            b.set_full_type(func, sig)?;
+            let mut width = b.get_default_int_value(width)?;
+            let mut offset = b.get_default_int_value(offset)?;
+            if base == IrOp::Int16Type {
+                width = b.get_type(IrOp::AttributedType, &[Some(width)])?;
+                offset = b.get_type(IrOp::AttributedType, &[Some(offset)])?;
+            }
+            b.add_decoration(
+                func,
+                IrOp::BitFieldAccessorDecoration,
+                &[Some(key), Some(width), Some(offset)],
+            )?;
+            Ok(func)
+        };
+        let getter = make(&mut b, ty, &[record])?;
+        let void = b.get_type(IrOp::VoidType, &[])?;
+        let setter = make(&mut b, void, &[ptr, ty])?;
+        synthesize_bit_field_accessors(&mut m)?;
+        show_function(&m, getter, &sources, &mut output);
+        show_function(&m, setter, &sources, &mut output);
+    }
+    for existing in [false, true] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let kind = b.get_type(IrOp::TypeKind, &[])?;
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let pack = b.create_global_param(Some(kind))?;
+        let each = b.emit_each(Some(kind), pack, None)?;
+        let items = [each, i, each];
+        let pattern = b.get_tuple_type(&items)?;
+        let name = b.get_string_value(b"pair")?;
+        b.add_decoration(pattern, IrOp::NameHintDecoration, &[Some(name)])?;
+        let captures = [pack, i];
+        let owner = if existing {
+            let owner = b.emit_expand(Some(kind), &captures.map(Some))?;
+            b.set_insert_location(InsertLocation::AtEnd(owner));
+            b.emit_block()?;
+            b.emit_param(Some(i))?;
+            let value = b.emit_inst(IrOp::MakeTuple, Some(pattern), &items.map(Some))?;
+            b.emit_yield(Some(value))?;
+            owner
+        } else {
+            let expand = b.get_expand_type_or_val(Some(kind), pattern, &captures)?;
+            b.create_global_param(Some(expand))?
+        };
+        lower_expand_type(&mut m)?;
+        let expanded = if existing {
+            owner
+        } else {
+            m.require(owner)?.full_type().unwrap()
+        };
+        let inst = m.require(expanded)?;
+        writeln!(
+            output,
+            "{}{}{}",
+            u8::from(inst.op() == IrOp::Expand),
+            u8::from(inst.operand(0) == Some(pack)),
+            u8::from(inst.operand(1) == Some(i))
+        )
+        .unwrap();
+        show_function(&m, expanded, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-bit-expand")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

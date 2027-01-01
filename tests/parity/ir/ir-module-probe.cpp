@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-bit-field-accessors.h"
+#include "slang/ir-passes/slang-ir-lower-expand-type.h"
 #include "slang/ir-passes/slang-ir-lower-com-methods.h"
 #include "slang/ir-passes/slang-ir-com-interface.h"
 #include "slang/ir-passes/slang-ir-marshal-native-call.h"
@@ -5367,6 +5369,87 @@ static int exerciseComInterfaces()
     return 0;
 }
 
+static int exerciseBitExpand()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto accessor = [&](IROp base, IROp field, int width, int offset)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto backing = b.getType(base);
+        auto ty = b.getType(field);
+        auto record = b.createStructType();
+        auto key = b.createStructKey();
+        b.createStructField(record, key, backing);
+        auto make = [&](IRType* result, UInt count, IRType** params)
+        {
+            auto func = b.createFunc();
+            func->setFullType(b.getFuncType(count, params, result));
+            auto w = b.getIntValue(b.getIntType(), width);
+            auto o = b.getIntValue(b.getIntType(), offset);
+            if (base == kIROp_Int16Type)
+            {
+                w = b.getType(kIROp_AttributedType, w);
+                o = b.getType(kIROp_AttributedType, o);
+            }
+            b.addDecoration(func, kIROp_BitFieldAccessorDecoration, key, w, o);
+            return func;
+        };
+        IRType* getterArgs[] = {record};
+        IRType* setterArgs[] = {b.getPtrType(record), ty};
+        auto getter = make(ty, 1, getterArgs);
+        auto setter = make(b.getVoidType(), 2, setterArgs);
+        synthesizeBitFieldAccessors(m);
+        showFunction(getter, sources);
+        showFunction(setter, sources);
+    };
+    accessor(kIROp_UIntType, kIROp_IntType, 9, 5);
+    accessor(kIROp_Int16Type, kIROp_UInt8Type, 6, 10);
+    accessor(kIROp_UInt64Type, kIROp_UInt64Type, 64, 0);
+    accessor(kIROp_Int8Type, kIROp_Int8Type, 0, 4);
+    accessor(kIROp_UIntType, kIROp_UIntType, 0, 0);
+    accessor(kIROp_UIntPtrType, kIROp_IntPtrType, 6, 3);
+    for (bool existing : {false, true})
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto kind = b.getTypeKind();
+        auto i = b.getIntType();
+        auto pack = b.createGlobalParam(kind);
+        auto each = b.emitEachInst(kind, pack);
+        IRInst* items[] = {each, i, each};
+        auto pattern = b.getType(kIROp_TupleType, 3, items);
+        b.addNameHintDecoration(pattern, toSlice("pair"));
+        IRInst* captures[] = {pack, i};
+        IRInst* owner = nullptr;
+        if (existing)
+        {
+            owner = b.emitExpandInst(kind, 2, captures);
+            b.setInsertInto(owner);
+            b.emitBlock();
+            b.emitParam(i);
+            auto value = b.emitIntrinsicInst(pattern, kIROp_MakeTuple, 3, items);
+            b.emitYield(value);
+        }
+        else
+        {
+            auto expand = b.getExpandTypeOrVal(kind, pattern, ArrayView<IRInst*>(captures, 2));
+            owner = b.createGlobalParam(expand);
+        }
+        lowerExpandType(m);
+        auto expanded = existing ? owner : (IRInst*)owner->getFullType();
+        std::cout << (expanded->getOp() == kIROp_Expand) << (expanded->getOperand(0) == pack)
+                  << (expanded->getOperand(1) == i) << '\n';
+        showFunction(expanded, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5383,6 +5466,8 @@ int main(int argc, char** argv)
         return exerciseNativeCalls();
     if (argc == 2 && std::strcmp(argv[1], "ir-com-interfaces") == 0)
         return exerciseComInterfaces();
+    if (argc == 2 && std::strcmp(argv[1], "ir-bit-expand") == 0)
+        return exerciseBitExpand();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

@@ -186,6 +186,12 @@ pub mod ir_lower_com_methods;
 #[path = "../source/slang/ir-passes/slang-ir-com-interface.rs"]
 pub mod ir_com_interface;
 
+#[path = "../source/slang/ir-passes/slang-ir-bit-field-accessors.rs"]
+pub mod ir_bit_field_accessors;
+
+#[path = "../source/slang/ir-passes/slang-ir-lower-expand-type.rs"]
+pub mod ir_lower_expand_type;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 
