@@ -2419,8 +2419,12 @@ impl<'a> IrBuilder<'a> {
         })
     }
 
-    pub fn get_rate_qualified_type(&mut self, rate: InstId, ty: InstId) -> Result<InstId, IrError> {
-        self.get_type(IrOp::RateQualifiedType, &[Some(rate), Some(ty)])
+    pub fn get_rate_qualified_type(
+        &mut self,
+        rate: InstId,
+        ty: impl Into<Option<InstId>>,
+    ) -> Result<InstId, IrError> {
+        self.get_type(IrOp::RateQualifiedType, &[Some(rate), ty.into()])
     }
 
     pub fn ensure_spec_const_rate(&mut self, ty: InstId) -> Result<InstId, IrError> {
@@ -3434,8 +3438,11 @@ impl IrBuilder<'_> {
         )
     }
 
-    pub fn emit_load_from_uninitialized_memory(&mut self, ty: InstId) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::LoadFromUninitializedMemory, Some(ty), &[])
+    pub fn emit_load_from_uninitialized_memory(
+        &mut self,
+        ty: impl Into<Option<InstId>>,
+    ) -> Result<InstId, IrError> {
+        self.emit_inst(IrOp::LoadFromUninitializedMemory, ty.into(), &[])
     }
 
     pub fn get_poison(&mut self, ty: impl Into<Option<InstId>>) -> Result<InstId, IrError> {
@@ -5159,9 +5166,9 @@ impl IrBuilder<'_> {
         &mut self,
         ty: Option<InstId>,
         tuple: InstId,
-        index: InstId,
+        index: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::GetTupleElement, ty, &[Some(tuple), Some(index)])
+        self.emit_inst(IrOp::GetTupleElement, ty, &[Some(tuple), index.into()])
     }
 
     pub fn emit_get_tuple_element_constant_index(
@@ -7219,7 +7226,7 @@ impl IrBuilder<'_> {
         &mut self,
         ty: Option<InstId>,
         base: InstId,
-        index: InstId,
+        index: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
         if let Some(splat) = self
             .module
@@ -7250,7 +7257,7 @@ impl IrBuilder<'_> {
         {
             return self.emit_get_tuple_element(ty, base, index);
         }
-        self.emit_inst(IrOp::GetElement, ty, &[Some(base), Some(index)])
+        self.emit_inst(IrOp::GetElement, ty, &[Some(base), index.into()])
     }
 
     pub fn emit_element_extract(&mut self, base: InstId, index: InstId) -> Result<InstId, IrError> {

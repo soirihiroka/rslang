@@ -2517,6 +2517,11 @@ pub fn find_var_layout(module: &IrModule, value: InstId) -> Result<Option<InstId
 }
 
 pub fn hoist_inst_out_of_asm_blocks(module: &mut IrModule, block: InstId) -> Result<(), IrError> {
+    IrBuilder::new(module).transact(|b| hoist_asm_in_builder(b, block))
+}
+
+pub(crate) fn hoist_asm_in_builder(b: &mut IrBuilder<'_>, block: InstId) -> Result<(), IrError> {
+    let module = b.module();
     let mut moves = Vec::new();
     for id in module.children(block)? {
         if let Some(asm) = module
@@ -2535,7 +2540,10 @@ pub fn hoist_inst_out_of_asm_blocks(module: &mut IrModule, block: InstId) -> Res
             }
         }
     }
-    module.move_insts(moves)
+    for (id, location) in moves {
+        b.insert_with_undo(id, location)?;
+    }
+    Ok(())
 }
 
 pub fn get_vector_element_type(

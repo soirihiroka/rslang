@@ -15313,3 +15313,249 @@ fn native_and_rust_match_deferred_loads() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ssa_construction() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_ssa::{construct_ssa, construct_ssa_for_code, construct_ssa_for_inst},
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources
+        .create_source_file_with_string(PathInfo::from_string(b"ssa.slang".to_vec()), b"var\n");
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    for mode in 0..28 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let array = b.get_array_type(i, Some(two), None)?;
+        let key = b.create_struct_key()?;
+        let record = b.create_struct_type()?;
+        b.create_struct_field(Some(record), key, array)?;
+        let sig = b.get_func_type(i, &[i], None)?;
+        let source = b.emit_debug_source(b"ssa.slang", b"var", false)?;
+        let name = b.get_string_value(b"f")?;
+        let scope = b.emit_debug_function(name, one, zero, source, sig, None)?;
+        if mode == 13 || mode == 14 {
+            let generic = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            b.emit_block()?;
+            if mode == 14 {
+                let inner = b.emit_generic()?;
+                b.emit_return_value(Some(inner))?;
+                b.set_insert_location(InsertLocation::AtEnd(inner));
+                b.emit_block()?;
+            }
+        }
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        if mode == 13 || mode == 14 {
+            b.emit_return_value(Some(f))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let start = b.emit_block()?;
+        let input = b.emit_param(Some(i))?;
+        let cond = b.emit_less(input, two)?;
+        let ty = match mode {
+            3 | 4 => record,
+            21..=23 => array,
+            _ => i,
+        };
+        let v = b.emit_var(ty, None)?;
+        b.set_inst_source_loc(v, loc)?;
+        b.add_name_hint_decoration(v, b"local")?;
+        b.add_decoration(v, IrOp::PreciseDecoration, &[])?;
+        let branch = |b: &mut IrBuilder<'_>, end| -> Result<(), IrError> {
+            let args = [Some(input)];
+            let br = b.emit_branch(end, if mode == 17 { &args } else { &[] })?;
+            b.set_inst_source_loc(br, loc)?;
+            b.add_name_hint_decoration(br, b"edge")?;
+            Ok(())
+        };
+        if mode == 24 || mode == 25 {
+            let mut pointer = b.get_type(IrOp::PtrType, &[(mode == 24).then_some(i)])?;
+            if mode == 24 {
+                pointer = b.get_attributed_type(pointer, &[])?;
+            }
+            b.set_full_type(v, pointer)?;
+            let load = b.emit_load_as(Some(i), v)?;
+            b.emit_return_value(Some(load))?;
+        } else if (21..=23).contains(&mode) {
+            let mut pointer = b.get_type(IrOp::PtrType, &[(mode != 22).then_some(i)])?;
+            if mode == 23 {
+                pointer = b.get_attributed_type(pointer, &[])?;
+            }
+            let addr = b.emit_inst(
+                IrOp::GetElementPtr,
+                Some(pointer),
+                &[Some(v), (mode != 21).then_some(one)],
+            )?;
+            let load = b.emit_load_as(Some(i), addr)?;
+            b.emit_return_value(Some(load))?;
+        } else if mode == 3 || mode == 4 {
+            let init = b.emit_make_array_from_element(array, input)?;
+            let made = b.emit_make_struct(Some(record), &[Some(init)])?;
+            b.emit_store(v, made)?;
+            let addr = b.emit_field_address(v, key)?;
+            b.add_name_hint_decoration(addr, b"field")?;
+            let index = b.emit_element_address(addr, one)?;
+            if mode == 4 {
+                b.emit_store(index, two)?;
+            } else {
+                let debug = b.emit_debug_var(i, source, one, zero, scope, None)?;
+                b.emit_debug_declare(debug, index)?;
+            }
+            let val = b.emit_load(index)?;
+            b.emit_return_value(Some(val))?;
+        } else if matches!(mode, 5 | 6 | 7 | 16 | 17 | 20) {
+            if mode == 16 {
+                b.emit_live_range_start(v)?;
+            }
+            let w = if mode == 20 {
+                Some(b.emit_var(i, None)?)
+            } else {
+                None
+            };
+            b.emit_store(v, input)?;
+            if let Some(w) = w {
+                b.emit_store(w, one)?;
+            }
+            let yes = b.emit_block()?;
+            let no = if mode == 7 || mode == 16 {
+                None
+            } else {
+                Some(b.emit_block()?)
+            };
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            b.emit_if_else(cond, yes, no.unwrap_or(end), end)?;
+            b.set_insert_location(InsertLocation::AtEnd(yes));
+            if mode != 6 {
+                b.emit_store(v, two)?;
+            }
+            if let Some(w) = w {
+                b.emit_store(w, input)?;
+            }
+            branch(&mut b, end)?;
+            if let Some(no) = no {
+                b.set_insert_location(InsertLocation::AtEnd(no));
+                branch(&mut b, end)?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            let mut extra = if mode == 17 {
+                Some(b.emit_param(Some(i))?)
+            } else {
+                None
+            };
+            b.emit_debug_line(source, 1, 1, 0, 2)?;
+            let mut value = b.emit_load(v)?;
+            if let Some(w) = w {
+                extra = Some(b.emit_load(w)?);
+            }
+            if let Some(extra) = extra {
+                value = b.emit_add(i, value, extra)?;
+            }
+            b.emit_return_value(Some(value))?;
+        } else if mode == 8 || mode == 9 {
+            b.emit_store(v, input)?;
+            let header = b.emit_block()?;
+            let body = b.emit_block()?;
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            let loop_inst = b.emit_loop(header, end, header, &[])?;
+            b.set_inst_source_loc(loop_inst, loc)?;
+            b.add_decoration(loop_inst, IrOp::LoopMaxItersDecoration, &[Some(two)])?;
+            b.set_insert_location(InsertLocation::AtEnd(header));
+            let prior = b.emit_load(v)?;
+            let test = b.emit_less(prior, two)?;
+            b.emit_if_else(test, body, end, body)?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            if mode == 8 {
+                let next = b.emit_add(i, prior, one)?;
+                b.emit_store(v, next)?;
+            }
+            branch(&mut b, header)?;
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            let val = b.emit_load(v)?;
+            b.emit_return_value(Some(val))?;
+        } else if mode == 10 || mode == 11 || mode >= 26 {
+            b.emit_store(v, input)?;
+            let a = b.emit_block()?;
+            let c = b.emit_block()?;
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            let cases = [zero, a, one, c, two, c].map(Some);
+            let count = if mode >= 26 { 6 } else { 4 };
+            b.emit_switch(input, end, end, &cases[..count])?;
+            b.set_insert_location(InsertLocation::AtEnd(a));
+            b.emit_store(v, two)?;
+            branch(&mut b, if mode == 10 || mode == 27 { c } else { end })?;
+            b.set_insert_location(InsertLocation::AtEnd(c));
+            let val = b.emit_load(v)?;
+            b.emit_add(i, val, one)?;
+            branch(&mut b, end)?;
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            let val = b.emit_load(v)?;
+            b.emit_return_value(Some(val))?;
+        } else {
+            if mode == 2 || mode == 12 {
+                let debug = b.emit_debug_var(i, source, one, zero, scope, None)?;
+                b.emit_debug_declare(debug, v)?;
+            }
+            if mode != 1 && mode != 12 {
+                b.emit_store(v, input)?;
+            }
+            if mode == 15 {
+                b.emit_live_range_start(v)?;
+            }
+            if mode == 18 {
+                let asm = b.emit_spirv_asm(Some(i))?;
+                b.set_insert_location(InsertLocation::AtEnd(asm));
+                let val = b.emit_load(v)?;
+                b.emit_spirv_asm_operand_inst(val)?;
+                b.set_insert_location(InsertLocation::AtEnd(start));
+            }
+            let val = b.emit_load(v)?;
+            b.emit_return_value(Some(val))?;
+            if mode == 19 {
+                b.emit_block()?;
+                let val = b.emit_load(v)?;
+                b.emit_return_value(Some(val))?;
+            }
+        }
+        let changed = if mode == 13 || mode == 14 {
+            construct_ssa(&mut m)?
+        } else if mode % 2 != 0 {
+            construct_ssa_for_inst(&mut m, f)?
+        } else {
+            construct_ssa_for_code(&mut m, f)?
+        };
+        writeln!(output, "{mode} {}", u8::from(changed)).unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-ssa")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

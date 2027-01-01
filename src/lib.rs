@@ -324,6 +324,9 @@ pub mod ir_redundancy_removal;
 #[path = "../source/slang/ir-passes/slang-ir-defer-buffer-load.rs"]
 pub mod ir_defer_buffer_load;
 
+#[path = "../source/slang/ir-passes/slang-ir-ssa.rs"]
+pub mod ir_ssa;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

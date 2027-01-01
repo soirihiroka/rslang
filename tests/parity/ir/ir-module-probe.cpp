@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-ssa.h"
 #include "slang/ir-passes/slang-ir-defer-buffer-load.h"
 #include "slang/ir-passes/slang-ir-redundancy-removal.h"
 #include "slang/ir-passes/slang-ir-single-return.h"
@@ -9716,6 +9717,208 @@ static int exerciseDeferredLoads()
     return 0;
 }
 
+
+static int exerciseSSA()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file =
+        sources.createSourceFileWithString(PathInfo::makeFromString("ssa.slang"), String("var\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = view->getRange().begin;
+    for (int mode = 0; mode < 28; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto array = b.getArrayType(i, two);
+        auto key = b.createStructKey();
+        auto record = b.createStructType();
+        b.createStructField(record, key, array);
+        IRType* arg = i;
+        auto sig = b.getFuncType(1, &arg, i);
+        auto source = b.emitDebugSource(toSlice("ssa.slang"), toSlice("var"), false);
+        auto scope = b.emitDebugFunction(b.getStringValue(toSlice("f")), one, zero, source, sig);
+        IRGeneric* generic = nullptr;
+        if (mode == 13 || mode == 14)
+        {
+            generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            b.emitBlock();
+            if (mode == 14)
+            {
+                auto inner = b.emitGeneric();
+                b.emitReturn(inner);
+                b.setInsertInto(inner);
+                b.emitBlock();
+            }
+        }
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        if (generic)
+            b.emitReturn(f);
+        b.setInsertInto(f);
+        auto start = b.emitBlock();
+        auto input = b.emitParam(i);
+        auto cond = b.emitLess(input, two);
+        IRType* ty = i;
+        if (mode == 3 || mode == 4)
+            ty = record;
+        if (mode >= 21 && mode < 24)
+            ty = array;
+        auto v = b.emitVar(ty);
+        v->sourceLoc = loc;
+        b.addNameHintDecoration(v, toSlice("local"));
+        b.addDecoration(v, kIROp_PreciseDecoration);
+        auto branch = [&](IRBlock* end)
+        {
+            IRInst* old = input;
+            auto br = b.emitBranch(end, mode == 17 ? 1 : 0, &old);
+            br->sourceLoc = loc;
+            b.addNameHintDecoration(br, toSlice("edge"));
+        };
+        if (mode == 24 || mode == 25)
+        {
+            IRInst* element = mode == 24 ? i : nullptr;
+            IRType* pointer = b.getType(kIROp_PtrType, element);
+            if (mode == 24)
+                pointer = b.getAttributedType(pointer, 0, nullptr);
+            v->setFullType(pointer);
+            b.emitReturn(b.emitLoad(i, v));
+        }
+        else if (mode >= 21 && mode <= 23)
+        {
+            IRInst* element = mode == 22 ? nullptr : i;
+            IRType* pointer = b.getType(kIROp_PtrType, element);
+            if (mode == 23)
+                pointer = b.getAttributedType(pointer, 0, nullptr);
+            IRInst* ops[] = {v, mode == 21 ? nullptr : one};
+            auto addr = b.emitIntrinsicInst(pointer, kIROp_GetElementPtr, 2, ops);
+            b.emitReturn(b.emitLoad(i, addr));
+        }
+        else if (mode == 3 || mode == 4)
+        {
+            IRInst* init = b.emitMakeArrayFromElement(array, input);
+            b.emitStore(v, b.emitMakeStruct(record, 1, &init));
+            auto addr = b.emitFieldAddress(v, key);
+            b.addNameHintDecoration(addr, toSlice("field"));
+            auto index = b.emitElementAddress(addr, one);
+            if (mode == 4)
+                b.emitStore(index, two);
+            else
+                b.emitDebugDeclare(b.emitDebugVar(i, source, one, zero, scope), index);
+            b.emitReturn(b.emitLoad(index));
+        }
+        else if (mode == 5 || mode == 6 || mode == 7 || mode == 16 || mode == 17 || mode == 20)
+        {
+            if (mode == 16)
+                b.emitLiveRangeStart(v);
+            auto w = mode == 20 ? b.emitVar(i) : nullptr;
+            b.emitStore(v, input);
+            if (w)
+                b.emitStore(w, one);
+            auto yes = b.emitBlock();
+            auto no = mode == 7 || mode == 16 ? nullptr : b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(start);
+            b.emitIfElse(cond, yes, no ? no : end, end);
+            b.setInsertInto(yes);
+            if (mode != 6)
+                b.emitStore(v, two);
+            if (w)
+                b.emitStore(w, input);
+            branch(end);
+            if (no)
+            {
+                b.setInsertInto(no);
+                branch(end);
+            }
+            b.setInsertInto(end);
+            IRInst* extra = mode == 17 ? b.emitParam(i) : nullptr;
+            b.emitDebugLine(source, 1, 1, 0, 2);
+            auto value = b.emitLoad(v);
+            if (w)
+                extra = b.emitLoad(w);
+            if (extra)
+                value = b.emitAdd(i, value, extra);
+            b.emitReturn(value);
+        }
+        else if (mode == 8 || mode == 9)
+        {
+            b.emitStore(v, input);
+            auto header = b.emitBlock();
+            auto body = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(start);
+            auto loop = b.emitLoop(header, end, header);
+            loop->sourceLoc = loc;
+            b.addDecoration(loop, kIROp_LoopMaxItersDecoration, two);
+            b.setInsertInto(header);
+            auto prior = b.emitLoad(v);
+            auto test = b.emitLess(prior, two);
+            b.emitIfElse(test, body, end, body);
+            b.setInsertInto(body);
+            if (mode == 8)
+                b.emitStore(v, b.emitAdd(i, prior, one));
+            branch(header);
+            b.setInsertInto(end);
+            b.emitReturn(b.emitLoad(v));
+        }
+        else if (mode == 10 || mode == 11 || mode >= 26)
+        {
+            b.emitStore(v, input);
+            auto a = b.emitBlock();
+            auto c = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(start);
+            IRInst* cases[] = {zero, a, one, c, two, c};
+            b.emitSwitch(input, end, end, mode >= 26 ? 6 : 4, cases);
+            b.setInsertInto(a);
+            b.emitStore(v, two);
+            branch(mode == 10 || mode == 27 ? c : end);
+            b.setInsertInto(c);
+            b.emitAdd(i, b.emitLoad(v), one);
+            branch(end);
+            b.setInsertInto(end);
+            b.emitReturn(b.emitLoad(v));
+        }
+        else
+        {
+            if (mode == 2 || mode == 12)
+                b.emitDebugDeclare(b.emitDebugVar(i, source, one, zero, scope), v);
+            if (mode != 1 && mode != 12)
+                b.emitStore(v, input);
+            if (mode == 15)
+                b.emitLiveRangeStart(v);
+            if (mode == 18)
+            {
+                auto assembly = b.emitSPIRVAsm(i);
+                b.setInsertInto(assembly);
+                b.emitSPIRVAsmOperandInst(b.emitLoad(v));
+                b.setInsertInto(start);
+            }
+            b.emitReturn(b.emitLoad(v));
+            if (mode == 19)
+            {
+                b.emitBlock();
+                b.emitReturn(b.emitLoad(v));
+            }
+        }
+        bool changed = mode == 13 || mode == 14 ? constructSSA(m.Ptr())
+                       : mode % 2               ? constructSSA((IRInst*)f)
+                                                : constructSSA(m, f);
+        std::cout << mode << " " << int(changed) << "\n";
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -9806,6 +10009,8 @@ int main(int argc, char** argv)
         return exerciseRedundancy();
     if (argc == 2 && std::strcmp(argv[1], "ir-deferred-loads") == 0)
         return exerciseDeferredLoads();
+    if (argc == 2 && std::strcmp(argv[1], "ir-ssa") == 0)
+        return exerciseSSA();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
