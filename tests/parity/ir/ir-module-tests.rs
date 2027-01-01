@@ -26599,3 +26599,206 @@ fn native_and_rust_match_coverage() -> Result<(), crate::ir::IrDiagnosticError> 
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_global_uniforms() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        artifact_associated_impl::ArtifactPostEmitMetadata,
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::{
+            IrBuilder, LayoutResourceKind as Kind, LayoutSize, TypeLayoutBuilder,
+            TypeLayoutShape as Shape, VarLayoutBuilder,
+        },
+        ir_collect_global_uniforms::collect_global_uniform_parameters,
+        ir_coverage_instrument::{
+            CoverageOptions, finalize_coverage_instrumentation_metadata, instrument_coverage,
+        },
+        ir_layout::LayoutTarget,
+        ir_lower_buffer_element_type::BufferTarget,
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for format in [t::CPP_SOURCE, t::CUDA_SOURCE, t::SPIRV] {
+        for mode in 0..20 {
+            writeln!(output, "case {format} {mode}").unwrap();
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let settings = CompilerOptionSet::default();
+            let target = BufferTarget {
+                layout: LayoutTarget::new(format, &settings),
+                options: &settings,
+            };
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let u = b.get_type(IrOp::UIntType, &[])?;
+            let one = b.get_int_value(u, 1)?;
+            let a_type = if matches!(mode, 6 | 7 | 15) {
+                b.get_type(IrOp::UnsizedArrayType, &[Some(u)])?
+            } else {
+                u
+            };
+            let a = b.create_global_param(Some(a_type))?;
+            let d_type = if mode >= 18 {
+                let rate = b.get_type(IrOp::ConstExprRate, &[])?;
+                b.get_rate_qualified_type(rate, u)?
+            } else {
+                u
+            };
+            let d = b.create_global_param(Some(d_type))?;
+            b.add_name_hint_decoration(a, b"a")?;
+            b.add_name_hint_decoration(d, b"d")?;
+            b.add_decoration(d, IrOp::KeepAliveDecoration, &[])?;
+            let mut plain = TypeLayoutBuilder::new(Shape::Plain);
+            plain.add_resource_usage(Kind::Uniform, LayoutSize::from_raw(4))?;
+            let scalar = plain.build(&mut b)?;
+            let ordinary = VarLayoutBuilder::new(scalar).build(&mut b)?;
+            let mut other = TypeLayoutBuilder::new(Shape::Plain);
+            other.add_resource_usage(Kind::DescriptorTableSlot, LayoutSize::from_raw(1))?;
+            let resource = VarLayoutBuilder::new(other.build(&mut b)?).build(&mut b)?;
+            let a_layout = if matches!(mode, 3 | 4 | 16) {
+                resource
+            } else {
+                ordinary
+            };
+            b.add_layout_decoration(a, Some(a_layout))?;
+            b.add_layout_decoration(d, Some(ordinary))?;
+            let key = match mode {
+                8 | 9 => b.emit_inst(
+                    if mode == 8 {
+                        IrOp::MakeExistential
+                    } else {
+                        IrOp::WrapExistential
+                    },
+                    Some(u),
+                    &[a, one].map(Some),
+                )?,
+                16 => b.create_struct_key()?,
+                _ => a,
+            };
+            let fields = if mode == 17 {
+                vec![]
+            } else {
+                vec![(key, a_layout), (d, ordinary)]
+            };
+            let mut layout = TypeLayoutBuilder::new(Shape::Struct(fields));
+            if !matches!(mode, 1 | 4) {
+                layout.add_resource_usage(Kind::Uniform, LayoutSize::from_raw(8))?;
+            }
+            let record = layout.build(&mut b)?;
+            let base = VarLayoutBuilder::new(record).build(&mut b)?;
+            let mut scope = match mode {
+                0 => None,
+                4 | 5 | 7 | 9 | 13 | 15 | 19 => {
+                    let group = b.get_type_layout(
+                        IrOp::ParameterGroupTypeLayout,
+                        &[resource, base, record].map(Some),
+                    )?;
+                    Some(VarLayoutBuilder::new(group).build(&mut b)?)
+                }
+                _ => Some(base),
+            };
+            if scope.is_some() {
+                b.add_layout_decoration(root, scope)?;
+            }
+            if mode == 10 {
+                b.get_field_layout_attr(d, Some(resource))?;
+            }
+            let func = b.create_func()?;
+            let sig = b.get_func_type(u, &[], None)?;
+            b.set_full_type(func, sig)?;
+            let threads = if mode == 11 {
+                Some(b.add_decoration(
+                    func,
+                    IrOp::NumThreadsDecoration,
+                    &[d, one, one].map(Some),
+                )?)
+            } else {
+                None
+            };
+            b.set_insert_location(InsertLocation::AtEnd(func));
+            b.emit_block()?;
+            let enabled = matches!(mode, 12 | 13 | 15);
+            if enabled {
+                let v = b.get_type(IrOp::VoidType, &[])?;
+                b.emit_inst(IrOp::IncrementCoverageCounter, Some(v), &[])?;
+            }
+            let mut val = if mode == 14 { one } else { d };
+            if mode != 14 {
+                val = b.emit_add(u, val, d)?;
+                let source = if a_type == u {
+                    a
+                } else {
+                    b.emit_element_extract_as(Some(u), a, one)?
+                };
+                val = b.emit_add(u, source, val)?;
+            }
+            b.emit_return_value(Some(val))?;
+            let mut md = ArtifactPostEmitMetadata::default();
+            instrument_coverage(
+                &mut m,
+                Some(&mut sink),
+                &CoverageOptions {
+                    enabled,
+                    ..Default::default()
+                },
+                target,
+                &mut scope,
+                &mut md,
+            )?;
+            collect_global_uniform_parameters(&mut m, scope, format)
+                .unwrap_or_else(|e| panic!("format {format} mode {mode} {e:?}"));
+            if let Some(threads) = threads {
+                writeln!(
+                    output,
+                    "threads {}",
+                    u8::from(m.require(threads)?.operand(0) == Some(d))
+                )
+                .unwrap();
+            }
+            finalize_coverage_instrumentation_metadata(
+                &mut m,
+                Some(&mut sink),
+                enabled,
+                scope,
+                Some(target.layout),
+                &mut md,
+            )?;
+            writeln!(output, "{}", sink.error_count()).unwrap();
+            output.extend_from_slice(sink.output());
+            for r in md.synthetic_resources {
+                writeln!(
+                    output,
+                    "coverage {} {} {} {}",
+                    r.space, r.binding, r.uniform_offset, r.uniform_stride
+                )
+                .unwrap();
+            }
+            show_function(&m, root, &sources, &mut output);
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-global-uniforms")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

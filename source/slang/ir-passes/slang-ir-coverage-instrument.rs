@@ -22,9 +22,9 @@ use crate::{
         get_natural_size_and_alignment, is_d3d_target, is_metal_target,
     },
     ir_lower_buffer_element_type::BufferTarget,
-    ir_metadata::{offset, var_layout},
+    ir_metadata::offset,
     ir_missing_return::{is_khronos_target, is_wgpu_target},
-    ir_util::is_cpu_target_via_llvm,
+    ir_util::{find_var_layout, is_cpu_target_via_llvm},
     rich_diagnostics::{DiagnosticValue as Value, emit_generated},
     slang_string::SlangString,
     source_loc::{SourceLocType, SourceManager},
@@ -193,7 +193,7 @@ impl<'a> Bindings<'a> {
         result.var(scope, Position::default(), None)?;
         for id in m.children(m.root())? {
             if let Some(param) = as_op(m, Some(id), IrOp::GlobalParam)? {
-                result.var(var_layout(m, param)?, Position::default(), Some(param))?;
+                result.var(find_var_layout(m, param)?, Position::default(), Some(param))?;
             }
         }
         for id in m.children(m.root())? {
@@ -323,7 +323,7 @@ fn extend_scope(b: &mut IrBuilder<'_>, old: InstId, buffer: InstId) -> R<InstId>
     let Some(record) = scope_record(m, old)? else {
         return Ok(old);
     };
-    let Some(layout) = var_layout(m, buffer)? else {
+    let Some(layout) = find_var_layout(m, buffer)? else {
         return Ok(old);
     };
     let mut fields = Vec::new();
@@ -724,7 +724,7 @@ fn stop(
                 &[("location", Value::Location(m.require(source)?.source_loc))],
             )?;
         } else {
-            emit_generated(sink, name, &[])?
+            emit_generated(sink, name, &[])?;
         }
     }
     IrBuilder::new(m).transact(|b| erase(b, markers))?;
@@ -895,7 +895,7 @@ pub fn finalize_coverage_instrumentation_metadata(
             record.uniform_offset = offset;
             record.uniform_stride = stride;
         } else if let Some(sink) = sink {
-            emit_generated(sink, b"coverageUniformLayoutUnavailable", &[])?
+            emit_generated(sink, b"coverageUniformLayoutUnavailable", &[])?;
         }
     }
     Ok(())

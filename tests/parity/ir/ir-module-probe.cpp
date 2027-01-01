@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-collect-global-uniforms.h"
 #include "slang/ir-passes/slang-ir-coverage-instrument.h"
 #include "slang/ir-passes/slang-ir-metadata.h"
 #include "compiler-core/slang-artifact-associated-impl.h"
@@ -18341,6 +18342,130 @@ static int exerciseCoverage()
     return 0;
 }
 
+static int exerciseGlobalUniforms()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    using Kind = LayoutResourceKind;
+    for (auto format : {CodeGenTarget::CPPSource, CodeGenTarget::CUDASource, CodeGenTarget::SPIRV})
+        for (int mode = 0; mode < 20; mode++)
+        {
+            std::cout << "case " << int(format) << " " << mode << "\n" << std::flush;
+            DiagnosticSink sink(&sources, nullptr);
+            TargetRequest request(linkage, format);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType* u = b.getUIntType();
+            auto one = b.getIntValue(u, 1);
+            IRType* aType =
+                mode == 6 || mode == 7 || mode == 15 ? b.getType(kIROp_UnsizedArrayType, u) : u;
+            auto a = b.createGlobalParam(aType);
+            IRType* dType = mode >= 18 ? b.getRateQualifiedType(b.getConstExprRate(), u) : u;
+            auto d = b.createGlobalParam(dType);
+            b.addNameHintDecoration(a, toSlice("a"));
+            b.addNameHintDecoration(d, toSlice("d"));
+            b.addDecoration(d, kIROp_KeepAliveDecoration);
+            IRTypeLayout::Builder plain(&b);
+            plain.addResourceUsage(Kind::Uniform, LayoutSize(4));
+            auto scalar = plain.build();
+            auto ordinary = IRVarLayout::Builder(&b, scalar).build();
+            IRTypeLayout::Builder other(&b);
+            other.addResourceUsage(Kind::DescriptorTableSlot, LayoutSize(1));
+            auto resource = IRVarLayout::Builder(&b, other.build()).build();
+            auto aLayout = mode == 3 || mode == 4 || mode == 16 ? resource : ordinary;
+            b.addLayoutDecoration(a, aLayout);
+            b.addLayoutDecoration(d, ordinary);
+            IRInst* key = a;
+            if (mode == 8 || mode == 9)
+            {
+                IRInst* args[] = {a, one};
+                key = b.emitIntrinsicInst(
+                    u,
+                    mode == 8 ? kIROp_MakeExistential : kIROp_WrapExistential,
+                    2,
+                    args);
+            }
+            if (mode == 16)
+                key = b.createStructKey();
+            IRStructTypeLayout::Builder layout(&b);
+            if (mode != 1 && mode != 4)
+                layout.addResourceUsage(Kind::Uniform, LayoutSize(8));
+            if (mode != 17)
+            {
+                layout.addField(key, aLayout);
+                layout.addField(d, ordinary);
+            }
+            auto record = layout.build();
+            IRVarLayout* scope = IRVarLayout::Builder(&b, record).build();
+            if (mode == 4 || mode == 5 || mode == 7 || mode == 9 || mode == 13 || mode == 15 ||
+                mode == 19)
+            {
+                List<IRInst*> group;
+                group.add(resource);
+                group.add(scope);
+                group.add(record);
+                scope =
+                    IRVarLayout::Builder(&b, b.getTypeLayout(kIROp_ParameterGroupTypeLayout, group))
+                        .build();
+            }
+            if (mode == 0)
+                scope = nullptr;
+            if (scope)
+                b.addLayoutDecoration(root, scope);
+            if (mode == 10)
+                b.getFieldLayoutAttr(d, resource);
+            auto func = b.createFunc();
+            func->setFullType(b.getFuncType(0, nullptr, u));
+            IRInst* threads = mode == 11 ? b.addNumThreadsDecoration(func, d, one, one) : nullptr;
+            b.setInsertInto(func);
+            b.emitBlock();
+            if (mode == 12 || mode == 13 || mode == 15)
+                b.emitIntrinsicInst(b.getVoidType(), kIROp_IncrementCoverageCounter, 0, nullptr);
+            IRInst* val = mode == 14 ? one : static_cast<IRInst*>(d);
+            if (mode != 14)
+            {
+                val = b.emitAdd(u, val, d);
+                if (aType == u)
+                    val = b.emitAdd(u, a, val);
+                else
+                    val = b.emitAdd(u, b.emitElementExtract(u, a, one), val);
+            }
+            b.emitReturn(val);
+            ArtifactPostEmitMetadata md;
+            bool enabled = mode == 12 || mode == 13 || mode == 15;
+            instrumentCoverage(
+                m,
+                &sink,
+                enabled,
+                -1,
+                -1,
+                nullptr,
+                0,
+                8,
+                false,
+                -1,
+                &request,
+                scope,
+                md);
+            collectGlobalUniformParameters(m, scope, format);
+            if (threads)
+                std::cout << "threads " << (threads->getOperand(0) == d) << "\n";
+            finalizeCoverageInstrumentationMetadata(m, &sink, enabled, scope, &request, md);
+            std::cout << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            for (auto& r : md.m_syntheticResources)
+                std::cout << "coverage " << r.space << " " << r.binding << " " << r.uniformOffset
+                          << " " << r.uniformStride << "\n";
+            showFunction(root, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -18511,6 +18636,8 @@ int main(int argc, char** argv)
         return exerciseMetadata();
     if (argc == 2 && std::strcmp(argv[1], "ir-coverage") == 0)
         return exerciseCoverage();
+    if (argc == 2 && std::strcmp(argv[1], "ir-global-uniforms") == 0)
+        return exerciseGlobalUniforms();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

@@ -12,6 +12,7 @@ use crate::{
     emit_hlsl_prelude::{CooperativeMatrixUse, ScalarType},
     ir::{InstId, InstPayload, IrDiagnosticError, IrError, IrModule, LayoutResourceKind as Kind},
     ir_insts_info::IrOp,
+    ir_util::find_var_layout,
     rich_diagnostics::{DiagnosticValue as Value, emit_generated},
     slang_string::NativeString,
     type_system_shared::MemoryScope,
@@ -23,12 +24,6 @@ fn arg(m: &IrModule, id: InstId, index: usize) -> R<Option<InstId>> {
 }
 fn as_op(m: &IrModule, id: Option<InstId>, expected: IrOp) -> R<Option<InstId>> {
     m.match_id_through_attributed_type(id, |op| op == expected)
-}
-pub(crate) fn var_layout(m: &IrModule, id: InstId) -> R<Option<InstId>> {
-    let Some(decor) = m.find_decoration(id, IrOp::LayoutDecoration)? else {
-        return Ok(None);
-    };
-    as_op(m, arg(m, decor, 0)?, IrOp::VarLayout)
 }
 pub(crate) fn offset(m: &IrModule, var: InstId, kind: Kind) -> R<Option<(usize, usize)>> {
     m.var_layout_find_offset_attr(var, kind)?
@@ -42,7 +37,7 @@ fn is_heap(m: &IrModule, id: InstId, bindless: usize) -> R<bool> {
     let Some(global) = as_op(m, Some(id), IrOp::GlobalParam)? else {
         return Ok(false);
     };
-    let Some(var) = var_layout(m, global)? else {
+    let Some(var) = find_var_layout(m, global)? else {
         return Ok(false);
     };
     let Some((_, base)) = offset(m, var, Kind::DescriptorTableSlot)? else {
@@ -113,7 +108,7 @@ fn bindings(m: &IrModule, var: InstId, base: usize, out: &mut Metadata) -> R<()>
     Ok(())
 }
 pub fn collect_metadata_from_inst(m: &IrModule, param: InstId, out: &mut Metadata) -> R<()> {
-    let Some(var) = var_layout(m, param)? else {
+    let Some(var) = find_var_layout(m, param)? else {
         return Ok(());
     };
     bindings(m, var, space(m, var)?, out)?;
