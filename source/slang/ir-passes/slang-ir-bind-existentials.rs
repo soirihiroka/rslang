@@ -111,7 +111,8 @@ pub fn bind_existential_slots(
     m: &mut IrModule,
     sink: &mut DiagnosticSink,
 ) -> Result<(), IrDiagnosticError> {
-    for global in m.children(m.root())?.collect::<Vec<_>>() {
+    let globals = m.children(m.root())?.collect::<Vec<_>>();
+    for global in globals {
         let Some(param) = m.match_id_through_attributed_type(Some(global), |op| {
             op.main_op() == IrOp::GlobalParam
         })?
@@ -126,7 +127,8 @@ pub fn bind_existential_slots(
         bind(&mut b, param, &slots)?;
         b.retire_siblings(&[id])?;
     }
-    for global in m.children(m.root())?.collect::<Vec<_>>() {
+    let globals = m.children(m.root())?.collect::<Vec<_>>();
+    for global in globals {
         if let Some(func) =
             m.match_id_through_attributed_type(Some(global), |op| op.main_op() == IrOp::Func)?
             && m.find_decoration(func, IrOp::EntryPointDecoration)?
