@@ -282,6 +282,9 @@ pub mod perfect_hash;
 #[path = "../source/compiler-core/slang-perfect-hash-codegen.rs"]
 pub mod perfect_hash_codegen;
 
+#[path = "../source/core/slang-performance-profiler.rs"]
+pub mod performance_profiler;
+
 #[path = "../source/core/slang-persistent-cache.rs"]
 pub mod persistent_cache;
 

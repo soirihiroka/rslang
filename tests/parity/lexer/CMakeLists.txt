@@ -53,6 +53,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-string.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-token-reader.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-unclosable-shared-library.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-vtable-stability.cpp
 )
 target_compile_features(rslang-lexer-probe PRIVATE cxx_std_20)
 target_include_directories(rslang-lexer-probe PRIVATE ${slang_SOURCE_DIR}/tools)
@@ -170,6 +171,7 @@ add_library(
     com-blob.cpp
     com-compression.cpp
     com-file-system.cpp
+    com-profiler.cpp
     com-shared-library.cpp
     com-writer.cpp
     persistent-cache.cpp

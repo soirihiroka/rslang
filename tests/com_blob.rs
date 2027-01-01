@@ -277,3 +277,59 @@ fn checks_raw_allocation_and_aliased_output_against_native() {
     actual[20] = u64::from(!allocation.data().is_null());
     assert_eq!(actual, expected);
 }
+
+// Compare names, invocation counts, elapsed milliseconds, summary text and the pinned COM ABI.
+#[test]
+#[ignore = "requires the pinned C++ caller"]
+fn profiler_snapshot_matches_slang() {
+    use rslang::performance_profiler::{PerformanceProfiler, SlangProfiler};
+    use std::time::Duration;
+
+    type Native = unsafe extern "C" fn(*mut u64, *mut u8, usize) -> usize;
+    type Inspect = unsafe extern "C" fn(*mut SlangProfiler, *mut u64);
+    let probe = Probe::open();
+    let native: Native = unsafe { mem::transmute(probe.symbol(c"inspectNativeProfiler")) };
+    let inspect: Inspect = unsafe { mem::transmute(probe.symbol(c"inspectProfiler")) };
+    let mut expected = [0; 47];
+    let mut summary = [0; 2048];
+    let size = unsafe { native(expected.as_mut_ptr(), summary.as_mut_ptr(), summary.len()) };
+
+    let a = CString::new("repeat").unwrap();
+    let b = a.clone();
+    let long = CString::new(vec![b'z'; 600]).unwrap();
+    let profiler = PerformanceProfiler::default();
+    for _ in 0..50 {
+        profiler.enter_function(&a);
+    }
+    for _ in 0..51 {
+        profiler.enter_function(&b);
+    }
+    profiler.enter_function(&long);
+    let mut ctx = profiler.enter_function(c"timed");
+    profiler.enter_function(c"");
+    let mut report = b"prefix\n".to_vec();
+    profiler.get_result(&mut report);
+    ctx.start_time -= Duration::from_millis(2500);
+    profiler.exit_function(ctx);
+    let snapshot = profiler.snapshot();
+    profiler.clear();
+    profiler.get_result(&mut report);
+    profiler.dispose();
+    let mut observed = [0; 47];
+    unsafe { inspect(snapshot.get(), observed.as_mut_ptr()) };
+    let tls = PerformanceProfiler::get_profiler();
+    tls.dispose();
+    {
+        rslang::slang_profile!();
+    }
+    {
+        rslang::slang_profile!();
+    }
+    let scopes = tls.snapshot();
+    observed[44] = scopes.entry_count() as u64;
+    observed[45] = scopes.entry_invocation_times(0).into();
+    observed[46] = u64::from(scopes.entry_name(0) == Some(c"profiler_snapshot_matches_slang"));
+    tls.dispose();
+    assert_eq!(observed, expected);
+    assert_eq!(report, &summary[..size]);
+}
