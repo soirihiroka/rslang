@@ -64,4 +64,6 @@ The loop inversion comparison preserves a known limitation of the pinned pass. I
 
 [GitHub Actions](https://github.com/soirihiroka/rslang/actions) builds and tests the repository. See [AGENTS.md](AGENTS.md) for the build and commit workflow.
 
+The [native reference workflow](.github/workflows/upstream-tests.yml) builds the pinned C++ compiler in isolation. Slang’s CMake configuration selects the prebuilt `slang-llvm` plugin from the corresponding tagged release. The workflow runs the diagnostic and non-GPU SPIR-V fixtures for undefined opaque handles with SPIR-V validation and then the upstream Linux suite for compiler, unit, CPU and LLVM tests. It runs on workflow changes or manual dispatch. These results establish the native baseline only. GPU execution and end-to-end Rust shader tests remain outstanding.
+
 Licensed under [Apache 2.0 with the LLVM exception](LICENSE), matching upstream Slang.
