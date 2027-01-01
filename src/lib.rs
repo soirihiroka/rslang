@@ -366,6 +366,12 @@ pub mod ir_specialize_address_space;
 #[path = "../source/slang/ir-passes/slang-ir-any-value-marshalling.rs"]
 pub mod ir_any_value_marshalling;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-result-type.rs"]
+pub mod ir_lower_result_type;
+
+#[path = "../source/slang/ir-passes/slang-ir-lower-reinterpret.rs"]
+pub mod ir_lower_reinterpret;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

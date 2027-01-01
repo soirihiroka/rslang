@@ -4308,8 +4308,12 @@ impl IrBuilder<'_> {
         self.emit_inst(IrOp::GlobalValueRef, ty, &[Some(global)])
     }
 
-    pub fn emit_pack_any_value(&mut self, ty: InstId, value: InstId) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::PackAnyValue, Some(ty), &[Some(value)])
+    pub fn emit_pack_any_value(
+        &mut self,
+        ty: InstId,
+        value: impl Into<Option<InstId>>,
+    ) -> Result<InstId, IrError> {
+        self.emit_inst(IrOp::PackAnyValue, Some(ty), &[value.into()])
     }
 
     pub fn emit_unpack_any_value(&mut self, ty: InstId, value: InstId) -> Result<InstId, IrError> {

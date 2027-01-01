@@ -8,6 +8,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-result-type.h"
+#include "slang/ir-passes/slang-ir-lower-reinterpret.h"
 #include "slang/ir-passes/slang-ir-any-value-marshalling.h"
 #include "slang/ir-passes/slang-ir-specialize-address-space.h"
 #include "slang/ir-passes/slang-ir-eliminate-undefined-opaque-handles.h"
@@ -12070,6 +12072,133 @@ static int exerciseAnyValueMarshalling()
     return 0;
 }
 
+static int exercisePackedLowering()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("casts.slang"),
+        String("reinterpret\n"));
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest request(linkage, CodeGenTarget::SPIRV);
+    TargetProgram target(program, &request);
+    for (int mode = 0; mode < 24; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        DiagnosticSink sink(&sources, nullptr);
+        auto dump = [&]()
+        {
+            for (auto inst : m->getGlobalInsts())
+                if (as<IRFunc>(inst) || as<IRStructType>(inst) || as<IRStructKey>(inst))
+                    showFunction(inst, sources);
+        };
+        std::cout << "case " << mode << "\n";
+        IRType* i = b.getIntType();
+        IRType* fl = b.getFloatType();
+        IRType* wide = b.getType(kIROp_DoubleType);
+        if (mode < 10 || mode >= 22)
+        {
+            IRType* value = i;
+            IRType* error = fl;
+            if (mode == 2 || mode == 3 || mode == 8)
+                value = b.getVoidType();
+            if (mode == 4 || mode == 7)
+                error = wide;
+            if (mode == 5)
+                value = wide;
+            if (mode == 9)
+                value = b.getVectorType(i, IRIntegerValue(3));
+            IRInst* args[] = {value, error};
+            auto result = b.getType(kIROp_ResultType, 2, args);
+            auto f = b.createFunc();
+            bool failure = mode == 1 || mode == 2 || mode == 4 || mode == 23;
+            bool incoming = mode == 6 || mode == 7 || mode == 8;
+            IRType* param = incoming ? result : (failure ? error : value);
+            IRType* ret = mode == 3                           ? result
+                          : mode == 6                         ? b.getBoolType()
+                          : failure || mode == 7 || mode == 8 ? error
+                                                              : value;
+            f->setFullType(b.getFuncType(1, &param, ret));
+            b.setInsertInto(f);
+            b.emitBlock();
+            IRInst* p = b.emitParam(param);
+            auto r = incoming ? p
+                     : failure
+                         ? b.emitMakeResultError(result, mode == 23 ? nullptr : p)
+                         : b.emitMakeResultValue(result, mode == 3 || mode == 22 ? nullptr : p);
+            auto test = b.emitIsResultError(r);
+            if (mode == 6)
+                b.emitReturn(test);
+            else if (mode == 3)
+                b.emitReturn(r);
+            else if (failure || mode == 7 || mode == 8)
+                b.emitReturn(b.emitGetResultError(r));
+            else
+                b.emitReturn(b.emitGetResultValue(r));
+            lowerResultType(m, &target, &sink);
+        }
+        else
+        {
+            IRType* from = i;
+            IRType* to = fl;
+            if (mode == 11)
+                to = i;
+            if (mode == 12)
+                to = wide;
+            if (mode == 13)
+                from = wide;
+            if (mode == 14 || mode == 16)
+                from = b.getType(kIROp_OptionalType, i);
+            if (mode == 15 || mode == 16)
+                to = b.getType(kIROp_OptionalType, fl);
+            if (mode == 17)
+            {
+                auto generic = b.emitGlobalGenericParam(b.getTypeKind());
+                from = b.getArrayType(i, generic);
+            }
+            if (mode >= 18)
+            {
+                from = b.getType(kIROp_OptionalType, i);
+                to = mode == 21 ? from : b.getType(kIROp_OptionalType, mode == 20 ? wide : fl);
+            }
+            auto f = b.createFunc();
+            f->setFullType(b.getFuncType(1, &from, to));
+            b.setInsertInto(f);
+            b.emitBlock();
+            IRInst* p = b.emitParam(from);
+            if (mode == 19)
+                b.emitIntrinsicInst(to, kIROp_ReinterpretOptional, 1, &p);
+            auto val = mode >= 18 ? b.emitIntrinsicInst(to, kIROp_ReinterpretOptional, 1, &p)
+                                  : b.emitReinterpret(to, p);
+            if (mode == 19)
+                b.emitIntrinsicInst(from, kIROp_ReinterpretOptional, 1, &val);
+            val->sourceLoc = loc;
+            b.emitReturn(val);
+            if (mode >= 18)
+            {
+                lowerReinterpretOptional(m, &target, &sink);
+                dump();
+            }
+            lowerReinterpret(m, &target, &sink);
+        }
+        std::cout << "errors " << sink.getErrorCount() << "\n";
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        dump();
+        if (mode == 2 || mode == 9 || mode == 12 || mode == 20)
+        {
+            generateAnyValueMarshallingFunctions(m, &target);
+            dump();
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -12182,6 +12311,8 @@ int main(int argc, char** argv)
         return exerciseAddressSpaces();
     if (argc == 2 && std::strcmp(argv[1], "ir-any-value-marshalling") == 0)
         return exerciseAnyValueMarshalling();
+    if (argc == 2 && std::strcmp(argv[1], "ir-packed-lowering") == 0)
+        return exercisePackedLowering();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

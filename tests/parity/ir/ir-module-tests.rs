@@ -18285,3 +18285,184 @@ fn any_value_32_bit_pointer_cursor_matches_pinned_pack_and_unpack() -> Result<()
     assert_eq!(fields(b"unpackAnyValue8")?, ["field0", "field1"]);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_packed_lowering() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_any_value_marshalling::generate_any_value_marshalling_functions,
+        ir_layout::LayoutTarget,
+        ir_lower_reinterpret::*,
+        ir_lower_result_type::lower_result_type,
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"casts.slang".to_vec()),
+        b"reinterpret\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    let target = LayoutTarget::new(t::SPIRV, &CompilerOptionSet::default());
+    let mut output = Vec::new();
+    let dump = |m: &IrModule, output: &mut Vec<u8>| -> Result<(), IrError> {
+        for id in m.children(m.root())? {
+            if matches!(
+                m.require(id)?.op(),
+                IrOp::Func | IrOp::StructType | IrOp::StructKey
+            ) {
+                show_function(m, id, &sources, output);
+            }
+        }
+        Ok(())
+    };
+    for mode in 0..24 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        writeln!(output, "case {mode}").unwrap();
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let fl = b.get_type(IrOp::FloatType, &[])?;
+        let wide = b.get_type(IrOp::DoubleType, &[])?;
+        if mode < 10 || mode >= 22 {
+            let value = match mode {
+                2 | 3 | 8 => b.get_type(IrOp::VoidType, &[])?,
+                5 => wide,
+                9 => b.get_vector_type(i, 3)?,
+                _ => i,
+            };
+            let error = if matches!(mode, 4 | 7) { wide } else { fl };
+            let result = b.get_type(IrOp::ResultType, &[value, error].map(Some))?;
+            let f = b.create_func()?;
+            let failure = matches!(mode, 1 | 2 | 4 | 23);
+            let incoming = matches!(mode, 6..=8);
+            let param = if incoming {
+                result
+            } else if failure {
+                error
+            } else {
+                value
+            };
+            let ret = if mode == 3 {
+                result
+            } else if mode == 6 {
+                b.get_type(IrOp::BoolType, &[])?
+            } else if failure || matches!(mode, 7 | 8) {
+                error
+            } else {
+                value
+            };
+            let sig = b.get_func_type(ret, &[param], None)?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.emit_param(Some(param))?;
+            let r = if incoming {
+                p
+            } else if failure {
+                b.emit_make_result_error(result, (mode != 23).then_some(p))?
+            } else {
+                b.emit_make_result_value(result, (!matches!(mode, 3 | 22)).then_some(p))?
+            };
+            let test = b.emit_is_result_error(r)?;
+            let val = if mode == 6 {
+                test
+            } else if mode == 3 {
+                r
+            } else if failure || matches!(mode, 7 | 8) {
+                b.emit_get_result_error(r)?
+            } else {
+                b.emit_get_result_value(r)?
+            };
+            b.emit_return_value(Some(val))?;
+            lower_result_type(&mut m, target, Some(&mut sink))?;
+        } else {
+            let mut from = i;
+            let mut to = fl;
+            if mode == 11 {
+                to = i;
+            }
+            if mode == 12 {
+                to = wide;
+            }
+            if mode == 13 {
+                from = wide;
+            }
+            if matches!(mode, 14 | 16) {
+                from = b.get_type(IrOp::OptionalType, &[Some(i)])?;
+            }
+            if matches!(mode, 15 | 16) {
+                to = b.get_type(IrOp::OptionalType, &[Some(fl)])?;
+            }
+            if mode == 17 {
+                let kind = b.get_type(IrOp::TypeKind, &[])?;
+                let generic = b.emit_global_generic_param(Some(kind))?;
+                from = b.get_array_type(i, Some(generic), None)?;
+            }
+            if mode >= 18 {
+                from = b.get_type(IrOp::OptionalType, &[Some(i)])?;
+                to = if mode == 21 {
+                    from
+                } else {
+                    b.get_type(
+                        IrOp::OptionalType,
+                        &[Some(if mode == 20 { wide } else { fl })],
+                    )?
+                };
+            }
+            let f = b.create_func()?;
+            let sig = b.get_func_type(to, &[from], None)?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.emit_param(Some(from))?;
+            if mode == 19 {
+                b.emit_inst(IrOp::ReinterpretOptional, Some(to), &[Some(p)])?;
+            }
+            let val = if mode >= 18 {
+                b.emit_inst(IrOp::ReinterpretOptional, Some(to), &[Some(p)])?
+            } else {
+                b.emit_reinterpret(to, p)?
+            };
+            if mode == 19 {
+                b.emit_inst(IrOp::ReinterpretOptional, Some(from), &[Some(val)])?;
+            }
+            b.set_inst_source_loc(val, loc)?;
+            b.emit_return_value(Some(val))?;
+            if mode >= 18 {
+                lower_reinterpret_optional(&mut m, target, Some(&mut sink))?;
+                dump(&m, &mut output)?;
+            }
+            lower_reinterpret(&mut m, target, &mut sink)?;
+        }
+        writeln!(output, "errors {}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        dump(&m, &mut output)?;
+        if matches!(mode, 2 | 9 | 12 | 20) {
+            generate_any_value_marshalling_functions(&mut m, target, false)?;
+            dump(&m, &mut output)?;
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-packed-lowering")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
