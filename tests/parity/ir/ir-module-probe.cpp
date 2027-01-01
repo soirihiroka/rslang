@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-restructure-scoping.h"
 #include "slang/ir-passes/slang-ir-restructure.h"
 #include "slang/ir-passes/slang-ir-cuda-immutable-load.h"
 #include "slang/ir-passes/slang-ir-simplify-for-emit.h"
@@ -13783,6 +13784,147 @@ static int exerciseRegionTree()
     return 0;
 }
 
+static int exerciseRegionScoping()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 26; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        IRType* i = b.getIntType();
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto flag = b.getBoolValue(true);
+        auto ptr = b.getPtrType(i);
+        auto array = b.getArrayType(i, two);
+        auto global = b.createGlobalVar(array);
+        IROp types[] = {
+            kIROp_BoolType,
+            kIROp_IntType,
+            kIROp_UIntType,
+            kIROp_UInt64Type,
+            kIROp_HalfType,
+            kIROp_FloatType,
+            kIROp_DoubleType,
+            kIROp_Int64Type};
+        IRType* ty = mode < 8    ? b.getType(types[mode])
+                     : mode == 8 ? static_cast<IRType*>(array)
+                                 : i;
+        if (mode == 23)
+            ty = b.getAttributedType(i, 0, nullptr);
+        if (mode == 24)
+            ty = b.getRateQualifiedType(b.getConstExprRate(), i);
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(1, &i, ty));
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        auto p = b.emitParam(i);
+        auto a = b.emitBlock();
+        auto c = b.emitBlock();
+        auto inner = b.emitBlock();
+        auto bail = b.emitBlock();
+        auto middle = b.emitBlock();
+        auto end = b.emitBlock();
+        auto dead = b.emitBlock();
+        b.setInsertInto(entry);
+        if (mode == 18 || mode == 19)
+        {
+            IRInst* cases[] = {one, a, two, c};
+            b.emitSwitch(p, end, c, 4, cases);
+        }
+        else
+            b.emitIfElse(flag, a, c, end);
+        b.setInsertInto(c);
+        b.emitUnreachable();
+        b.setInsertInto(a);
+        if (mode == 11)
+        {
+            b.emitIfElse(flag, inner, bail, middle);
+            b.setInsertInto(inner);
+        }
+        IRInst* value = nullptr;
+        if (mode == 9)
+        {
+            value = b.emitVar(i);
+            b.emitStore(value, p);
+        }
+        else if (mode >= 12 && mode <= 16)
+        {
+            IRInst* index = mode == 12 ? static_cast<IRInst*>(p) : b.emitAdd(i, p, one);
+            value = b.emitElementAddress(ptr, global, index);
+            if (mode == 14)
+                value = b.emitGetOffsetPtr(value, one);
+        }
+        else if (mode == 20)
+            value = p;
+        else if (mode == 21)
+            value = b.emitAdd(i, one, two);
+        else if (mode == 22)
+            value = b.emitAdd(i, p, one);
+        else if (mode == 25)
+        {
+            value = b.emitElementAddress(ptr, global, b.emitAdd(i, p, one));
+            value->setOperand(0, nullptr);
+        }
+        else
+            value = b.emitLoadFromUninitializedMemory(ty);
+        if (mode == 11)
+        {
+            b.emitBranch(middle);
+            b.setInsertInto(middle);
+            b.emitAdd(i, value, p);
+            b.emitBranch(end);
+        }
+        else if (mode == 17)
+            b.emitReturn(value);
+        else
+            b.emitBranch(end);
+        b.setInsertInto(end);
+        if (mode == 9 || mode == 25 || (mode >= 12 && mode <= 16))
+        {
+            if (mode == 16)
+                b.emitStore(value, p);
+            b.emitReturn(b.emitLoad(i, value));
+        }
+        else if (mode == 10)
+            b.emitReturn(b.emitAdd(i, value, value));
+        else if (mode == 17)
+            b.emitUnreachable();
+        else
+            b.emitReturn(value);
+        b.setInsertInto(dead);
+        b.emitReturn(mode == 17 ? value : b.getPoison(ty));
+        for (auto block : {inner, bail, middle})
+            if (!block->getTerminator())
+            {
+                b.setInsertInto(block);
+                b.emitUnreachable();
+            }
+        auto tree = generateRegionTreeForFunc(f, nullptr, mode != 19);
+        std::cout << "case " << mode << "\n";
+        fixValueScoping(
+            tree,
+            [&](IRInst* inst)
+            {
+                auto op = inst->getOp();
+                bool folded = op == kIROp_GetElementPtr || op == kIROp_GetOffsetPtr ||
+                              (op == kIROp_Add && (mode == 21 || mode == 22 ||
+                                                   (mode == 15 && !inst->hasMoreThanOneUse())));
+                if (op == kIROp_Add || op == kIROp_GetElementPtr || op == kIROp_GetOffsetPtr)
+                    std::cout << "fold " << int(op) << " " << int(folded) << "\n";
+                return folded;
+            });
+        for (auto inst : m->getGlobalInsts())
+            if (inst == f || inst->getOp() == kIROp_Add)
+                showFunction(inst, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -13913,6 +14055,8 @@ int main(int argc, char** argv)
         return exerciseCudaLoads();
     if (argc == 2 && std::strcmp(argv[1], "ir-region-tree") == 0)
         return exerciseRegionTree();
+    if (argc == 2 && std::strcmp(argv[1], "ir-region-scoping") == 0)
+        return exerciseRegionScoping();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

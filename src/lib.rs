@@ -396,6 +396,9 @@ pub mod ir_cuda_immutable_load;
 #[path = "../source/slang/ir-passes/slang-ir-restructure.rs"]
 pub mod ir_restructure;
 
+#[path = "../source/slang/ir-passes/slang-ir-restructure-scoping.rs"]
+pub mod ir_restructure_scoping;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

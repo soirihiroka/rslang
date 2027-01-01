@@ -20600,3 +20600,180 @@ fn native_and_rust_match_structured_regions() -> Result<(), crate::ir::IrDiagnos
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_region_scoping() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        ir::IrBuilder, ir_restructure::generate_region_tree_for_func,
+        ir_restructure_scoping::fix_value_scoping,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for mode in 0..26 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let flag = b.get_bool_value(true)?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+        let array = b.get_array_type(i, Some(two), None)?;
+        let global = b.create_global_var(array, None)?;
+        let types = [
+            IrOp::BoolType,
+            IrOp::IntType,
+            IrOp::UIntType,
+            IrOp::UInt64Type,
+            IrOp::HalfType,
+            IrOp::FloatType,
+            IrOp::DoubleType,
+            IrOp::Int64Type,
+        ];
+        let ty = if mode < 8 {
+            b.get_type(types[mode], &[])?
+        } else if mode == 8 {
+            array
+        } else if mode == 23 {
+            b.get_attributed_type(i, &[])?
+        } else if mode == 24 {
+            let rate = b.get_type(IrOp::ConstExprRate, &[])?;
+            b.get_rate_qualified_type(rate, i)?
+        } else {
+            i
+        };
+        let f = b.create_func()?;
+        let sig = b.get_func_type(ty, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let p = b.emit_param(Some(i))?;
+        let a = b.emit_block()?;
+        let c = b.emit_block()?;
+        let inner = b.emit_block()?;
+        let bail = b.emit_block()?;
+        let middle = b.emit_block()?;
+        let end = b.emit_block()?;
+        let dead = b.emit_block()?;
+        b.set_insert_location(InsertLocation::AtEnd(entry));
+        if mode == 18 || mode == 19 {
+            b.emit_switch(p, end, c, &[one, a, two, c].map(Some))?;
+        } else {
+            b.emit_if_else(flag, a, c, end)?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(c));
+        b.emit_unreachable()?;
+        b.set_insert_location(InsertLocation::AtEnd(a));
+        if mode == 11 {
+            b.emit_if_else(flag, inner, bail, middle)?;
+            b.set_insert_location(InsertLocation::AtEnd(inner));
+        }
+        let value = match mode {
+            9 => {
+                let v = b.emit_var(i, None)?;
+                b.emit_store(v, p)?;
+                v
+            }
+            12..=16 => {
+                let index = if mode == 12 {
+                    p
+                } else {
+                    b.emit_add(i, p, one)?
+                };
+                let v = b.emit_element_address_as(ptr, global, index)?;
+                if mode == 14 {
+                    b.emit_get_offset_ptr(v, one)?
+                } else {
+                    v
+                }
+            }
+            20 => p,
+            21 => b.emit_add(i, one, two)?,
+            22 => b.emit_add(i, p, one)?,
+            25 => {
+                let n = b.emit_add(i, p, one)?;
+                let v = b.emit_element_address_as(ptr, global, n)?;
+                b.module_mut().set_operand(v, 0, None)?;
+                v
+            }
+            _ => b.emit_load_from_uninitialized_memory(ty)?,
+        };
+        if mode == 11 {
+            b.emit_branch(middle, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(middle));
+            b.emit_add(i, value, p)?;
+            b.emit_branch(end, &[])?;
+        } else if mode == 17 {
+            b.emit_return_value(Some(value))?;
+        } else {
+            b.emit_branch(end, &[])?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(end));
+        match mode {
+            9 | 25 | 12..=16 => {
+                if mode == 16 {
+                    b.emit_store(value, p)?;
+                }
+                let r = b.emit_load_as(Some(i), value)?;
+                b.emit_return_value(Some(r))?;
+            }
+            10 => {
+                let sum = b.emit_add(i, value, value)?;
+                b.emit_return_value(Some(sum))?;
+            }
+            17 => {
+                b.emit_unreachable()?;
+            }
+            _ => {
+                b.emit_return_value(Some(value))?;
+            }
+        }
+        b.set_insert_location(InsertLocation::AtEnd(dead));
+        let r = if mode == 17 { value } else { b.get_poison(ty)? };
+        b.emit_return_value(Some(r))?;
+        for block in [inner, bail, middle] {
+            if b.module().block_terminator(block)?.is_none() {
+                b.set_insert_location(InsertLocation::AtEnd(block));
+                b.emit_unreachable()?;
+            }
+        }
+        let tree = generate_region_tree_for_func(&m, f, None, mode != 19)?;
+        writeln!(output, "case {mode}").unwrap();
+        fix_value_scoping(&mut m, &tree, |m, id| {
+            let op = m.require(id).unwrap().op();
+            let folded = matches!(op, IrOp::GetElementPtr | IrOp::GetOffsetPtr)
+                || op == IrOp::Add
+                    && (mode == 21
+                        || mode == 22
+                        || mode == 15 && m.uses(id).unwrap().nth(1).is_none());
+            if matches!(op, IrOp::Add | IrOp::GetElementPtr | IrOp::GetOffsetPtr) {
+                writeln!(output, "fold {} {}", op.raw(), u8::from(folded)).unwrap();
+            }
+            folded
+        })?;
+        for id in m.children(root)? {
+            if id == f || m.require(id)?.op() == IrOp::Add {
+                show_function(&m, id, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-region-scoping")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

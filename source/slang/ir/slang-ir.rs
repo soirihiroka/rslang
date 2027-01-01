@@ -1694,6 +1694,11 @@ impl IrModule {
 
     /// Insert a hoistable value at the earliest point allowed by its operands and type.
     pub(crate) fn place_hoistable(&mut self, id: InstId) -> Result<(), IrError> {
+        let location = self.hoist_location(id)?;
+        self.insert(id, location)
+    }
+
+    pub(crate) fn hoist_location(&self, id: InstId) -> Result<InsertLocation, IrError> {
         let inst = self.require(id)?;
         let references = || {
             inst.operands()
@@ -1720,8 +1725,7 @@ impl IrModule {
                 }
             }
         }
-        let location = insertion.map_or(InsertLocation::AtEnd(parent), InsertLocation::Before);
-        self.insert(id, location)
+        Ok(insertion.map_or(InsertLocation::AtEnd(parent), InsertLocation::Before))
     }
 
     pub fn decorations_and_children(

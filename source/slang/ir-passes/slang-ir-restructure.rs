@@ -101,7 +101,7 @@ impl RegionTree {
     pub fn region(&self, id: RegionId) -> &Region {
         &self.regions[id.0]
     }
-    fn ancestors(&self, id: RegionId) -> impl Iterator<Item = RegionId> + '_ {
+    pub(crate) fn ancestors(&self, id: RegionId) -> impl Iterator<Item = RegionId> + Clone + '_ {
         std::iter::successors(Some(id), |id| self.region(*id).parent)
     }
     pub fn is_descendent_of(&self, id: RegionId, other: RegionId) -> bool {
