@@ -1665,19 +1665,20 @@ impl IrModule {
     /// Insert a hoistable value at the earliest point allowed by its operands and type.
     pub(crate) fn place_hoistable(&mut self, id: InstId) -> Result<(), IrError> {
         let inst = self.require(id)?;
-        let references = inst
-            .operands()
-            .chain(std::iter::once(inst.full_type()))
-            .flatten();
+        let references = || {
+            inst.operands()
+                .chain(std::iter::once(inst.full_type()))
+                .flatten()
+        };
         let mut parent = self.root();
-        for reference in references.clone() {
+        for reference in references() {
             parent = self.merge_hoist_parents(parent, self.require(reference)?.parent)?;
         }
         let mut insertion = self
             .children(parent)?
             .find(|&child| child != id && self.inst(child).unwrap().op != IrOp::Param);
         if self.require(parent)?.op != IrOp::ModuleInst {
-            for reference in references {
+            for reference in references() {
                 let reference = self.require(reference)?;
                 if reference.parent == Some(parent) {
                     let next = if reference.next == Some(id) {

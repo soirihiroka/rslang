@@ -3925,9 +3925,11 @@ pub fn get_texture_type_from_combined_texture_sampler(
 ) -> Result<InstId, IrError> {
     let source = texture_base(module, ty)?;
     let mut args = [None; crate::type_system_shared::TEXTURE_FORMAT_PARAMETER_INDEX as usize + 1];
-    let mut operands = source.operands();
-    for dst in &mut args {
-        *dst = operands.next().ok_or(IrError::InvalidOperand)?;
+    if source.operands().len() < args.len() {
+        return Err(IrError::InvalidOperand);
+    }
+    for (dst, value) in args.iter_mut().zip(source.operands()) {
+        *dst = value;
     }
     let mut builder = IrBuilder::new(module);
     builder.set_insert_location(InsertLocation::Before(ty));
