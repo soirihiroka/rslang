@@ -24,7 +24,8 @@ fn inline(
     let mut env = IrCloneEnv::default();
     if let [block] = blocks {
         b.set_insert_location(InsertLocation::Before(before));
-        for inst in b.module().children(*block)?.collect::<Vec<_>>() {
+        let instructions = b.module().children(*block)?.collect::<Vec<_>>();
+        for inst in instructions {
             if b.module()
                 .match_through_attributed_type(Some(inst), |op| {
                     op.is_in(IrOp::FirstTerminatorInst, IrOp::LastTerminatorInst)
@@ -51,7 +52,8 @@ fn inline(
             .flatten()
             .expect("registered cleanup block");
         b.set_insert_location(InsertLocation::AtEnd(copy));
-        for inst in b.module().children(block)?.collect::<Vec<_>>() {
+        let instructions = b.module().children(block)?.collect::<Vec<_>>();
+        for inst in instructions {
             if let Some(branch) = b.module().match_through_attributed_type(Some(inst), |op| {
                 op.is_in(
                     IrOp::FirstUnconditionalBranch,
