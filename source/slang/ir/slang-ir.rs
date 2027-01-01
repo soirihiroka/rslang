@@ -413,6 +413,7 @@ enum GraphUndo {
     Allocated(InstId),
     Retired(InstId, Box<IrInst>),
     AssignedUniqueId(InstId),
+    AddedDominatorTree(InstId),
     RemovedDominatorTree(InstId, Option<Arc<DominatorTree>>),
 }
 
@@ -1010,6 +1011,9 @@ impl IrModule {
                 GraphUndo::Retired(id, inst) => self.instructions[id.index()] = Some(*inst),
                 GraphUndo::AssignedUniqueId(id) => {
                     self.unique_ids.remove(&id);
+                }
+                GraphUndo::AddedDominatorTree(id) => {
+                    self.dominator_trees.remove(&id);
                 }
                 GraphUndo::RemovedDominatorTree(id, tree) => {
                     self.dominator_trees.insert(id, tree);
@@ -5731,6 +5735,18 @@ impl IrBuilder<'_> {
             self.module.set_scratch_data(id, value)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn find_or_create_dominator_tree(
+        &mut self,
+        code: InstId,
+    ) -> Result<Option<Arc<DominatorTree>>, IrError> {
+        let record = self.transaction_depth != 0 && !self.module.dominator_trees.contains_key(&code);
+        let tree = self.module.find_or_create_dominator_tree(code)?;
+        if record {
+            self.undo.push(GraphUndo::AddedDominatorTree(code));
+        }
+        Ok(tree)
     }
 
     /// Preserve the distinction between a cached empty result and a cache miss.

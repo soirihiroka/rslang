@@ -115,7 +115,7 @@ impl LayoutTarget {
     }
 }
 
-fn cpu_or_cuda(target: i32) -> bool {
+pub(crate) fn cpu_or_cuda(target: i32) -> bool {
     ArtifactDesc::for_compile_target(target).is_cpu_like_target()
         || matches!(
             target,

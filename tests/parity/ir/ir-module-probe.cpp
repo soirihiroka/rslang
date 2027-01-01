@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-variable-scope-correction.h"
 #include "slang/ir-passes/slang-ir-addr-inst-elimination.h"
 #include "slang/ir-passes/slang-ir-wrap-structured-buffers.h"
 #include "slang/ir-passes/slang-ir-typeflow-set.h"
@@ -6882,6 +6883,75 @@ static int exerciseAddressElimination()
     return 0;
 }
 
+static int exerciseLoopScopes()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (auto target : {CodeGenTarget::HLSL, CodeGenTarget::CPPSource, CodeGenTarget::PTX})
+    {
+        TargetRequest req(session->getBuiltinLinkage(), target);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto one = b.getIntValue(1);
+        auto zero = b.getIntValue(0);
+        auto tuple = b.getTupleType(i, i);
+        IRInst* dims[] = {i, b.getIntValue(2)};
+        auto array = b.getType(kIROp_ArrayType, 2, dims);
+        dims[0] = tuple;
+        auto pairs = b.getType(kIROp_ArrayType, 2, dims);
+        auto f = b.createFunc();
+        IRType* params[] = {i};
+        f->setFullType(b.getFuncType(1, params, i));
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        auto p = b.emitParam(i);
+        auto outer = b.emitBlock();
+        auto body = b.emitBlock();
+        auto latch = b.emitBlock();
+        auto outside = b.emitBlock();
+        b.setInsertInto(entry);
+        b.emitLoop(outer, outside, latch);
+        b.setInsertInto(outer);
+        b.emitLoop(body, latch, body);
+        b.setInsertInto(body);
+        auto local = b.emitVar(array);
+        auto address = b.emitElementAddress(local, one);
+        auto add = b.emitAdd(i, p, one);
+        b.emitStore(address, add);
+        IRInst* values[] = {add, p};
+        auto aggregate = b.emitMakeTuple(tuple, 2, values);
+        auto list = b.emitMakeArray(array, 2, values);
+        IRInst* pairValues[] = {aggregate, aggregate};
+        auto nested = b.emitMakeArray(pairs, 2, pairValues);
+        b.emitBranch(b.getBoolValue(false), body, latch);
+        b.setInsertInto(latch);
+        auto inner = b.emitAdd(i, add, one);
+        b.emitBranch(b.getBoolValue(false), outer, outside);
+        b.setInsertInto(outside);
+        auto loaded = b.emitLoad(address);
+        IRInst* tupleArgs[] = {aggregate, zero};
+        auto x = b.emitIntrinsicInst(i, kIROp_GetTupleElement, 2, tupleArgs);
+        IRInst* arrayArgs[] = {list, one};
+        auto y = b.emitIntrinsicInst(i, kIROp_GetElement, 2, arrayArgs);
+        IRInst* nestedArgs[] = {nested, one};
+        auto pair = b.emitIntrinsicInst(tuple, kIROp_GetElement, 2, nestedArgs);
+        IRInst* pairArgs[] = {pair, one};
+        auto z = b.emitIntrinsicInst(i, kIROp_GetTupleElement, 2, pairArgs);
+        auto sum = b.emitAdd(i, b.emitAdd(i, x, y), z);
+        auto other = b.emitAdd(i, inner, loaded);
+        b.emitReturn(b.emitAdd(i, sum, other));
+        applyVariableScopeCorrection(m, &req);
+        std::cout << (m->findDominatorTree(f) != nullptr) << ' ' << (local->getParent() == entry)
+                  << '\n';
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -6926,6 +6996,8 @@ int main(int argc, char** argv)
         return exerciseMatrixBuffers();
     if (argc == 2 && std::strcmp(argv[1], "ir-address-elimination") == 0)
         return exerciseAddressElimination();
+    if (argc == 2 && std::strcmp(argv[1], "ir-loop-scopes") == 0)
+        return exerciseLoopScopes();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

@@ -11461,3 +11461,122 @@ fn native_and_rust_match_autodiff_address_elimination() -> Result<(), crate::ir:
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_loop_variable_scopes() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder, ir_variable_scope_correction::apply_variable_scope_correction,
+        type_text_util::compile_target as target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for target in [target::HLSL, target::CPP_SOURCE, target::PTX] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let zero = b.get_default_int_value(0)?;
+        let tuple = b.get_tuple_type(&[i, i])?;
+        let two = b.get_default_int_value(2)?;
+        let array = b.get_type(IrOp::ArrayType, &[i, two].map(Some))?;
+        let pairs = b.get_type(IrOp::ArrayType, &[tuple, two].map(Some))?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let p = b.emit_param(Some(i))?;
+        let outer = b.emit_block()?;
+        let body = b.emit_block()?;
+        let latch = b.emit_block()?;
+        let outside = b.emit_block()?;
+        b.set_insert_location(InsertLocation::AtEnd(entry));
+        b.emit_loop(outer, outside, latch, &[])?;
+        b.set_insert_location(InsertLocation::AtEnd(outer));
+        b.emit_loop(body, latch, body, &[])?;
+        b.set_insert_location(InsertLocation::AtEnd(body));
+        let local = b.emit_var(array, None)?;
+        let address = b.emit_element_address(local, one)?;
+        let add = b.emit_add(i, p, one)?;
+        b.emit_store(address, add)?;
+        let values = [add, p].map(Some);
+        let aggregate = b.emit_make_tuple(Some(tuple), &values)?;
+        let list = b.emit_make_array(Some(array), &values)?;
+        let nested = b.emit_make_array(Some(pairs), &[aggregate, aggregate].map(Some))?;
+        let flag = b.get_bool_value(false)?;
+        b.emit_conditional_branch(flag, body, latch)?;
+        b.set_insert_location(InsertLocation::AtEnd(latch));
+        let inner = b.emit_add(i, add, one)?;
+        b.emit_conditional_branch(flag, outer, outside)?;
+        b.set_insert_location(InsertLocation::AtEnd(outside));
+        let loaded = b.emit_load(address)?;
+        let x = b.emit_inst(IrOp::GetTupleElement, Some(i), &[aggregate, zero].map(Some))?;
+        let y = b.emit_inst(IrOp::GetElement, Some(i), &[list, one].map(Some))?;
+        let pair = b.emit_inst(IrOp::GetElement, Some(tuple), &[nested, one].map(Some))?;
+        let z = b.emit_inst(IrOp::GetTupleElement, Some(i), &[pair, one].map(Some))?;
+        let xy = b.emit_add(i, x, y)?;
+        let sum = b.emit_add(i, xy, z)?;
+        let other = b.emit_add(i, inner, loaded)?;
+        let result = b.emit_add(i, sum, other)?;
+        b.emit_return_value(Some(result))?;
+        apply_variable_scope_correction(&mut m, target)?;
+        writeln!(
+            output,
+            "{} {}",
+            u8::from(m.find_dominator_tree(f).is_some()),
+            u8::from(m.require(local)?.parent() == Some(entry))
+        )
+        .unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-loop-scopes")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_loop_scope_analysis_restores_cache() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder, ir_variable_scope_correction::apply_variable_scope_correction,
+        type_text_util::compile_target as target,
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    let mut funcs = Vec::new();
+    for n in 0..3 {
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let f = b.create_func()?;
+        funcs.push(f);
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        if n != 2 {
+            b.emit_return()?;
+        }
+    }
+    let prior = m.find_or_create_dominator_tree(funcs[0])?.unwrap();
+    assert!(apply_variable_scope_correction(&mut m, target::HLSL).is_err());
+    assert!(std::sync::Arc::ptr_eq(
+        &prior,
+        &m.find_dominator_tree(funcs[0]).unwrap()
+    ));
+    assert!(m.find_dominator_tree(funcs[1]).is_none());
+    assert!(m.find_dominator_tree(funcs[2]).is_none());
+    Ok(())
+}
