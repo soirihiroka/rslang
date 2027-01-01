@@ -47,6 +47,9 @@ jobs:
           run_reference_tests tests/functional/ -api cpu+llvm
           run_reference_tests tests/language-feature/coverage/coverage-coalesce-exit-split.slang -api cpu+llvm
           run_reference_tests tests/language-feature/coverage/ -api cpu+llvm
+          run_reference_tests tests/autodiff/torch-entrypoint-bodyless.slang
+          run_reference_tests tests/autodiff/cuda-kernel-export.slang
+          run_reference_tests tests/autodiff/hlsl-torch-cross-compile.slang
           # Match the Linux nogpu tier in the pinned .github/workflows/ci-slang-test.yml.
           run_reference_tests \
             -expected-failure-list tests/expected-failure-github.txt \

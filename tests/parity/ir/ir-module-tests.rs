@@ -27060,3 +27060,248 @@ fn native_and_rust_match_varyings() -> Result<(), crate::ir::IrDiagnosticError> 
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_torch_bindings() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{diagnostic_sink::DiagnosticSink, ir::IrBuilder, ir_pytorch_cpp_binding::*};
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"binding.slang".to_vec()),
+        b"float kernel(float x);\n",
+    );
+    let loc = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let mut output = Vec::new();
+    for mode in 0..13 {
+        for shape in 0..16 {
+            if mode >= 4 && !matches!(shape, 0 | 5) {
+                continue;
+            }
+            if mode == 3 && shape > 4 {
+                continue;
+            }
+            if mode == 2 && matches!(shape, 8 | 9) {
+                continue;
+            }
+            writeln!(output, "case {mode} {shape}").unwrap();
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let v = b.get_type(IrOp::VoidType, &[])?;
+            let f = b.get_type(IrOp::FloatType, &[])?;
+            let one = b.get_default_int_value(1)?;
+            let two = b.get_default_int_value(2)?;
+            let three = b.get_default_int_value(3)?;
+            let vec = b.get_vector_type(f, 3)?;
+            let view = b.get_type(IrOp::TensorViewType, &[Some(f)])?;
+            let torch = matches!(mode, 0 | 8 | 9 | 10);
+            let tensor = if torch {
+                b.get_torch_tensor_type(f)?
+            } else {
+                view
+            };
+            let mut ty = match shape {
+                1 | 12 | 15 => vec,
+                2 => b.get_type(IrOp::MatrixType, &[f, two, three, one].map(Some))?,
+                3 => b.get_array_type(vec, Some(two), None)?,
+                4 | 6 | 11 | 14 => {
+                    let record = b.create_struct_type()?;
+                    b.add_name_hint_decoration(record, b"Data")?;
+                    let key = b.create_struct_key()?;
+                    b.add_name_hint_decoration(key, b"values")?;
+                    b.create_struct_field(
+                        Some(record),
+                        key,
+                        if shape == 4 { vec } else { tensor },
+                    )?;
+                    let other = b.create_struct_key()?;
+                    b.create_struct_field(Some(record), other, f)?;
+                    if matches!(shape, 11 | 14) {
+                        let array = b.get_array_type(record, Some(two), None)?;
+                        if shape == 14 {
+                            let name = b.get_string_value(b"Records")?;
+                            b.add_decoration(array, IrOp::PyExportDecoration, &[Some(name)])?;
+                        }
+                        array
+                    } else {
+                        record
+                    }
+                }
+                5 => tensor,
+                7 => b.get_array_type(tensor, Some(two), None)?,
+                8 => b.get_type(IrOp::PtrType, &[Some(f)])?,
+                9 => b.get_type(IrOp::TargetTupleType, &[Some(f), Some(vec)])?,
+                13 => {
+                    let uint = b.get_type(IrOp::UIntType, &[])?;
+                    let n = b.get_int_value(uint, 2)?;
+                    b.get_array_type(tensor, Some(n), None)?
+                }
+                _ => f,
+            };
+            if mode == 9 {
+                ty = b.get_type(IrOp::PtrType, &[Some(ty)])?;
+            }
+            let count = match shape {
+                10 => 0,
+                12 => 2,
+                15 => 4,
+                _ => 1,
+            };
+            let args = &[ty, f, tensor, vec][..count];
+            let result = if torch && mode != 9 && count != 0 {
+                ty
+            } else {
+                v
+            };
+            let sig = b.get_func_type(result, args, None)?;
+            let func = b.create_func()?;
+            b.set_full_type(func, sig)?;
+            b.set_inst_source_loc(func, loc)?;
+            b.add_name_hint_decoration(func, b"kernel")?;
+            b.add_decoration(func, IrOp::KeepAliveDecoration, &[])?;
+            b.add_decoration(func, IrOp::HLSLExportDecoration, &[])?;
+            if torch {
+                let name = b.get_string_value(b"run")?;
+                b.add_decoration(func, IrOp::TorchEntryPointDecoration, &[Some(name)])?;
+            } else {
+                if mode != 7 {
+                    b.add_decoration(func, IrOp::CudaKernelDecoration, &[])?;
+                }
+                if mode != 3 {
+                    let diff = if matches!(mode, 4 | 6 | 7) {
+                        let diff = b.create_func()?;
+                        b.set_full_type(diff, sig)?;
+                        b.add_name_hint_decoration(diff, b"diff")?;
+                        Some(diff)
+                    } else {
+                        None
+                    };
+                    let name = b.get_string_value(b"run")?;
+                    b.add_decoration(
+                        func,
+                        IrOp::AutoPyBindCudaDecoration,
+                        &[
+                            Some(name),
+                            if mode == 7 { None } else { diff },
+                            if mode == 4 { None } else { diff },
+                        ],
+                    )?;
+                    if mode != 7 {
+                        let name = b.get_string_value(b"exported")?;
+                        b.add_decoration(func, IrOp::ExternCppDecoration, &[Some(name)])?;
+                    }
+                    if matches!(mode, 2 | 6) {
+                        b.add_decoration(func, IrOp::AutoPyBindExportInfoDecoration, &[])?;
+                    }
+                }
+            }
+            if mode != 8 {
+                b.set_insert_location(InsertLocation::AtEnd(func));
+                b.emit_block()?;
+                let mut first = None;
+                for (i, &arg) in args.iter().enumerate() {
+                    let param = b.emit_param(Some(arg))?;
+                    b.set_inst_source_loc(param, loc)?;
+                    if i == 0 {
+                        first = Some(param);
+                        if shape != 1 {
+                            b.add_name_hint_decoration(param, b"input")?;
+                        }
+                    }
+                }
+                if torch && shape == 5 && mode != 9 {
+                    b.emit_inst(IrOp::TorchTensorGetView, Some(view), &[first])?;
+                }
+                if result == v {
+                    b.emit_return()?;
+                } else {
+                    b.emit_return_value(first)?;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(root));
+            }
+            if matches!(mode, 3 | 10..=12) {
+                let other = b.create_func()?;
+                b.add_decoration(other, IrOp::PublicDecoration, &[])?;
+                b.add_decoration(other, IrOp::KeepAliveDecoration, &[])?;
+                b.add_decoration(other, IrOp::HLSLExportDecoration, &[])?;
+                let name = b.get_string_value(b"other")?;
+                b.add_decoration(other, IrOp::DllExportDecoration, &[Some(name)])?;
+                let dimensions = if mode == 3 {
+                    let uint = b.get_type(IrOp::UIntType, &[])?;
+                    b.get_vector_type(uint, 3)?
+                } else {
+                    ty
+                };
+                let other_sig = b.get_func_type(
+                    v,
+                    &[ty, dimensions, dimensions][..if mode == 3 { 3 } else { 1 }],
+                    None,
+                )?;
+                b.set_full_type(other, other_sig)?;
+                b.set_insert_location(InsertLocation::AtEnd(other));
+                b.emit_block()?;
+                let value = b.emit_param(Some(ty))?;
+                if mode == 3 {
+                    let block = b.emit_param(Some(dimensions))?;
+                    let grid = b.emit_param(Some(dimensions))?;
+                    b.emit_call(Some(v), func, &[Some(value)])?;
+                    b.emit_dispatch_kernel(Some(v), func, block, grid, &[Some(value)])?;
+                }
+                b.emit_return()?;
+            }
+            match mode {
+                0 | 8 | 9 | 12 => generate_py_torch_cpp_binding(&mut m, &mut sink)?,
+                1 => generate_host_functions_for_auto_bind_cuda(&mut m, &mut sink)?,
+                2 => {
+                    generate_host_functions_for_auto_bind_cuda(&mut m, &mut sink)?;
+                    generate_py_torch_cpp_binding(&mut m, &mut sink)?;
+                }
+                3 => lower_builtin_types_for_kernel_entry_points(&mut m, &mut sink)?,
+                4 | 7 => generate_derivative_wrappers(&mut m, &mut sink)?,
+                5 => handle_auto_bind_names(&mut m)?,
+                6 => {
+                    generate_derivative_wrappers(&mut m, &mut sink)?;
+                    generate_host_functions_for_auto_bind_cuda(&mut m, &mut sink)?;
+                    handle_auto_bind_names(&mut m)?;
+                }
+                10 => remove_torch_kernels(&mut m)?,
+                11 => {
+                    generate_host_functions_for_auto_bind_cuda(&mut m, &mut sink)?;
+                    remove_torch_and_cuda_entry_points(&mut m)?;
+                }
+                _ => unreachable!(),
+            }
+            writeln!(output, "{}", sink.error_count()).unwrap();
+            output.extend_from_slice(sink.output());
+            show_function(&m, root, &sources, &mut output);
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-torch-bindings")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

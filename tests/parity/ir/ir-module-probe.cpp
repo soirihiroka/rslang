@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-pytorch-cpp-binding.h"
 #include "slang/ir-passes/slang-ir-translate-global-varying-var.h"
 #include "slang/ir-passes/slang-ir-collect-global-uniforms.h"
 #include "slang/ir-passes/slang-ir-coverage-instrument.h"
@@ -18641,6 +18642,240 @@ static int exerciseVaryings()
     return 0;
 }
 
+static int exerciseTorchBindings()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("binding.slang"),
+        "float kernel(float x);\n");
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    // Based on
+    // tests/autodiff/{torch-entrypoint-bodyless,cuda-kernel-export,hlsl-torch-cross-compile}.slang.
+    for (int mode = 0; mode < 13; mode++)
+        for (int shape = 0; shape < 16; shape++)
+        {
+            if (mode >= 4 && shape != 0 && shape != 5)
+                continue;
+            if (mode == 3 && shape > 4)
+                continue;
+            if (mode == 2 && (shape == 8 || shape == 9))
+                continue;
+            std::cout << "case " << mode << " " << shape << "\n" << std::flush;
+            DiagnosticSink sink(&sources, nullptr);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType *v = b.getVoidType(), *f = b.getFloatType();
+            auto one = b.getIntValue(1);
+            auto two = b.getIntValue(2);
+            auto three = b.getIntValue(3);
+            auto vec = b.getVectorType(f, 3);
+            IRInst* element[] = {f};
+            auto view = b.getType(kIROp_TensorViewType, 1, element);
+            bool torch = mode == 0 || mode == 8 || mode == 9 || mode == 10;
+            IRType* tensor = torch ? static_cast<IRType*>(b.getTorchTensorType(f)) : view;
+            IRType* ty = f;
+            switch (shape)
+            {
+            case 1:
+                ty = vec;
+                break;
+            case 2:
+                {
+                    IRInst* dims[] = {f, two, three, one};
+                    ty = b.getType(kIROp_MatrixType, 4, dims);
+                    break;
+                }
+            case 3:
+                ty = b.getArrayType(vec, two);
+                break;
+            case 4:
+            case 6:
+            case 11:
+            case 14:
+                {
+                    auto record = b.createStructType();
+                    b.addNameHintDecoration(record, toSlice("Data"));
+                    auto key = b.createStructKey();
+                    b.addNameHintDecoration(key, toSlice("values"));
+                    b.createStructField(
+                        record,
+                        key,
+                        shape == 4 ? static_cast<IRType*>(vec) : tensor);
+                    auto other = b.createStructKey();
+                    b.createStructField(record, other, f);
+                    ty = record;
+                    if (shape == 11 || shape == 14)
+                        ty = b.getArrayType(record, two);
+                    if (shape == 14)
+                        b.addPyExportDecoration(ty, toSlice("Records"));
+                    break;
+                }
+            case 5:
+                ty = tensor;
+                break;
+            case 7:
+                ty = b.getArrayType(tensor, two);
+                break;
+            case 8:
+                ty = b.getPtrType(f);
+                break;
+            case 9:
+                {
+                    IRInst* fields[] = {f, vec};
+                    ty = b.getType(kIROp_TargetTupleType, 2, fields);
+                    break;
+                }
+            case 12:
+            case 15:
+                ty = vec;
+                break;
+            case 13:
+                {
+                    auto n = b.getIntValue(b.getUIntType(), 2);
+                    ty = b.getArrayType(tensor, n);
+                    break;
+                }
+            }
+            if (mode == 9)
+                ty = b.getPtrType(ty);
+            IRType* args[] = {ty, f, tensor, vec};
+            int count = shape == 10 ? 0 : (shape == 12 ? 2 : shape == 15 ? 4 : 1);
+            auto result = torch && mode != 9 && count ? ty : v;
+            auto sig = b.getFuncType(count, args, result);
+            auto fn = b.createFunc();
+            fn->setFullType(sig);
+            fn->sourceLoc = loc;
+            b.addNameHintDecoration(fn, toSlice("kernel"));
+            b.addKeepAliveDecoration(fn);
+            b.addDecoration(fn, kIROp_HLSLExportDecoration);
+            if (torch)
+                b.addTorchEntryPointDecoration(fn, toSlice("run"));
+            else
+            {
+                if (mode != 7)
+                    b.addCudaKernelDecoration(fn);
+                if (mode != 3)
+                {
+                    IRFunc* diff = nullptr;
+                    if (mode == 4 || mode == 6 || mode == 7)
+                    {
+                        diff = b.createFunc();
+                        diff->setFullType(sig);
+                        b.addNameHintDecoration(diff, toSlice("diff"));
+                    }
+                    b.addAutoPyBindCudaDecoration(
+                        fn,
+                        toSlice("run"),
+                        mode == 7 ? nullptr : diff,
+                        mode == 4 ? nullptr : diff);
+                    if (mode != 7)
+                        b.addExternCppDecoration(fn, toSlice("exported"));
+                    if (mode == 2 || mode == 6)
+                        b.addDecoration(fn, kIROp_AutoPyBindExportInfoDecoration);
+                }
+            }
+            if (mode != 8)
+            {
+                b.setInsertInto(fn);
+                b.emitBlock();
+                IRInst* first = nullptr;
+                for (int i = 0; i < count; i++)
+                {
+                    auto param = b.emitParam(args[i]);
+                    param->sourceLoc = loc;
+                    if (i == 0)
+                    {
+                        first = param;
+                        if (shape != 1)
+                            b.addNameHintDecoration(param, toSlice("input"));
+                    }
+                }
+                if (torch && shape == 5 && mode != 9)
+                    b.emitIntrinsicInst(view, kIROp_TorchTensorGetView, 1, &first);
+                if (result == v)
+                    b.emitReturn();
+                else
+                    b.emitReturn(first);
+                b.setInsertInto(root);
+            }
+            if (mode == 3 || mode == 10 || mode == 11 || mode == 12)
+            {
+                auto other = b.createFunc();
+                b.addDecoration(other, kIROp_PublicDecoration);
+                b.addKeepAliveDecoration(other);
+                b.addDecoration(other, kIROp_HLSLExportDecoration);
+                b.addDecoration(
+                    other,
+                    kIROp_DllExportDecoration,
+                    b.getStringValue(toSlice("other")));
+                IRType* dimensions =
+                    mode == 3 ? static_cast<IRType*>(b.getVectorType(b.getUIntType(), 3)) : ty;
+                IRType* otherArgs[] = {ty, dimensions, dimensions};
+                other->setFullType(b.getFuncType(mode == 3 ? 3 : 1, otherArgs, v));
+                b.setInsertInto(other);
+                b.emitBlock();
+                IRInst* value = b.emitParam(ty);
+                if (mode == 3)
+                {
+                    auto block = b.emitParam(dimensions);
+                    auto grid = b.emitParam(dimensions);
+                    b.emitCallInst(v, fn, 1, &value);
+                    b.emitDispatchKernelInst(v, fn, block, grid, 1, &value);
+                }
+                b.emitReturn();
+            }
+            switch (mode)
+            {
+            case 0:
+            case 8:
+            case 9:
+                generatePyTorchCppBinding(m, &sink);
+                break;
+            case 1:
+                generateHostFunctionsForAutoBindCuda(m, &sink);
+                break;
+            case 2:
+                generateHostFunctionsForAutoBindCuda(m, &sink);
+                generatePyTorchCppBinding(m, &sink);
+                break;
+            case 3:
+                lowerBuiltinTypesForKernelEntryPoints(m, &sink);
+                break;
+            case 4:
+            case 7:
+                generateDerivativeWrappers(m, &sink);
+                break;
+            case 5:
+                handleAutoBindNames(m);
+                break;
+            case 6:
+                generateDerivativeWrappers(m, &sink);
+                generateHostFunctionsForAutoBindCuda(m, &sink);
+                handleAutoBindNames(m);
+                break;
+            case 10:
+                removeTorchKernels(m);
+                break;
+            case 11:
+                generateHostFunctionsForAutoBindCuda(m, &sink);
+                removeTorchAndCUDAEntryPoints(m);
+                break;
+            case 12:
+                generatePyTorchCppBinding(m, &sink);
+                break;
+            }
+            std::cout << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            showFunction(root, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -18815,6 +19050,8 @@ int main(int argc, char** argv)
         return exerciseGlobalUniforms();
     if (argc == 2 && std::strcmp(argv[1], "ir-varyings") == 0)
         return exerciseVaryings();
+    if (argc == 2 && std::strcmp(argv[1], "ir-torch-bindings") == 0)
+        return exerciseTorchBindings();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
