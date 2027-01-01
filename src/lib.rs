@@ -318,6 +318,9 @@ pub mod ir_simplify_cfg;
 #[path = "../source/slang/ir-passes/slang-ir-single-return.rs"]
 pub mod ir_single_return;
 
+#[path = "../source/slang/ir-passes/slang-ir-redundancy-removal.rs"]
+pub mod ir_redundancy_removal;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

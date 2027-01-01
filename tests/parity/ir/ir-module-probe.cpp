@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-redundancy-removal.h"
 #include "slang/ir-passes/slang-ir-single-return.h"
 #include "slang/ir-passes/slang-ir-simplify-cfg.h"
 #include "slang/ir-passes/slang-ir-legalize-matrix-types.h"
@@ -9315,6 +9316,243 @@ static int exerciseSingleReturn()
     return 0;
 }
 
+
+static int exerciseRedundancy()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 26; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto layout = b.getDefaultBufferLayoutType();
+        auto ptr = b.getPtrType(
+            i,
+            mode >= 24 ? AccessQualifier::ReadWrite : AccessQualifier::Immutable,
+            AddressSpace::Generic,
+            layout);
+        auto key = b.createStructKey();
+        auto inner = b.createStructType();
+        b.createStructField(inner, key, i);
+        auto outer = b.createStructType();
+        auto field = b.createStructKey();
+        b.createStructField(outer, field, inner);
+        auto row = b.getArrayType(i, two);
+        auto array = b.getArrayType(row, two);
+        auto inArray = b.getBorrowInParamType(
+            array,
+            mode == 15 ? AddressSpace::UserPointer : AddressSpace::Generic);
+        auto inRecord = b.getBorrowInParamType(outer, AddressSpace::Generic);
+        auto refArg =
+            b.getBorrowInParamType(i, mode == 19 ? AddressSpace::Uniform : AddressSpace::Generic);
+        auto helper = b.createFunc();
+        IRType* helperArg = refArg;
+        helper->setFullType(b.getFuncType(mode >= 24 ? 0 : 1, &helperArg, i));
+        if (mode == 24)
+            b.addDecoration(helper, kIROp_ReadNoneDecoration);
+        if (mode != 20 && mode < 24)
+        {
+            b.setInsertInto(helper);
+            b.emitBlock();
+            auto ref = b.emitParam(refArg);
+            b.emitReturn(b.emitLoad(ref));
+            b.setInsertInto(m->getModuleInst());
+        }
+        auto global =
+            b.createGlobalVar(i, mode == 10 ? AddressSpace::ThreadLocal : AddressSpace::Global);
+        IRType* args[] = {i, ptr, inArray, inRecord};
+        auto sig = b.getFuncType(4, args, i);
+        if (mode == 23)
+        {
+            auto generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            b.emitBlock();
+            auto arg = b.emitParam(i);
+            b.emitAdd(i, arg, one);
+            b.emitAdd(i, arg, one);
+        }
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        if (mode == 23)
+            b.emitReturn(f);
+        b.setInsertInto(f);
+        auto start = b.emitBlock();
+        auto x = b.emitParam(i);
+        auto src = b.emitParam(ptr);
+        auto arr = b.emitParam(inArray);
+        auto obj = b.emitParam(inRecord);
+        if (mode == 0 || mode == 23)
+        {
+            auto first = b.emitAdd(i, x, one);
+            auto second = b.emitAdd(i, x, one);
+            b.emitReturn(b.emitAdd(i, first, second));
+        }
+        else if (mode == 1)
+        {
+            b.emitAdd(i, x, one);
+            auto test = b.emitLess(x, two);
+            auto a = b.emitBlock();
+            auto c = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(start);
+            b.emitIfElse(test, a, c, end);
+            for (auto block : {a, c})
+            {
+                b.setInsertInto(block);
+                auto prev = b.emitAdd(i, x, one);
+                IRInst* value = b.emitMul(i, prev, two);
+                b.emitBranch(end, 1, &value);
+            }
+            b.setInsertInto(end);
+            b.emitReturn(b.emitParam(i));
+        }
+        else if (mode == 2 || mode == 3)
+        {
+            auto body = b.emitBlock();
+            auto latch = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(start);
+            b.emitLoop(body, end, body);
+            b.setInsertInto(body);
+            auto a = b.emitAdd(i, x, one);
+            auto c = b.emitAdd(i, x, one);
+            auto test = b.emitLess(a, c);
+            b.emitIfElse(test, latch, end, latch);
+            b.setInsertInto(latch);
+            b.emitMul(i, a, two);
+            b.emitBranch(body);
+            b.setInsertInto(end);
+            b.emitReturn(x);
+        }
+        else if (mode <= 9)
+        {
+            auto v = b.emitVar(i);
+            b.emitStore(v, x);
+            if (mode == 5)
+                b.emitStore(v, one);
+            if (mode == 6)
+                b.emitStore(v, b.emitLoad(v));
+            if (mode == 7)
+            {
+                auto next = b.emitBlock();
+                b.setInsertInto(start);
+                b.emitBranch(next);
+                b.setInsertInto(next);
+                b.emitStore(v, two);
+            }
+            if (mode == 8)
+                b.emitStore(global, b.emitLoad(v));
+            if (mode == 9)
+                b.emitReturn(x);
+            else
+                b.emitReturn(b.emitLoad(v));
+        }
+        else if (mode <= 11)
+        {
+            b.emitStore(global, x);
+            b.emitReturn(x);
+        }
+        else if (mode <= 13 || (mode >= 18 && mode <= 20))
+        {
+            auto v = b.emitVar(i);
+            if (mode == 13)
+                b.addDecoration(v, kIROp_DisableCopyEliminationDecoration);
+            b.emitStore(v, b.emitLoad(src));
+            if (mode >= 18)
+            {
+                IRInst* arg = v;
+                b.emitReturn(b.emitCallInst(i, helper, 1, &arg));
+            }
+            else
+            {
+                auto next = b.emitBlock();
+                b.setInsertInto(start);
+                b.emitBranch(next);
+                b.setInsertInto(next);
+                b.emitReturn(b.emitLoad(v));
+            }
+        }
+        else if (mode <= 15)
+        {
+            auto addr = b.emitElementAddress(arr, one);
+            auto loaded = b.emitLoad(addr);
+            b.emitReturn(b.emitElementExtract(loaded, zero));
+        }
+        else if (mode == 16)
+        {
+            auto addr = b.emitFieldAddress(obj, field);
+            auto loaded = b.emitLoad(addr);
+            b.emitReturn(b.emitFieldExtract(loaded, key));
+        }
+        else if (mode == 17)
+        {
+            auto v = b.emitVar(inner);
+            auto addr = b.emitFieldAddress(v, key);
+            b.emitStore(addr, x);
+            b.emitReturn(x);
+        }
+        else if (mode >= 24)
+        {
+            b.emitStore(src, x);
+            b.emitCallInst(i, helper, 0, nullptr);
+            b.emitReturn(b.emitLoad(src));
+        }
+        else
+        {
+            b.emitReturn(x);
+            b.addDecoration(
+                f,
+                kIROp_AvailableInDownstreamIRDecoration,
+                b.getIntValue((int)CodeGenTarget::DXIL));
+        }
+        Dictionary<IRInst*, bool> cache;
+        bool changed = false;
+        if (mode == 21 || mode == 22)
+            removeAvailableInDownstreamModuleDecorations(
+                m,
+                mode == 21 ? CodeGenTarget::HLSL : CodeGenTarget::SPIRV);
+        else if ((mode >= 4 && mode <= 11) || (mode >= 14 && mode <= 17) || mode >= 24)
+            changed = eliminateRedundantLoadStore(f, &cache);
+        else if (mode == 23 || mode == 1)
+            changed = removeRedundancy(m, false, &cache);
+        else
+            changed = removeRedundancyInFunc(f, mode == 3, &cache);
+        std::cout << mode << " " << int(changed) << " " << cache.getCount() << "\n";
+        showFunction(m->getModuleInst(), sources);
+    }
+    for (int s = 0; s < 8; s++)
+        for (int l = 0; l < 8; l++)
+        {
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            b.setInsertInto(m->getModuleInst());
+            auto i = b.getIntType();
+            auto val = b.getIntValue(42);
+            auto align = b.getIntValue(4);
+            auto f = b.createFunc();
+            f->setFullType(b.getFuncType(0, nullptr, i));
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto var = b.emitVar(i);
+            b.emitStore(var, val, align, b.getIntValue(s));
+            IRInst* scope = b.getIntValue(l);
+            auto attr = b.getAttr(kIROp_MemoryScopeAttr, 1, &scope);
+            IRInst* args[] = {var, attr};
+            auto load = b.emitIntrinsicInst(i, kIROp_Load, 2, args);
+            auto ret = b.emitReturn(load);
+            auto changed = eliminateRedundantLoadStore(f);
+            std::cout << int(changed) << int(ret->getOperand(0) == val) << "\n";
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -9401,6 +9639,8 @@ int main(int argc, char** argv)
         return exerciseSimplifyCfg(std::atoi(argv[2]));
     if (argc == 2 && std::strcmp(argv[1], "ir-single-return") == 0)
         return exerciseSingleReturn();
+    if (argc == 2 && std::strcmp(argv[1], "ir-redundancy") == 0)
+        return exerciseRedundancy();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

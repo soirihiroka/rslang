@@ -3022,6 +3022,15 @@ pub struct DeduplicateContext {
     buckets: Arc<Mutex<HashMap<u64, Vec<InstId>>>>,
 }
 
+// Each immediately dominated block gets its own copy of the parent's table.
+impl Clone for DeduplicateContext {
+    fn clone(&self) -> Self {
+        Self {
+            buckets: Arc::new(Mutex::new(self.buckets.lock().unwrap().clone())),
+        }
+    }
+}
+
 impl DeduplicateContext {
     fn hash(module: &IrModule, id: InstId) -> Result<u64, IrError> {
         let mut hasher = DefaultHasher::new();
@@ -3061,6 +3070,15 @@ impl DeduplicateContext {
         value: Option<InstId>,
         mut should_deduplicate: impl FnMut(&IrModule, InstId) -> Result<bool, IrError>,
     ) -> Result<Option<InstId>, IrError> {
+        self.deduplicate_with_module(builder, value, |module, id| should_deduplicate(module, id))
+    }
+
+    pub(crate) fn deduplicate_with_module(
+        &mut self,
+        builder: &mut IrBuilder<'_>,
+        value: Option<InstId>,
+        mut should_deduplicate: impl FnMut(&mut IrModule, InstId) -> Result<bool, IrError>,
+    ) -> Result<Option<InstId>, IrError> {
         let Some(root) = value else {
             return Ok(None);
         };
@@ -3077,10 +3095,10 @@ impl DeduplicateContext {
                 match step {
                     Step::Visit(id) => {
                         result = id;
-                        let module = builder.module();
-                        if !should_deduplicate(module, id)? {
+                        if !should_deduplicate(builder.module_mut(), id)? {
                             continue;
                         }
+                        let module = builder.module();
                         let hash = Self::hash(module, id)?;
                         if let Some(existing) = self.lookup(module, hash, id)? {
                             result = existing;

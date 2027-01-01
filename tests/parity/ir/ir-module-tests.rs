@@ -14762,3 +14762,295 @@ fn single_return_restores_preceding_cfg_merge_on_type_error() -> Result<(), crat
     assert_eq!(m.require(branch)?.operand(0), Some(last));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_redundancy() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder,
+        ir_redundancy_removal::{
+            eliminate_redundant_load_store, remove_available_in_downstream_module_decorations,
+            remove_redundancy, remove_redundancy_in_func,
+        },
+        ir_util::CalleeSideEffectCache,
+        type_system_shared::{AccessQualifier, AddressSpace},
+        type_text_util::compile_target as target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..26 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let layout = b.get_type(IrOp::DefaultBufferLayoutType, &[])?;
+        let ptr = b.get_pointer_type(
+            IrOp::PtrType,
+            i,
+            if mode >= 24 {
+                AccessQualifier::ReadWrite
+            } else {
+                AccessQualifier::Immutable
+            },
+            AddressSpace::Generic,
+            Some(layout),
+        )?;
+        let key = b.create_struct_key()?;
+        let inner = b.create_struct_type()?;
+        b.create_struct_field(Some(inner), key, i)?;
+        let outer = b.create_struct_type()?;
+        let field = b.create_struct_key()?;
+        b.create_struct_field(Some(outer), field, inner)?;
+        let row = b.get_array_type(i, Some(two), None)?;
+        let array = b.get_array_type(row, Some(two), None)?;
+        let in_array = b.get_borrow_in_param_type(
+            array,
+            if mode == 15 {
+                AddressSpace::UserPointer
+            } else {
+                AddressSpace::Generic
+            },
+            false,
+        )?;
+        let in_record = b.get_borrow_in_param_type(outer, AddressSpace::Generic, false)?;
+        let by_ref = b.get_borrow_in_param_type(
+            i,
+            if mode == 19 {
+                AddressSpace::Uniform
+            } else {
+                AddressSpace::Generic
+            },
+            false,
+        )?;
+        let helper = b.create_func()?;
+        let helper_args = [by_ref];
+        let helper_sig = b.get_func_type(i, if mode >= 24 { &[] } else { &helper_args }, None)?;
+        b.set_full_type(helper, helper_sig)?;
+        if mode == 24 {
+            b.add_decoration(helper, IrOp::ReadNoneDecoration, &[])?;
+        }
+        if mode != 20 && mode < 24 {
+            b.set_insert_location(InsertLocation::AtEnd(helper));
+            b.emit_block()?;
+            let p = b.emit_param(Some(by_ref))?;
+            let value = b.emit_load(p)?;
+            b.emit_return_value(Some(value))?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+        }
+        let global = b.create_global_var(
+            i,
+            Some(if mode == 10 {
+                AddressSpace::ThreadLocal
+            } else {
+                AddressSpace::Global
+            }),
+        )?;
+        let sig = b.get_func_type(i, &[i, ptr, in_array, in_record], None)?;
+        if mode == 23 {
+            let generic = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            b.emit_block()?;
+            let arg = b.emit_param(Some(i))?;
+            b.emit_add(i, arg, one)?;
+            b.emit_add(i, arg, one)?;
+        }
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        if mode == 23 {
+            b.emit_return_value(Some(f))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let start = b.emit_block()?;
+        let x = b.emit_param(Some(i))?;
+        let src = b.emit_param(Some(ptr))?;
+        let arr = b.emit_param(Some(in_array))?;
+        let obj = b.emit_param(Some(in_record))?;
+        let result = match mode {
+            0 | 23 => {
+                let first = b.emit_add(i, x, one)?;
+                let second = b.emit_add(i, x, one)?;
+                b.emit_add(i, first, second)?
+            }
+            1 => {
+                b.emit_add(i, x, one)?;
+                let test = b.emit_less(x, two)?;
+                let a = b.emit_block()?;
+                let c = b.emit_block()?;
+                let end = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(start));
+                b.emit_if_else(test, a, c, end)?;
+                for block in [a, c] {
+                    b.set_insert_location(InsertLocation::AtEnd(block));
+                    let prev = b.emit_add(i, x, one)?;
+                    let value = b.emit_mul(i, prev, two)?;
+                    b.emit_branch(end, &[Some(value)])?;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(end));
+                b.emit_param(Some(i))?
+            }
+            2 | 3 => {
+                let body = b.emit_block()?;
+                let latch = b.emit_block()?;
+                let end = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(start));
+                b.emit_loop(body, end, body, &[])?;
+                b.set_insert_location(InsertLocation::AtEnd(body));
+                let a = b.emit_add(i, x, one)?;
+                let c = b.emit_add(i, x, one)?;
+                let test = b.emit_less(a, c)?;
+                b.emit_if_else(test, latch, end, latch)?;
+                b.set_insert_location(InsertLocation::AtEnd(latch));
+                b.emit_mul(i, a, two)?;
+                b.emit_branch(body, &[])?;
+                b.set_insert_location(InsertLocation::AtEnd(end));
+                x
+            }
+            4..=9 => {
+                let v = b.emit_var(i, None)?;
+                b.emit_store(v, x)?;
+                match mode {
+                    5 => {
+                        b.emit_store(v, one)?;
+                    }
+                    6 | 8 => {
+                        let val = b.emit_load(v)?;
+                        b.emit_store(if mode == 6 { v } else { global }, val)?;
+                    }
+                    7 => {
+                        let next = b.emit_block()?;
+                        b.set_insert_location(InsertLocation::AtEnd(start));
+                        b.emit_branch(next, &[])?;
+                        b.set_insert_location(InsertLocation::AtEnd(next));
+                        b.emit_store(v, two)?;
+                    }
+                    _ => {}
+                }
+                if mode == 9 { x } else { b.emit_load(v)? }
+            }
+            10 | 11 => {
+                b.emit_store(global, x)?;
+                x
+            }
+            12 | 13 | 18..=20 => {
+                let v = b.emit_var(i, None)?;
+                if mode == 13 {
+                    b.add_decoration(v, IrOp::DisableCopyEliminationDecoration, &[])?;
+                }
+                let load = b.emit_load(src)?;
+                b.emit_store(v, load)?;
+                if mode >= 18 {
+                    b.emit_call(Some(i), helper, &[Some(v)])?
+                } else {
+                    let next = b.emit_block()?;
+                    b.set_insert_location(InsertLocation::AtEnd(start));
+                    b.emit_branch(next, &[])?;
+                    b.set_insert_location(InsertLocation::AtEnd(next));
+                    b.emit_load(v)?
+                }
+            }
+            14 | 15 => {
+                let addr = b.emit_element_address(arr, one)?;
+                let loaded = b.emit_load(addr)?;
+                b.emit_element_extract(loaded, zero)?
+            }
+            16 => {
+                let addr = b.emit_field_address(obj, field)?;
+                let loaded = b.emit_load(addr)?;
+                b.emit_field_extract(loaded, key)?
+            }
+            17 => {
+                let v = b.emit_var(inner, None)?;
+                let addr = b.emit_field_address(v, key)?;
+                b.emit_store(addr, x)?;
+                x
+            }
+            24 | 25 => {
+                b.emit_store(src, x)?;
+                b.emit_call(Some(i), helper, &[])?;
+                b.emit_load(src)?
+            }
+            _ => x,
+        };
+        b.emit_return_value(Some(result))?;
+        if matches!(mode, 21 | 22) {
+            let dxil = b.get_default_int_value(i64::from(target::DXIL))?;
+            b.add_decoration(f, IrOp::AvailableInDownstreamIRDecoration, &[Some(dxil)])?;
+        }
+        let mut cache = CalleeSideEffectCache::default();
+        let changed = match mode {
+            21 | 22 => {
+                remove_available_in_downstream_module_decorations(
+                    &mut m,
+                    if mode == 21 {
+                        target::HLSL
+                    } else {
+                        target::SPIRV
+                    },
+                )?;
+                false
+            }
+            4..=11 | 14..=17 | 24 | 25 => {
+                eliminate_redundant_load_store(&mut m, f, Some(&mut cache))?
+            }
+            1 | 23 => remove_redundancy(&mut m, false, Some(&mut cache))?,
+            _ => remove_redundancy_in_func(&mut m, f, mode == 3, Some(&mut cache))?,
+        };
+        if mode >= 24 {
+            assert_eq!(cache.get(&Some(helper)), Some(&(mode == 25)));
+        }
+        writeln!(output, "{mode} {} {}", u8::from(changed), cache.len()).unwrap();
+        show_function(&m, root, &sources, &mut output);
+    }
+
+    for s in 0..8 {
+        for l in 0..8 {
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let val = b.get_default_int_value(42)?;
+            let align = b.get_default_int_value(4)?;
+            let f = b.create_func()?;
+            let sig = b.get_func_type(i, &[], None)?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let var = b.emit_var(i, None)?;
+            let store_scope = b.get_default_int_value(s)?;
+            b.emit_store_with_memory_scope(var, val, Some(align), Some(store_scope))?;
+            let scope = b.get_default_int_value(l)?;
+            let attr = b.get_attr(IrOp::MemoryScopeAttr, &[Some(scope)])?;
+            let load = b.emit_load_with_attributes(Some(i), var, &[Some(attr)])?;
+            let ret = b.emit_return_value(Some(load))?;
+            let changed = eliminate_redundant_load_store(&mut m, f, None)?;
+            writeln!(
+                output,
+                "{}{}",
+                u8::from(changed),
+                u8::from(m.require(ret)?.operand(0) == Some(val))
+            )
+            .unwrap();
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-redundancy")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
