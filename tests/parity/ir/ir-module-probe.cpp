@@ -8,6 +8,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-append-consume-structured-buffer.h"
+#include "slang/ir-passes/slang-ir-lower-cpu-resource-types.h"
 #include "slang/ir-passes/slang-ir-lower-buffer-element-type.h"
 #include "slang/ir-passes/slang-ir-byte-address-legalize.h"
 #include "slang/ir-passes/slang-ir-legalize-resource-globals.h"
@@ -17349,6 +17351,282 @@ static int exerciseBufferElements()
     return 0;
 }
 
+static int exerciseCPUResources()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (auto format : {CodeGenTarget::CPPSource, CodeGenTarget::HostLLVMIR})
+        for (int mode = 0; mode < 32; mode++)
+        {
+            std::cout << "case " << int(format) << " " << mode << "\n" << std::flush;
+            TargetRequest request(linkage, format);
+            TargetProgram target(program, &request);
+            DiagnosticSink sink(&sources, nullptr);
+            CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+            CodeGenContext context(&shared);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType* u = b.getUIntType();
+            IRType* f = b.getFloatType();
+            IRType* v = b.getVoidType();
+            auto zero = b.getIntValue(0);
+            auto one = b.getIntValue(1);
+            IRType* element = mode == 18 || mode == 21 ? static_cast<IRType*>(b.getVectorType(f, 3))
+                              : mode == 22             ? b.getType(kIROp_BoolType)
+                                                       : f;
+            auto layout = b.getType(
+                mode == 18 || mode == 21 ? kIROp_Std140BufferLayoutType
+                                         : kIROp_DefaultBufferLayoutType);
+            IRInst* args[] = {element, layout};
+            bool raw = (mode >= 4 && mode < 8) || mode == 16 || mode == 17 ||
+                       (mode >= 19 && mode <= 21) || mode == 23 || mode == 24 || mode == 29 ||
+                       mode == 30;
+            bool unsized = mode == 2 || mode == 3 || mode == 6 || mode == 7 || mode == 20;
+            bool rw = mode == 1 || mode == 3 || mode == 5 || mode == 7 || mode == 15 ||
+                      mode == 16 || mode == 23 || mode == 24;
+            IRType* buffer = nullptr;
+            switch (mode)
+            {
+            case 8:
+            case 9:
+                buffer = b.getType(
+                    mode == 8 ? kIROp_ConstantBufferType : kIROp_ParameterBlockType,
+                    2,
+                    args);
+                break;
+            case 10:
+                buffer = b.getType(kIROp_SamplerStateType);
+                break;
+            case 11:
+                buffer = b.getType(kIROp_SamplerComparisonStateType);
+                break;
+            case 12:
+                buffer = b.getType(kIROp_RaytracingAccelerationStructureType);
+                break;
+            case 13:
+                buffer = b.getType(kIROp_RayQueryType, zero);
+                break;
+            case 14:
+                {
+                    IRInst* texture[] = {
+                        f,
+                        b.getType(kIROp_TextureShape2DType),
+                        zero,
+                        zero,
+                        zero,
+                        zero,
+                        zero,
+                        zero,
+                        zero};
+                    buffer = b.getType(kIROp_TextureType, 9, texture);
+                    break;
+                }
+            case 25:
+                buffer = b.getType(kIROp_HLSLRasterizerOrderedByteAddressBufferType);
+                break;
+            case 26:
+                buffer = b.getType(kIROp_HLSLAppendStructuredBufferType, 2, args);
+                break;
+            case 27:
+                buffer = b.getType(kIROp_HLSLConsumeStructuredBufferType, 2, args);
+                break;
+            default:
+                if (raw)
+                    buffer = b.getType(
+                        unsized ? (rw ? kIROp_HLSLUnsizedRWByteAddressBufferType
+                                      : kIROp_HLSLUnsizedByteAddressBufferType)
+                                : (rw ? kIROp_HLSLRWByteAddressBufferType
+                                      : kIROp_HLSLByteAddressBufferType));
+                else
+                    buffer = b.getType(
+                        unsized ? (rw ? kIROp_HLSLUnsizedRWStructuredBufferType
+                                      : kIROp_HLSLUnsizedStructuredBufferType)
+                                : (rw ? kIROp_HLSLRWStructuredBufferType
+                                      : kIROp_HLSLStructuredBufferType),
+                        2,
+                        args);
+            }
+            auto global = b.createGlobalParam(buffer);
+            auto func = b.createFunc();
+            func->setFullType(b.getFuncType(0, nullptr, v));
+            b.setInsertInto(func);
+            b.emitBlock();
+            IRInst* buf = global;
+            if (mode == 15 || mode == 16 || mode == 17)
+            {
+                auto dest = mode == 15 ? b.getType(kIROp_HLSLUnsizedRWStructuredBufferType, 2, args)
+                                       : b.getType(
+                                             rw ? kIROp_HLSLUnsizedRWByteAddressBufferType
+                                                : kIROp_HLSLUnsizedByteAddressBufferType);
+                buf = b.emitIntrinsicInst(dest, kIROp_SizedBufferToUnsizedBuffer, 1, &buf);
+            }
+            if (mode >= 19 && mode <= 21)
+            {
+                auto dest = b.getType(
+                    unsized ? kIROp_HLSLUnsizedStructuredBufferType
+                            : kIROp_HLSLStructuredBufferType,
+                    2,
+                    args);
+                buf = b.emitIntrinsicInst(dest, kIROp_GetEquivalentStructuredBuffer, 1, &buf);
+                raw = false;
+            }
+            if (mode < 8 || (mode >= 15 && mode <= 24) || mode >= 28)
+            {
+                if (raw)
+                {
+                    IRInst* ops[] = {buf, mode == 29 ? nullptr : one, zero};
+                    auto val = b.emitIntrinsicInst(
+                        mode == 30 ? nullptr : element,
+                        kIROp_ByteAddressBufferLoad,
+                        mode == 23 ? 2 : 3,
+                        ops);
+                    if (rw)
+                    {
+                        if (mode == 24)
+                        {
+                            IRInst* store[] = {buf, one, val};
+                            b.emitIntrinsicInst(v, kIROp_ByteAddressBufferStore, 3, store);
+                        }
+                        else
+                            b.emitByteAddressBufferStore(buf, one, zero, val);
+                    }
+                }
+                else
+                {
+                    IRInst* ops[] = {buf, mode == 28 ? nullptr : one};
+                    auto val = b.emitIntrinsicInst(
+                        element,
+                        rw ? kIROp_RWStructuredBufferLoad : kIROp_StructuredBufferLoad,
+                        2,
+                        ops);
+                    if (rw)
+                    {
+                        IRInst* store[] = {buf, zero, val};
+                        b.emitIntrinsicInst(v, kIROp_RWStructuredBufferStore, 3, store);
+                        b.emitRWStructuredBufferGetElementPtr(buf, one);
+                    }
+                    if (!unsized && mode != 15)
+                        b.emitIntrinsicInst(
+                            mode == 31 ? nullptr : b.getVectorType(u, 2),
+                            kIROp_StructuredBufferGetDimensions,
+                            1,
+                            &buf);
+                }
+            }
+            else if (mode == 8 || mode == 9)
+                b.emitLoad(buf);
+            b.emitReturn();
+            lowerCPUResourceTypes(m, &context);
+            showFunction(root, sources);
+        }
+    return 0;
+}
+
+static int exerciseAppendConsume()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (auto format : {CodeGenTarget::SPIRV, CodeGenTarget::Metal, CodeGenTarget::WGSL})
+        for (int append = 0; append < 2; append++)
+            for (int mode = 0; mode < 13; mode++)
+            {
+                std::cout << "case " << int(format) << " " << append << " " << mode << "\n"
+                          << std::flush;
+                TargetRequest request(linkage, format);
+                TargetProgram target(program, &request);
+                DiagnosticSink sink(&sources, nullptr);
+                auto m = IRModule::create(session);
+                IRBuilder b(m);
+                auto root = m->getModuleInst();
+                b.setInsertInto(root);
+                IRType* u = b.getUIntType();
+                IRType* f = b.getFloatType();
+                IRType* v = b.getVoidType();
+                IRType* element = f;
+                if (mode == 1 || mode == 4)
+                    element = b.getVectorType(f, 3);
+                if (mode == 2)
+                    element = b.getArrayType(u, b.getIntValue(2));
+                if (mode == 3)
+                {
+                    auto record = b.createStructType();
+                    b.addNameHintDecoration(record, toSlice("Payload"));
+                    b.createStructField(record, b.createStructKey(), f);
+                    b.createStructField(record, b.createStructKey(), u);
+                    element = record;
+                }
+                IRInst* args[] = {
+                    element,
+                    b.getType(
+                        mode == 4 ? kIROp_Std140BufferLayoutType : kIROp_DefaultBufferLayoutType)};
+                auto type = b.getType(
+                    append ? kIROp_HLSLAppendStructuredBufferType
+                           : kIROp_HLSLConsumeStructuredBufferType,
+                    mode == 5 ? 1 : 2,
+                    args);
+                auto global = b.createGlobalParam(type);
+                b.addNameHintDecoration(global, toSlice("buffer"));
+                if (mode >= 6 && mode <= 9)
+                {
+                    using Kind = LayoutResourceKind;
+                    auto plain = IRTypeLayout::Builder(&b).build();
+                    IRVarLayout::Builder var(&b, plain);
+                    auto binding = var.findOrAddResourceInfo(
+                        mode == 9 ? Kind::ShaderResource : Kind::UnorderedAccess);
+                    binding->offset = LayoutOffset(5);
+                    binding->space = 2;
+                    if (mode == 7)
+                    {
+                        auto slot = var.findOrAddResourceInfo(Kind::DescriptorTableSlot);
+                        slot->offset = LayoutOffset(11);
+                        slot->space = 7;
+                    }
+                    if (mode == 8)
+                    {
+                        var.setUserSemantic(String("TEXCOORD"), 3);
+                        var.setStage(Stage::Vertex);
+                    }
+                    b.addLayoutDecoration(global, var.build());
+                }
+                if (mode == 10)
+                    b.addLayoutDecoration(global, IRTypeLayout::Builder(&b).build());
+                IRInst* second = mode == 11 ? b.createGlobalParam(type) : nullptr;
+                auto func = b.createFunc();
+                func->setFullType(b.getFuncType(1, &element, v));
+                b.setInsertInto(func);
+                b.emitBlock();
+                IRInst* value = b.emitParam(element);
+                auto dim = b.getVectorType(u, 2);
+                for (IRInst* buffer : {static_cast<IRInst*>(global), second})
+                {
+                    if (!buffer || mode == 12)
+                        continue;
+                    IRInst* ops[] = {buffer, value};
+                    if (append)
+                        b.emitIntrinsicInst(v, kIROp_StructuredBufferAppend, 2, ops);
+                    else
+                        b.emitIntrinsicInst(element, kIROp_StructuredBufferConsume, 1, ops);
+                    b.emitIntrinsicInst(dim, kIROp_StructuredBufferGetDimensions, 1, ops);
+                    if (mode == 11)
+                        b.emitIntrinsicInst(dim, kIROp_StructuredBufferGetDimensions, 1, ops);
+                }
+                b.emitReturn();
+                lowerAppendConsumeStructuredBuffers(m, &target, &sink);
+                showFunction(root, sources);
+            }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -17511,6 +17789,10 @@ int main(int argc, char** argv)
         return exerciseByteAddress();
     if (argc == 2 && std::strcmp(argv[1], "ir-buffer-elements") == 0)
         return exerciseBufferElements();
+    if (argc == 2 && std::strcmp(argv[1], "ir-cpu-resources") == 0)
+        return exerciseCPUResources();
+    if (argc == 2 && std::strcmp(argv[1], "ir-append-consume") == 0)
+        return exerciseAppendConsume();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

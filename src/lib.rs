@@ -444,6 +444,12 @@ pub mod ir_byte_address_legalize;
 #[path = "../source/slang/ir-passes/slang-ir-lower-buffer-element-type.rs"]
 pub mod ir_lower_buffer_element_type;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-cpu-resource-types.rs"]
+pub mod ir_lower_cpu_resource_types;
+
+#[path = "../source/slang/ir-passes/slang-ir-lower-append-consume-structured-buffer.rs"]
+pub mod ir_lower_append_consume_structured_buffer;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 
