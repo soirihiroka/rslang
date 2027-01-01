@@ -22,7 +22,7 @@ The Unix process port also keeps pipe descriptors above the standard descriptors
 | IR diagnostics | HLSL barrier flags and groupshared parameter restrictions, nonliteral string hashes, recursion, invalid indexing, missing returns, optional values, shift overflow, push-constant conflicts, Metal parameter restrictions and mesh output reads. The specialization check marks existential arguments for later diagnostics. |
 | Targets and options | Capabilities, profiles, language versions, command-line arguments and help, compiler options, HLSL-to-Vulkan binding shifts, SPIR-V grammar, GLSL.std.450 lookup and SPIR-V snippet parsing |
 | Serialization | Binary types, string tables, serialized debug locations and IR modules, fossil codec, relative pointers, aligned blobs, repro validation, RIFF, ZIP, LZ4 and Deflate |
-| Compiler support | Name interning, pretty printing, Markdown extraction, artifact descriptions and representations, temporary files, output names, source embedding, COM blob and castable interfaces, built-in module caching, SHA-1 and persistent blob caches |
+| Compiler support | Language-server protocol records, name interning, pretty printing, Markdown extraction, artifact descriptions and representations, temporary files, output names, source embedding, COM blob and castable interfaces, built-in module caching, SHA-1 and persistent blob caches |
 | Test support | JSON-RPC messages and connections, test-server protocol records, render API aliases and availability, tool exit codes, prelude paths, subtest selection and exclusions |
 | Core | Runtime type information, reflected value construction and copying, free lists, memory arenas, intrusive lists, terminated string slices, character encoding, copy-on-write byte strings and builders, string utilities and slice indexing, streams, HTTP packet framing, Unix and Windows child processes and pipes, COM writers, performance profiling and COM snapshots, standard channels, per-thread compiler signals, hex dumps, primitive types, typed integer arithmetic, deterministic random sequences, integer sets, semantic versions, perfect hashing, bit encoding, relocatable storage, JSON, shared libraries, paths, URIs, file locking, directory collection and OS, relative, archive, cached and in-memory filesystems |
 
@@ -44,6 +44,8 @@ Use [generate-capability-tables.py](tools/generate-capability-tables.py) with th
 Use [generate-artifact-descriptors.py](tools/generate-artifact-descriptors.py) with the pinned checkout to regenerate public compile target IDs and the artifact kind, payload, and style hierarchies.
 
 Run [generate-ir-op-tables.lua](tools/generate-ir-op-tables.lua) from the pinned upstream checkout with Lua to regenerate the opcode metadata and stable-name tables in [slang-ir-insts-info.rs](source/slang/ir/slang-ir-insts-info.rs).
+
+Run `python3 tools/generate-language-server-protocol.py /path/to/slang` to regenerate the protocol tables in [slang-language-server-protocol.rs](source/compiler-core/slang-language-server-protocol.rs). The generator takes field types and initial values from the header and wire order, optional flags and reflected names from the C++ builders.
 
 Run [generate-rich-diagnostics.lua](tools/generate-rich-diagnostics.lua) with Lua from the pinned upstream checkout to regenerate the catalog block in [slang-rich-diagnostics.rs](source/slang/slang-rich-diagnostics.rs).
 
