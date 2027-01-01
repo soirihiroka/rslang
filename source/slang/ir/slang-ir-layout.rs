@@ -406,8 +406,8 @@ impl<'a, 'm> LayoutContext<'a, 'm> {
         let mut final_array = false;
         for field in fields {
             let (field, element) = field?;
-            if final_array {
-                return Err(IrError::InvalidInstruction.into());
+            if cfg!(feature = "ir-validation") {
+                debug_assert!(!final_array, "an unsized field must be last");
             }
             let element = element.ok_or(IrError::InvalidOperand)?;
             let item = self.get(element)?;

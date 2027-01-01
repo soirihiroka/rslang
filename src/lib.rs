@@ -459,6 +459,9 @@ pub mod ir_coverage_instrument;
 #[path = "../source/slang/ir-passes/slang-ir-collect-global-uniforms.rs"]
 pub mod ir_collect_global_uniforms;
 
+#[path = "../source/slang/ir-passes/slang-ir-translate-global-varying-var.rs"]
+pub mod ir_translate_global_varying_var;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-translate-global-varying-var.h"
 #include "slang/ir-passes/slang-ir-collect-global-uniforms.h"
 #include "slang/ir-passes/slang-ir-coverage-instrument.h"
 #include "slang/ir-passes/slang-ir-metadata.h"
@@ -18466,6 +18467,177 @@ static int exerciseGlobalUniforms()
     return 0;
 }
 
+static int exerciseVaryings()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file =
+        sources.createSourceFileWithString(PathInfo::makeFromString("varying.slang"), "main\n");
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    using Kind = LayoutResourceKind;
+    for (auto stage : {Stage::Vertex, Stage::Fragment, Stage::Compute})
+        for (int mode = 0; mode < 29; mode++)
+        {
+            if (mode >= 17 && stage != Stage::Compute)
+                continue;
+            std::cout << "case " << int(stage) << " " << mode << "\n" << std::flush;
+            DiagnosticSink sink(&sources, nullptr);
+            TargetRequest request(linkage, CodeGenTarget::SPIRV);
+            TargetProgram target(program, &request);
+            CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+            CodeGenContext context(&shared);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType *v = b.getVoidType(), *i = b.getIntType();
+            auto one = b.getIntValue(1);
+            auto two = b.getIntValue(2);
+            auto three = b.getIntValue(3);
+            auto layout = [&](Kind kind, UInt n, UInt offset)
+            {
+                IRTypeLayout::Builder ty(&b);
+                ty.addResourceUsage(kind, LayoutSize(n));
+                IRVarLayout::Builder var(&b, ty.build());
+                var.findOrAddResourceInfo(kind)->offset = LayoutOffset(offset);
+                return var.build();
+            };
+            auto global = [&](bool input, int index)
+            {
+                auto var = b.createGlobalVar(i);
+                if ((mode == 26 && input) || (mode == 27 && !input))
+                    var->setFullType(b.getAttributedType(var->getFullType(), 0, nullptr));
+                b.addDecoration(
+                    var,
+                    input ? kIROp_GlobalInputDecoration : kIROp_GlobalOutputDecoration);
+                b.addNameHintDecoration(var, input ? toSlice("inVar") : toSlice("outVar"));
+                if ((mode == 4 || mode == 5 || mode == 6 || mode == 13) && index == 0)
+                    b.addSemanticDecoration(
+                        var,
+                        input ? toSlice("SV_Position") : toSlice("SV_Depth"),
+                        mode == 5 ? 3 : -1);
+                if ((mode >= 6 && mode <= 10) || mode == 13 || mode == 16)
+                    b.addLayoutDecoration(
+                        var,
+                        layout(input ? Kind::VaryingInput : Kind::VaryingOutput, 1, 4 + index));
+                return var;
+            };
+            IRInst* a = global(true, 0);
+            IRInst* d = global(false, 0);
+            bool multiple = mode == 3 || mode == 4 || mode == 7 || mode == 10 || mode == 13;
+            IRInst* a2 = multiple ? global(true, 1) : nullptr;
+            IRInst* d2 = multiple ? global(false, 1) : nullptr;
+            bool read = (mode < 17 && mode != 0 && mode != 2) || mode == 26;
+            bool write = (mode < 17 && mode != 0 && mode != 1) || mode == 27;
+            bool existing = mode >= 8 && mode <= 10;
+            bool nonvoid = mode == 11 || mode == 12;
+            bool helperMode =
+                mode == 14 || mode == 15 || mode == 18 || mode == 19 || mode == 22 || mode == 28;
+            bool both = mode == 15 || mode == 19 || mode == 20 || mode == 22 || mode == 28;
+            IRInst* size = nullptr;
+            if ((mode >= 17 && mode < 26) || mode == 28)
+                size =
+                    b.emitIntrinsicInst(b.getVectorType(i, 3), kIROp_GetWorkGroupSize, 0, nullptr);
+            auto access = [&]()
+            {
+                IRInst* value = read ? b.emitLoad(i, a) : one;
+                if (a2)
+                    value = b.emitAdd(i, value, b.emitLoad(a2));
+                if (write && mode != 12)
+                    b.emitStore(d, value);
+                if (d2)
+                    b.emitStore(d2, value);
+                if (size && mode != 24)
+                    b.emitAdd(size->getFullType(), size, size);
+            };
+            IRFunc* helper = nullptr;
+            if (helperMode || mode == 23)
+            {
+                helper = b.createFunc();
+                helper->setFullType(b.getFuncType(0, nullptr, v));
+                b.setInsertInto(helper);
+                b.emitBlock();
+                access();
+                b.emitReturn();
+                b.setInsertInto(root);
+            }
+            for (int n = 0; n < (both ? 2 : 1); n++)
+            {
+                b.setInsertInto(root);
+                auto func = b.createFunc();
+                func->sourceLoc = loc;
+                func->setFullType(b.getFuncType(existing ? 1 : 0, &i, nonvoid ? i : v));
+                auto name = b.getStringValue(n == 0 ? toSlice("main") : toSlice("second"));
+                if (mode != 25)
+                    b.addDecoration(
+                        func,
+                        kIROp_EntryPointDecoration,
+                        b.getIntValue((IRIntegerValue)stage),
+                        name,
+                        name);
+                if (size && mode != 21 && (mode != 22 || n == 0))
+                    b.addNumThreadsDecoration(func, n == 0 ? one : three, two, one);
+                if (existing || mode == 16)
+                {
+                    IRStructTypeLayout::Builder fields(&b);
+                    if (existing)
+                    {
+                        auto key = b.createStructKey();
+                        fields.addField(
+                            key,
+                            layout(mode == 9 ? Kind::Uniform : Kind::VaryingInput, 3, 7));
+                    }
+                    auto record = fields.build();
+                    auto params = IRVarLayout::Builder(&b, record).build();
+                    if (mode == 10)
+                    {
+                        List<IRInst*> group;
+                        group.add(params);
+                        group.add(params);
+                        group.add(record);
+                        params = IRVarLayout::Builder(
+                                     &b,
+                                     b.getTypeLayout(kIROp_ParameterGroupTypeLayout, group))
+                                     .build();
+                    }
+                    b.addLayoutDecoration(func, b.getEntryPointLayout(params, nullptr));
+                }
+                b.setInsertInto(func);
+                b.emitBlock();
+                if (existing)
+                    b.emitParam(i);
+                if (helperMode)
+                    b.emitCallInst(v, helper, 0, nullptr);
+                else if (mode != 23)
+                    access();
+                if (mode == 28 && n == 0)
+                    access();
+                if (mode == 13)
+                {
+                    auto left = b.createBlock();
+                    auto right = b.createBlock();
+                    b.emitIfElse(b.getBoolValue(true), left, right, right);
+                    b.insertBlock(left);
+                    b.emitReturn();
+                    b.insertBlock(right);
+                }
+                if (nonvoid)
+                    b.emitReturn(one);
+                else
+                    b.emitReturn();
+            }
+            translateGlobalVaryingVar(m, &context);
+            std::cout << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            showFunction(root, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -18638,6 +18810,8 @@ int main(int argc, char** argv)
         return exerciseCoverage();
     if (argc == 2 && std::strcmp(argv[1], "ir-global-uniforms") == 0)
         return exerciseGlobalUniforms();
+    if (argc == 2 && std::strcmp(argv[1], "ir-varyings") == 0)
+        return exerciseVaryings();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

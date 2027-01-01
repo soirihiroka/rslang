@@ -26802,3 +26802,261 @@ fn native_and_rust_match_global_uniforms() -> Result<(), crate::ir::IrDiagnostic
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_varyings() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{
+            IrBuilder, IrError, LayoutOffset, LayoutResourceKind as Kind, LayoutSize,
+            TypeLayoutBuilder, TypeLayoutShape as Shape, VarLayoutBuilder,
+        },
+        ir_translate_global_varying_var::translate_global_varying_var,
+        profile::Stage,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"varying.slang".to_vec()),
+        b"main\n",
+    );
+    let loc = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let mut output = Vec::new();
+    for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
+        for mode in 0..29 {
+            if mode >= 17 && stage != Stage::Compute {
+                continue;
+            }
+            writeln!(output, "case {} {mode}", stage.raw()).unwrap();
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let v = b.get_type(IrOp::VoidType, &[])?;
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let one = b.get_default_int_value(1)?;
+            let two = b.get_default_int_value(2)?;
+            let three = b.get_default_int_value(3)?;
+            let layout = |b: &mut IrBuilder<'_>, kind, n, offset| {
+                let mut ty = TypeLayoutBuilder::new(Shape::Plain);
+                ty.add_resource_usage(kind, LayoutSize::from_raw(n))?;
+                let mut var = VarLayoutBuilder::new(ty.build(b)?);
+                var.find_or_add_resource_info(kind)?.offset = LayoutOffset::from_raw(offset);
+                var.build(b)
+            };
+            let mut global = |input: bool, index: usize| -> Result<_, IrError> {
+                let var = b.create_global_var(i, None)?;
+                if (mode == 26 && input) || (mode == 27 && !input) {
+                    let raw = b.module().require(var)?.full_type().unwrap();
+                    let attributed = b.get_attributed_type(raw, &[])?;
+                    b.set_full_type(var, attributed)?;
+                }
+                b.add_decoration(
+                    var,
+                    if input {
+                        IrOp::GlobalInputDecoration
+                    } else {
+                        IrOp::GlobalOutputDecoration
+                    },
+                    &[],
+                )?;
+                b.add_name_hint_decoration(var, if input { b"inVar" } else { b"outVar" })?;
+                if matches!(mode, 4 | 5 | 6 | 13) && index == 0 {
+                    let name =
+                        b.get_string_value(if input { b"SV_Position" } else { b"SV_Depth" })?;
+                    let slot = b.get_default_int_value(if mode == 5 { 3 } else { -1 })?;
+                    b.add_decoration(var, IrOp::SemanticDecoration, &[Some(name), Some(slot)])?;
+                }
+                if matches!(mode, 6..=10 | 13 | 16) {
+                    let var_layout = layout(
+                        &mut b,
+                        if input {
+                            Kind::VaryingInput
+                        } else {
+                            Kind::VaryingOutput
+                        },
+                        1,
+                        4 + index,
+                    )?;
+                    b.add_layout_decoration(var, Some(var_layout))?;
+                }
+                Ok(var)
+            };
+            let a = global(true, 0)?;
+            let d = global(false, 0)?;
+            let multiple = matches!(mode, 3 | 4 | 7 | 10 | 13);
+            let a2 = if multiple {
+                Some(global(true, 1)?)
+            } else {
+                None
+            };
+            let d2 = if multiple {
+                Some(global(false, 1)?)
+            } else {
+                None
+            };
+            let read = (mode < 17 && !matches!(mode, 0 | 2)) || mode == 26;
+            let write = (mode < 17 && !matches!(mode, 0 | 1)) || mode == 27;
+            let existing = (8..=10).contains(&mode);
+            let nonvoid = matches!(mode, 11 | 12);
+            let helper_mode = matches!(mode, 14 | 15 | 18 | 19 | 22 | 28);
+            let both = matches!(mode, 15 | 19 | 20 | 22 | 28);
+            let size = if (17..26).contains(&mode) || mode == 28 {
+                let ty = b.get_vector_type(i, 3)?;
+                Some((b.emit_inst(IrOp::GetWorkGroupSize, Some(ty), &[])?, ty))
+            } else {
+                None
+            };
+            let access = |b: &mut IrBuilder<'_>| -> Result<(), IrError> {
+                let mut value = if read {
+                    b.emit_load_as(Some(i), a)?
+                } else {
+                    one
+                };
+                if let Some(a2) = a2 {
+                    let val = b.emit_load(a2)?;
+                    value = b.emit_add(i, value, val)?;
+                }
+                if write && mode != 12 {
+                    b.emit_store(d, value)?;
+                }
+                if let Some(d2) = d2 {
+                    b.emit_store(d2, value)?;
+                }
+                if let Some((size, ty)) = size
+                    && mode != 24
+                {
+                    b.emit_add(ty, size, size)?;
+                }
+                Ok(())
+            };
+            let helper = if helper_mode || mode == 23 {
+                let func = b.create_func()?;
+                let sig = b.get_func_type(v, &[], None)?;
+                b.set_full_type(func, sig)?;
+                b.set_insert_location(InsertLocation::AtEnd(func));
+                b.emit_block()?;
+                access(&mut b)?;
+                b.emit_return()?;
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                Some(func)
+            } else {
+                None
+            };
+            for n in 0..if both { 2 } else { 1 } {
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let func = b.create_func()?;
+                b.set_inst_source_loc(func, loc)?;
+                let sig = b.get_func_type(
+                    if nonvoid { i } else { v },
+                    &[i][..usize::from(existing)],
+                    None,
+                )?;
+                b.set_full_type(func, sig)?;
+                let name = b.get_string_value(if n == 0 { b"main" } else { b"second" })?;
+                if mode != 25 {
+                    let value = b.get_default_int_value(i64::from(stage.raw()))?;
+                    b.add_decoration(
+                        func,
+                        IrOp::EntryPointDecoration,
+                        &[value, name, name].map(Some),
+                    )?;
+                }
+                if size.is_some() && mode != 21 && (mode != 22 || n == 0) {
+                    b.add_decoration(
+                        func,
+                        IrOp::NumThreadsDecoration,
+                        &[if n == 0 { one } else { three }, two, one].map(Some),
+                    )?;
+                }
+                if existing || mode == 16 {
+                    let mut fields = Vec::new();
+                    if existing {
+                        let key = b.create_struct_key()?;
+                        let field = layout(
+                            &mut b,
+                            if mode == 9 {
+                                Kind::Uniform
+                            } else {
+                                Kind::VaryingInput
+                            },
+                            3,
+                            7,
+                        )?;
+                        fields.push((key, field));
+                    }
+                    let record = TypeLayoutBuilder::new(Shape::Struct(fields)).build(&mut b)?;
+                    let mut params = VarLayoutBuilder::new(record).build(&mut b)?;
+                    if mode == 10 {
+                        let group = b.get_type_layout(
+                            IrOp::ParameterGroupTypeLayout,
+                            &[params, params, record].map(Some),
+                        )?;
+                        params = VarLayoutBuilder::new(group).build(&mut b)?;
+                    }
+                    let entry = b.get_entry_point_layout(Some(params), None)?;
+                    b.add_layout_decoration(func, Some(entry))?;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(func));
+                b.emit_block()?;
+                if existing {
+                    b.emit_param(Some(i))?;
+                }
+                if helper_mode {
+                    b.emit_call(Some(v), helper.unwrap(), &[])?;
+                } else if mode != 23 {
+                    access(&mut b)?;
+                }
+                if mode == 28 && n == 0 {
+                    access(&mut b)?;
+                }
+                if mode == 13 {
+                    let left = b.create_block()?;
+                    let right = b.create_block()?;
+                    let truth = b.get_bool_value(true)?;
+                    b.emit_if_else(truth, left, right, right)?;
+                    b.insert_block(left)?;
+                    b.emit_return()?;
+                    b.insert_block(right)?;
+                }
+                if nonvoid {
+                    b.emit_return_value(Some(one))?;
+                } else {
+                    b.emit_return()?;
+                }
+            }
+            translate_global_varying_var(&mut m, &mut sink)
+                .unwrap_or_else(|err| panic!("stage {stage:?} mode {mode} {err:?}"));
+            writeln!(output, "{}", sink.error_count()).unwrap();
+            output.extend_from_slice(sink.output());
+            show_function(&m, root, &sources, &mut output);
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-varyings")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}
