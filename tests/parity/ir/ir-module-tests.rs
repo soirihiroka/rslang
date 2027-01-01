@@ -13583,3 +13583,128 @@ fn native_and_rust_match_loop_inversion() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_tuple_lowering() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_lower_tuple_types::lower_tuples,
+    };
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..5 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        if mode == 4 {
+            let raw = b.get_type(IrOp::TupleType, &[None])?;
+            let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+            let f = b.create_func()?;
+            let sig = b.get_func_type(v, &[raw], None)?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.emit_param(Some(raw))?;
+            b.emit_get_tuple_element(Some(i), p, zero)?;
+            let var = b.emit_var(raw, None)?;
+            b.emit_element_address_as(ptr, var, zero)?;
+            let space = crate::type_system_shared::AddressSpace::StorageBuffer;
+            let scoped = b.emit_var(raw, Some(space))?;
+            b.emit_element_address_as(ptr, scoped, zero)?;
+            b.emit_return()?;
+        } else if mode == 0 {
+            let pair = b.get_tuple_type(&[i, i])?;
+            let text = b.get_string_value(b"Context")?;
+            let name = b.get_type(IrOp::TupleNameType, &[Some(text)])?;
+            b.add_decoration(name, IrOp::AutodiffParameterContextTypeDecoration, &[])?;
+            let nested = b.get_tuple_type(&[i, pair, name])?;
+            let array = b.get_type(IrOp::ArrayType, &[Some(nested), Some(two)])?;
+            let record = b.create_struct_type()?;
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(record), key, array)?;
+            let indexed = b.emit_inst(IrOp::IndexedFieldKey, Some(v), &[Some(pair), Some(one)])?;
+            let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+            let f = b.create_func()?;
+            let sig = b.get_func_type(pair, &[pair, record], None)?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.emit_param(Some(pair))?;
+            let r = b.emit_param(Some(record))?;
+            let args = [Some(one), Some(zero)];
+            let made = b.emit_make_tuple(Some(pair), &args)?;
+            let context = b.emit_make_tuple(Some(nested), &[Some(zero), Some(made)])?;
+            b.emit_get_tuple_element(Some(pair), context, one)?;
+            b.emit_field_extract_as(i, p, indexed)?;
+            b.emit_update_element_chain(r, &[key, zero, one, zero].map(Some), two)?;
+            b.emit_update_element_chain(p, &[Some(one)], two)?;
+            let var = b.emit_var(pair, None)?;
+            b.emit_store(var, made)?;
+            let addr = b.emit_element_address_as(ptr, var, zero)?;
+            b.emit_store(addr, one)?;
+            let sw = b.emit_swizzle(pair, p, &args)?;
+            let scalar = b.emit_swizzle(i, sw, &args[..1])?;
+            let updated = b.emit_swizzle_set(Some(pair), p, scalar, &args[..1])?;
+            let both = b.emit_swizzle_set(Some(pair), updated, sw, &args)?;
+            b.emit_swizzled_store(var, scalar, &args[..1])?;
+            b.emit_swizzled_store(var, both, &args)?;
+            b.emit_return_value(Some(both))?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let generic = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            b.emit_block()?;
+            let made = b.emit_make_tuple(Some(pair), &args)?;
+            b.emit_return_value(Some(made))?;
+        } else {
+            let kind = b.get_type(IrOp::TypeKind, &[])?;
+            let witness = b.get_type(IrOp::WitnessTableType, &[Some(v)])?;
+            let n = if mode == 3 { 1 } else { 3 };
+            let pack = b.get_type(IrOp::TypePack, &[Some(i); 3][..n])?;
+            let result = b.get_tuple_type(&[i; 3][..n - 1])?;
+            let op = if mode == 1 {
+                IrOp::TrimFirstOfPack
+            } else {
+                IrOp::TrimLastOfPack
+            };
+            let trim = |b: &mut IrBuilder<'_>, ty, base| -> Result<InstId, IrError> {
+                let w = b.emit_inst(IrOp::NonEmptyPackWitness, Some(witness), &[Some(base)])?;
+                b.emit_inst(op, Some(ty), &[Some(base), Some(w)])
+            };
+            trim(&mut b, kind, pack)?;
+            let f = b.create_func()?;
+            let sig = b.get_func_type(result, &[pack], None)?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.emit_param(Some(pack))?;
+            let made = b.emit_make_value_pack(Some(pack), &[zero, one, two].map(Some)[..n])?;
+            trim(&mut b, result, made)?;
+            let ret = trim(&mut b, result, p)?;
+            b.emit_return_value(Some(ret))?;
+        }
+        lower_tuples(&mut m, None)?;
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-tuples")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

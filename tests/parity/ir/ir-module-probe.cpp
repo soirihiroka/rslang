@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-tuple-types.h"
 #include "slang/ir-passes/slang-ir-loop-inversion.h"
 #include "slang/ir-passes/slang-ir-resource-selection-diagnostics.h"
 #include <spirv/unified1/spirv.h>
@@ -8446,6 +8447,115 @@ static int exerciseLoopInversion()
     return 0;
 }
 
+static int exerciseTuples()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 5; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto v = b.getVoidType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        if (mode == 4)
+        {
+            IRInst* slot = nullptr;
+            auto raw = b.getType(kIROp_TupleType, 1, &slot);
+            auto ptr = b.getPtrType(i);
+            auto f = b.createFunc();
+            f->setFullType(b.getFuncType(1, &raw, v));
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto p = b.emitParam(raw);
+            b.emitGetTupleElement(i, p, zero);
+            b.emitElementAddress(ptr, b.emitVar(raw), zero);
+            b.emitElementAddress(ptr, b.emitVar(raw, AddressSpace::StorageBuffer), zero);
+            b.emitReturn();
+        }
+        else if (mode == 0)
+        {
+            auto pair = b.getTupleType(i, i);
+            auto name = b.getType(kIROp_TupleNameType, b.getStringValue(toSlice("Context")));
+            b.addDecoration(name, kIROp_AutodiffParameterContextTypeDecoration);
+            auto nested = b.getTupleType(i, pair, name);
+            IRInst* dims[] = {nested, two};
+            auto array = b.getType(kIROp_ArrayType, 2, dims);
+            auto record = b.createStructType();
+            auto key = b.createStructKey();
+            b.createStructField(record, key, array);
+            auto indexed = b.getIndexedFieldKey(pair, 1);
+            auto ptr = b.getPtrType(i);
+            auto f = b.createFunc();
+            IRType* params[] = {pair, record};
+            f->setFullType(b.getFuncType(2, params, pair));
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto p = b.emitParam(pair);
+            auto r = b.emitParam(record);
+            IRInst* args[] = {one, zero};
+            auto made = b.emitMakeTuple(pair, 2, args);
+            IRInst* members[] = {zero, made};
+            auto context = b.emitMakeTuple(nested, 2, members);
+            b.emitGetTupleElement(pair, context, one);
+            b.emitFieldExtract(i, p, indexed);
+            IRInst* path[] = {key, zero, one, zero};
+            b.emitUpdateElement(r, ArrayView<IRInst*>(path, 4), two);
+            b.emitUpdateElement(p, one, two);
+            auto var = b.emitVar(pair);
+            b.emitStore(var, made);
+            auto addr = b.emitElementAddress(ptr, var, zero);
+            b.emitStore(addr, one);
+            auto sw = b.emitSwizzle(pair, p, 2, args);
+            auto scalar = b.emitSwizzle(i, sw, 1, args);
+            auto updated = b.emitSwizzleSet(pair, p, scalar, 1, args);
+            auto both = b.emitSwizzleSet(pair, updated, sw, 2, args);
+            b.emitSwizzledStore(var, scalar, 1, args);
+            b.emitSwizzledStore(var, both, 2, args);
+            b.emitReturn(both);
+            b.setInsertInto(m->getModuleInst());
+            auto generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            b.emitBlock();
+            b.emitReturn(b.emitMakeTuple(pair, 2, args));
+        }
+        else
+        {
+            auto kind = b.getTypeKind();
+            auto witness = b.getType(kIROp_WitnessTableType, v);
+            IRInst* members[] = {i, i, i};
+            int n = mode == 3 ? 1 : 3;
+            auto pack = b.getType(kIROp_TypePack, n, members);
+            auto result = b.getType(kIROp_TupleType, n - 1, members);
+            auto op = mode == 1 ? kIROp_TrimFirstOfPack : kIROp_TrimLastOfPack;
+            auto trim = [&](IRType* ty, IRInst* base)
+            {
+                auto w = b.emitIntrinsicInst(witness, kIROp_NonEmptyPackWitness, 1, &base);
+                IRInst* args[] = {base, w};
+                return b.emitIntrinsicInst(ty, op, 2, args);
+            };
+            trim(kind, pack);
+            auto f = b.createFunc();
+            f->setFullType(b.getFuncType(1, &pack, result));
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto p = b.emitParam(pack);
+            IRInst* values[] = {zero, one, two};
+            auto made = b.emitMakeValuePack(pack, n, values);
+            trim(result, made);
+            b.emitReturn(trim(result, p));
+        }
+        lowerTuples(m, nullptr);
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -8518,6 +8628,8 @@ int main(int argc, char** argv)
         return exerciseSelectionWarnings();
     if (argc == 2 && std::strcmp(argv[1], "ir-invert-loops") == 0)
         return exerciseLoopInversion();
+    if (argc == 2 && std::strcmp(argv[1], "ir-tuples") == 0)
+        return exerciseTuples();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

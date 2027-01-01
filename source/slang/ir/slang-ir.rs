@@ -6648,11 +6648,7 @@ impl IrBuilder<'_> {
             let result_space = self.module.pointer_type_address_and_layout(result_inst)?.0;
             if base_space != result_space {
                 let (access, address, layout) = self.module.pointer_type_qualifiers(base_ptr)?;
-                let pointee = result_inst
-                    .operands()
-                    .next()
-                    .flatten()
-                    .ok_or(IrError::InvalidOperand)?;
+                let pointee = result_inst.checked_operand(0)?;
                 return self.get_pointer_type_raw(result_inst.op, pointee, access, address, layout);
             }
         }
