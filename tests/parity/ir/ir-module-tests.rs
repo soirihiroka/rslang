@@ -20269,3 +20269,334 @@ fn native_and_rust_match_cuda_immutable_loads() -> Result<(), crate::ir::IrError
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_structured_regions() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_restructure::*,
+    };
+    use std::io::Write as _;
+    struct Printer<'a> {
+        m: &'a IrModule,
+        tree: &'a RegionTree,
+        seen: Vec<RegionId>,
+        blocks: &'a [InstId],
+        out: &'a mut Vec<u8>,
+        flag: InstId,
+        one: InstId,
+    }
+    impl Printer<'_> {
+        fn number(&self, id: Option<RegionId>) -> i32 {
+            id.map_or(-1, |id| {
+                self.seen
+                    .iter()
+                    .position(|&r| r == id)
+                    .map_or(-2, |p| p as i32)
+            })
+        }
+        fn visit(&mut self, id: Option<RegionId>) -> Result<(), IrError> {
+            let Some(id) = id else {
+                self.out.extend_from_slice(b"-\n");
+                return Ok(());
+            };
+            let r = self.tree.region(id);
+            self.seen.push(id);
+            let parent = self.number(r.parent);
+            write!(self.out, "{} {parent} ", r.flavor() as i32).unwrap();
+            for &other in &self.seen {
+                self.out
+                    .push(b'0' + u8::from(self.tree.is_descendent_of(id, other)));
+            }
+            self.out.push(b' ');
+            for &block in self.blocks {
+                self.out
+                    .push(b'0' + u8::from(self.tree.is_descendent_of_block(id, block)));
+            }
+            self.out.push(b' ');
+            match &r.kind {
+                RegionKind::Simple {
+                    block,
+                    next_for_same_block,
+                } => {
+                    let n = self.blocks.iter().position(|v| v == block).unwrap();
+                    let next = self.number(*next_for_same_block);
+                    writeln!(self.out, "{n} {next}").unwrap();
+                }
+                RegionKind::If {
+                    then_region,
+                    else_region,
+                    ..
+                } => {
+                    writeln!(
+                        self.out,
+                        "{}",
+                        u8::from(r.condition(self.m)? == Some(self.flag))
+                    )
+                    .unwrap();
+                    self.visit(*then_region)?;
+                    self.visit(*else_region)?;
+                }
+                RegionKind::Loop { body, .. } => {
+                    self.out.extend_from_slice(b"loop\n");
+                    self.visit(*body)?;
+                }
+                RegionKind::Break { outer } | RegionKind::Continue { outer } => {
+                    let n = self.number(Some(*outer));
+                    writeln!(self.out, "{n}").unwrap();
+                    return Ok(());
+                }
+                RegionKind::Switch {
+                    cases,
+                    default_case,
+                    ..
+                } => {
+                    writeln!(
+                        self.out,
+                        "{} {}",
+                        u8::from(r.condition(self.m)? == Some(self.one)),
+                        cases.len()
+                    )
+                    .unwrap();
+                    for (j, arm) in cases.iter().enumerate() {
+                        self.out.push(b'0' + u8::from(*default_case == Some(j)));
+                        for &v in &arm.values {
+                            write!(
+                                self.out,
+                                " {}",
+                                match v {
+                                    Some(id) => self.m.int_value(id)?,
+                                    None => -1,
+                                }
+                            )
+                            .unwrap();
+                        }
+                        self.out.push(b'\n');
+                        self.visit(arm.body)?;
+                    }
+                }
+            }
+            self.visit(r.next)
+        }
+    }
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"region.slang".to_vec()),
+        b"switch\nbreak\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |offset| view.read().unwrap().range().loc_at(offset).unwrap();
+    let mut output = Vec::new();
+    for mode in 0..34 {
+        for preserve in 0..=1 {
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let zero = b.get_default_int_value(0)?;
+            let one = b.get_default_int_value(1)?;
+            let two = b.get_default_int_value(2)?;
+            let flag = b.get_bool_value(true)?;
+            let f = b.create_func()?;
+            let sig = b.get_func_type(i, &[], None)?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            let mut blocks = Vec::new();
+            if mode != 0 {
+                for _ in 0..8 {
+                    blocks.push(b.emit_block()?);
+                }
+                let [entry, a, c, d, inner, tail, merge, end]: [InstId; 8] =
+                    blocks.as_slice().try_into().unwrap();
+                b.set_inst_source_loc(end, loc(7))?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                match mode {
+                    32 | 33 => {
+                        let args = [
+                            Some(one),
+                            Some(end),
+                            Some(end),
+                            if mode == 32 { Some(zero) } else { None },
+                            Some(a),
+                            Some(two),
+                        ];
+                        b.emit_inst(IrOp::Switch, None, &args[..if mode == 32 { 6 } else { 5 }])?;
+                    }
+                    27 => {
+                        b.emit_inst(IrOp::UnconditionalBranch, None, &[None])?;
+                    }
+                    28 | 29 => {
+                        b.emit_inst(
+                            IrOp::IfElse,
+                            None,
+                            &[
+                                Some(flag),
+                                Some(a),
+                                if mode == 28 { Some(c) } else { None },
+                                None,
+                            ],
+                        )?;
+                    }
+                    30 => {
+                        b.emit_inst(IrOp::Loop, None, &[Some(a), None, Some(a)])?;
+                    }
+                    31 => {
+                        b.emit_inst(IrOp::Switch, None, &[Some(one), None, None])?;
+                    }
+                    1 => {
+                        b.emit_return_value(Some(one))?;
+                    }
+                    2 => {
+                        b.emit_unreachable()?;
+                    }
+                    3 => {
+                        b.emit_missing_return()?;
+                    }
+                    4 => {
+                        b.emit_generic_asm(b"asm")?;
+                    }
+                    5 => {
+                        b.emit_branch(end, &[])?;
+                    }
+                    6 | 7 => {
+                        b.emit_if_else(flag, a, if mode == 6 { c } else { end }, end)?;
+                        b.set_insert_location(InsertLocation::AtEnd(a));
+                        b.emit_branch(end, &[])?;
+                        b.set_insert_location(InsertLocation::AtEnd(c));
+                        b.emit_return_value(Some(zero))?;
+                    }
+                    8 => {
+                        b.emit_branch(entry, &[])?;
+                    }
+                    9..=13 => {
+                        b.emit_loop(a, end, tail, &[])?;
+                        b.set_insert_location(InsertLocation::AtEnd(a));
+                        match mode {
+                            9 => b.emit_branch(a, &[])?,
+                            10 => b.emit_if_else(flag, c, end, c)?,
+                            _ => b.emit_loop(c, merge, c, &[])?,
+                        };
+                        b.set_insert_location(InsertLocation::AtEnd(c));
+                        if mode == 10 {
+                            b.emit_branch(tail, &[])?;
+                        } else {
+                            b.emit_if_else(flag, d, merge, d)?;
+                        }
+                        b.set_insert_location(InsertLocation::AtEnd(d));
+                        b.emit_branch(
+                            match mode {
+                                11 => c,
+                                12 => end,
+                                _ => a,
+                            },
+                            &[],
+                        )?;
+                        b.set_insert_location(InsertLocation::AtEnd(merge));
+                        b.emit_branch(tail, &[])?;
+                        b.set_insert_location(InsertLocation::AtEnd(tail));
+                        b.emit_branch(a, &[])?;
+                    }
+                    _ => {
+                        let cases = [two, d, zero, a, one, a].map(Some);
+                        let default = match mode {
+                            14 => end,
+                            15 => a,
+                            _ => c,
+                        };
+                        let sw = b.emit_switch(
+                            one,
+                            end,
+                            default,
+                            if mode == 16 { &[] } else { &cases },
+                        )?;
+                        b.set_inst_source_loc(sw, loc(0))?;
+                        b.set_insert_location(InsertLocation::AtEnd(a));
+                        match mode {
+                            20 | 25 => {
+                                b.emit_if_else(flag, inner, end, inner)?;
+                            }
+                            21 => {
+                                b.emit_loop(inner, c, inner, &[])?;
+                            }
+                            22 | 26 => {
+                                let nested =
+                                    b.emit_switch(one, c, c, &[Some(zero), Some(inner)])?;
+                                b.set_inst_source_loc(nested, loc(0))?;
+                            }
+                            23 => {
+                                b.emit_return_value(Some(one))?;
+                            }
+                            _ => {
+                                b.emit_branch(
+                                    match mode {
+                                        17 => end,
+                                        18 => d,
+                                        _ => c,
+                                    },
+                                    &[],
+                                )?;
+                            }
+                        }
+                        b.set_insert_location(InsertLocation::AtEnd(inner));
+                        b.emit_branch(if mode == 25 { tail } else { c }, &[])?;
+                        b.set_insert_location(InsertLocation::AtEnd(tail));
+                        b.emit_branch(c, &[])?;
+                        b.set_insert_location(InsertLocation::AtEnd(c));
+                        b.emit_branch(if matches!(mode, 19 | 24 | 26) { d } else { end }, &[])?;
+                        b.set_insert_location(InsertLocation::AtEnd(d));
+                        b.emit_branch(end, &[])?;
+                    }
+                }
+                for &block in &blocks {
+                    if b.module().block_terminator(block)?.is_none() {
+                        b.set_insert_location(InsertLocation::AtEnd(block));
+                        b.emit_return_value(Some(one))?;
+                    }
+                }
+            }
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let tree = generate_region_tree_for_func(
+                &m,
+                f,
+                if mode == 24 { None } else { Some(&mut sink) },
+                preserve == 1,
+            )?;
+            writeln!(output, "case {mode} {preserve} {}", sink.error_count()).unwrap();
+            output.extend_from_slice(sink.output());
+            let mut printer = Printer {
+                m: &m,
+                tree: &tree,
+                seen: Vec::new(),
+                blocks: &blocks,
+                out: &mut output,
+                flag,
+                one,
+            };
+            printer.visit(tree.root)?;
+            for block in &blocks {
+                let n = printer.number(tree.map_block_to_region.get(block).copied());
+                write!(printer.out, "{n} ").unwrap();
+            }
+            output.push(b'\n');
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-region-tree")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

@@ -393,6 +393,9 @@ pub mod ir_simplify_for_emit;
 #[path = "../source/slang/ir-passes/slang-ir-cuda-immutable-load.rs"]
 pub mod ir_cuda_immutable_load;
 
+#[path = "../source/slang/ir-passes/slang-ir-restructure.rs"]
+pub mod ir_restructure;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

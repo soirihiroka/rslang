@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-restructure.h"
 #include "slang/ir-passes/slang-ir-cuda-immutable-load.h"
 #include "slang/ir-passes/slang-ir-simplify-for-emit.h"
 #include "slang/ir-passes/slang-ir-float-non-uniform-resource-index.h"
@@ -13552,6 +13553,236 @@ static int exerciseCudaLoads()
     return 0;
 }
 
+static int exerciseRegionTree()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("region.slang"),
+        String("switch\nbreak\n"));
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    for (int mode = 0; mode < 34; mode++)
+        for (int preserve = 0; preserve < 2; preserve++)
+        {
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            b.setInsertInto(m->getModuleInst());
+            auto i = b.getIntType();
+            auto zero = b.getIntValue(0);
+            auto one = b.getIntValue(1);
+            auto two = b.getIntValue(2);
+            auto flag = b.getBoolValue(true);
+            auto f = b.createFunc();
+            f->setFullType(b.getFuncType(0, nullptr, i));
+            b.setInsertInto(f);
+            std::vector<IRBlock*> blocks;
+            if (mode != 0)
+            {
+                for (int n = 0; n < 8; n++)
+                    blocks.push_back(b.emitBlock());
+                auto entry = blocks[0];
+                auto a = blocks[1];
+                auto c = blocks[2];
+                auto d = blocks[3];
+                auto inner = blocks[4];
+                auto tail = blocks[5];
+                auto merge = blocks[6];
+                auto end = blocks[7];
+                end->sourceLoc = loc + 7;
+                b.setInsertInto(entry);
+                if (mode == 32 || mode == 33)
+                {
+                    IRInst* args[] = {one, end, end, mode == 32 ? zero : nullptr, a, two};
+                    b.emitIntrinsicInst(nullptr, kIROp_Switch, mode == 32 ? 6 : 5, args);
+                }
+                else if (mode == 27)
+                {
+                    IRInst* arg = nullptr;
+                    b.emitIntrinsicInst(nullptr, kIROp_UnconditionalBranch, 1, &arg);
+                }
+                else if (mode == 28 || mode == 29)
+                {
+                    IRInst* args[] = {flag, a, mode == 28 ? c : nullptr, nullptr};
+                    b.emitIntrinsicInst(nullptr, kIROp_IfElse, 4, args);
+                }
+                else if (mode == 30)
+                {
+                    IRInst* args[] = {a, nullptr, a};
+                    b.emitIntrinsicInst(nullptr, kIROp_Loop, 3, args);
+                }
+                else if (mode == 31)
+                {
+                    IRInst* args[] = {one, nullptr, nullptr};
+                    b.emitIntrinsicInst(nullptr, kIROp_Switch, 3, args);
+                }
+                else if (mode == 1)
+                    b.emitReturn(one);
+                else if (mode == 2)
+                    b.emitUnreachable();
+                else if (mode == 3)
+                    b.emitMissingReturn();
+                else if (mode == 4)
+                    b.emitGenericAsm(toSlice("asm"));
+                else if (mode == 5)
+                    b.emitBranch(end);
+                else if (mode == 6 || mode == 7)
+                {
+                    b.emitIfElse(flag, a, mode == 6 ? c : end, end);
+                    b.setInsertInto(a);
+                    b.emitBranch(end);
+                    b.setInsertInto(c);
+                    b.emitReturn(zero);
+                }
+                else if (mode == 8)
+                    b.emitBranch(entry);
+                else if (mode <= 13)
+                {
+                    b.emitLoop(a, end, tail);
+                    b.setInsertInto(a);
+                    if (mode == 9)
+                        b.emitBranch(a);
+                    else if (mode == 10)
+                        b.emitIfElse(flag, c, end, c);
+                    else
+                        b.emitLoop(c, merge, c);
+                    b.setInsertInto(c);
+                    if (mode == 10)
+                        b.emitBranch(tail);
+                    else
+                        b.emitIfElse(flag, d, merge, d);
+                    b.setInsertInto(d);
+                    b.emitBranch(mode == 11 ? c : mode == 12 ? end : a);
+                    b.setInsertInto(merge);
+                    b.emitBranch(tail);
+                    b.setInsertInto(tail);
+                    b.emitBranch(a);
+                }
+                else
+                {
+                    IRInst* cases[] = {two, d, zero, a, one, a};
+                    auto defaultBlock = mode == 14 ? end : mode == 15 ? a : c;
+                    b.emitSwitch(one, end, defaultBlock, mode == 16 ? 0 : 6, cases)->sourceLoc =
+                        loc;
+                    b.setInsertInto(a);
+                    if (mode == 20 || mode == 25)
+                        b.emitIfElse(flag, inner, end, inner);
+                    else if (mode == 21)
+                        b.emitLoop(inner, c, inner);
+                    else if (mode == 22 || mode == 26)
+                    {
+                        IRInst* nested[] = {zero, inner};
+                        b.emitSwitch(one, c, c, 2, nested)->sourceLoc = loc;
+                    }
+                    else if (mode == 23)
+                        b.emitReturn(one);
+                    else
+                        b.emitBranch(mode == 17 ? end : mode == 18 ? d : c);
+                    b.setInsertInto(inner);
+                    b.emitBranch(mode == 25 ? tail : c);
+                    b.setInsertInto(tail);
+                    b.emitBranch(c);
+                    b.setInsertInto(c);
+                    b.emitBranch(mode == 19 || mode == 24 || mode == 26 ? d : end);
+                    b.setInsertInto(d);
+                    b.emitBranch(end);
+                }
+                for (auto block : blocks)
+                    if (!block->getTerminator())
+                    {
+                        b.setInsertInto(block);
+                        b.emitReturn(one);
+                    }
+            }
+            DiagnosticSink sink(&sources, nullptr);
+            auto tree = generateRegionTreeForFunc(f, mode == 24 ? nullptr : &sink, preserve != 0);
+            std::cout << "case " << mode << " " << preserve << " " << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            std::vector<Region*> seen;
+            auto number = [&](Region* r) -> int
+            {
+                if (!r)
+                    return -1;
+                for (size_t n = 0; n < seen.size(); ++n)
+                    if (seen[n] == r)
+                        return int(n);
+                return -2;
+            };
+            std::function<void(Region*)> visit = [&](Region* r)
+            {
+                if (!r)
+                {
+                    std::cout << "-\n";
+                    return;
+                }
+                seen.push_back(r);
+                std::cout << int(r->getFlavor()) << " " << number(r->getParent()) << " ";
+                for (auto other : seen)
+                    std::cout << int(r->isDescendentOf(other));
+                std::cout << " ";
+                for (auto block : blocks)
+                    std::cout << int(r->isDescendentOf(block));
+                std::cout << " ";
+                switch (r->getFlavor())
+                {
+                case Region::Flavor::Simple:
+                    {
+                        auto s = static_cast<SimpleRegion*>(r);
+                        size_t n = 0;
+                        while (blocks[n] != s->block)
+                            n++;
+                        std::cout << n << " " << number(s->nextSimpleRegionForSameBlock) << "\n";
+                        break;
+                    }
+                case Region::Flavor::If:
+                    {
+                        auto cond = static_cast<IfRegion*>(r);
+                        std::cout << int(cond->getCondition() == flag) << "\n";
+                        visit(cond->thenRegion);
+                        visit(cond->elseRegion);
+                        break;
+                    }
+                case Region::Flavor::Loop:
+                    std::cout << "loop\n";
+                    visit(static_cast<LoopRegion*>(r)->body);
+                    break;
+                case Region::Flavor::Continue:
+                    std::cout << number(static_cast<ContinueRegion*>(r)->outerRegion) << "\n";
+                    return;
+                case Region::Flavor::Break:
+                    std::cout << number(static_cast<BreakRegion*>(r)->outerRegion) << "\n";
+                    return;
+                case Region::Flavor::Switch:
+                    {
+                        auto sw = static_cast<SwitchRegion*>(r);
+                        std::cout << int(sw->getCondition() == one) << " " << sw->cases.getCount()
+                                  << "\n";
+                        for (auto& arm : sw->cases)
+                        {
+                            std::cout << int(arm.Ptr() == sw->defaultCase);
+                            for (auto v : arm->values)
+                                std::cout << " " << (v ? getIntVal(v) : -1);
+                            std::cout << "\n";
+                            visit(arm->body);
+                        }
+                        break;
+                    }
+                }
+                visit(static_cast<SeqRegion*>(r)->nextRegion);
+            };
+            visit(tree->rootRegion);
+            for (auto block : blocks)
+            {
+                SimpleRegion* r = nullptr;
+                tree->mapBlockToRegion.tryGetValue(block, r);
+                std::cout << number(r) << " ";
+            }
+            std::cout << "\n";
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -13680,6 +13911,8 @@ int main(int argc, char** argv)
         return exerciseSimplifyForEmit();
     if (argc == 2 && std::strcmp(argv[1], "ir-cuda-loads") == 0)
         return exerciseCudaLoads();
+    if (argc == 2 && std::strcmp(argv[1], "ir-region-tree") == 0)
+        return exerciseRegionTree();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
