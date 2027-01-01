@@ -3033,7 +3033,7 @@ impl IrBuilder<'_> {
         self.func_type_from_operands(result.into(), &params, attr)
     }
 
-    fn func_type_from_operands(
+    pub(crate) fn func_type_from_operands(
         &mut self,
         result: Option<InstId>,
         params: &[Option<InstId>],
@@ -6241,8 +6241,12 @@ impl IrBuilder<'_> {
         })
     }
 
-    pub fn emit_store(&mut self, dst: InstId, src: InstId) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::Store, None, &[Some(dst), Some(src)])
+    pub fn emit_store(
+        &mut self,
+        dst: InstId,
+        src: impl Into<Option<InstId>>,
+    ) -> Result<InstId, IrError> {
+        self.emit_inst(IrOp::Store, None, &[Some(dst), src.into()])
     }
 
     pub fn emit_store_with_alignment(
@@ -10699,7 +10703,7 @@ impl IrModule {
         }
     }
 
-    fn matched_string_value(&self, id: InstId) -> Result<&[u8], IrError> {
+    pub(crate) fn matched_string_value(&self, id: InstId) -> Result<&[u8], IrError> {
         let id = self
             .match_id_through_attributed_type(Some(id), |op| op.main_op() == IrOp::StringLit)?
             .ok_or(IrError::InvalidPayload)?;

@@ -7718,3 +7718,239 @@ fn native_and_rust_match_generic_dedup_and_target_switches() {
     assert!(output.contains("E41011"), "{output}");
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_function_rewrites_and_string_hashes() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrDumpInputs, IrDumpMode, IrDumpOptions},
+        ir_init_local_var::{initialize_local_variables, initialize_out_parameters},
+        ir_legalize_array_return_type::legalize_array_return_type,
+        ir_string_hash::{
+            add_global_hashed_string_literals, check_get_string_hash_insts,
+            find_get_string_hash_insts, find_global_hashed_string_literals,
+        },
+        ir_vk_invert_y::{invert_y_of_position_output, rcp_w_of_position_input},
+        string_slice_pool::{StringSlicePool, Style},
+    };
+    use std::{env, io::Write as _, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-functions")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"functions.slang".to_vec()),
+        b"getStringHash(g)\nvar\nout\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    let mut output = Vec::new();
+    let show = |m: &IrModule, func, output: &mut Vec<u8>| {
+        let options = IrDumpOptions {
+            mode: IrDumpMode::Detailed,
+            flags: IrDumpOptions::SOURCE_LOCATIONS,
+        };
+        let inputs = IrDumpInputs {
+            source_manager: Some(&sources),
+            disassemble_spirv: None,
+        };
+        m.dump_ir_inst(func, options, inputs, output).unwrap();
+    };
+
+    // tests/diagnostics/get-string-hash-non-literal.slang after lowering.
+    {
+        let mut m = IrModule::new();
+        let mut pool = StringSlicePool::new(Style::Default);
+        add_global_hashed_string_literals(&pool, &mut m)?;
+        pool.add(b"aaa");
+        pool.add(b"b\0c");
+        pool.add(b"aaa");
+        add_global_hashed_string_literals(&pool, &mut m)?;
+        let mut copy = StringSlicePool::new(Style::Default);
+        copy.add(b"existing");
+        find_global_hashed_string_literals(&m, &mut copy)?;
+        for name in copy.added() {
+            output.extend_from_slice(name);
+            output.push(b'\n');
+        }
+        let table = m
+            .get_or_create_linking_info()?
+            .global_hashed_string_literals()
+            .unwrap();
+        writeln!(
+            output,
+            "{}",
+            u8::from(
+                m.find_decoration(table, IrOp::KeepAliveDecoration)?
+                    .is_some()
+            )
+        )
+        .unwrap();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let lit = b.get_string_value(b"aaa")?;
+        let ptr = b.get_type(IrOp::PtrType, &[b.module().data_type(lit)?])?;
+        let global = b.create_global_param(Some(ptr))?;
+        let f = b.create_func()?;
+        let void = b.get_type(IrOp::VoidType, &[])?;
+        let signature = b.get_func_type(void, &[], None)?;
+        b.set_data_type(f, signature)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let uint = b.get_type(IrOp::UIntType, &[])?;
+        let good = b.emit_inst(IrOp::GetStringHash, Some(uint), &[Some(lit)])?;
+        writeln!(
+            output,
+            "{}",
+            check_get_string_hash_insts(b.module(), None).unwrap()
+        )
+        .unwrap();
+        let load = b.emit_load(global)?;
+        let bad = b.emit_inst(IrOp::GetStringHash, Some(uint), &[Some(load)])?;
+        b.module_mut().set_source_loc(bad, loc(0))?;
+        let load = b.emit_load(global)?;
+        let second = b.emit_inst(IrOp::GetStringHash, Some(uint), &[Some(load)])?;
+        b.module_mut().set_source_loc(second, loc(17))?;
+        b.emit_return()?;
+        let mut hashes = Vec::new();
+        find_get_string_hash_insts(&m, &mut hashes)?;
+        assert_eq!(hashes, [good, bad, second]);
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        writeln!(
+            output,
+            "{}{}{}\t{}\t{}\t{}",
+            hashes.len(),
+            u8::from(hashes[0] == good),
+            u8::from(hashes[1] == bad),
+            check_get_string_hash_insts(&m, None).unwrap(),
+            check_get_string_hash_insts(&m, Some(&mut sink)).unwrap(),
+            sink.error_count()
+        )
+        .unwrap();
+        output.extend_from_slice(sink.output());
+        assert!(String::from_utf8_lossy(&output).contains("E41023"));
+    }
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let out = b.get_type(IrOp::OutParamType, &[Some(i)])?;
+        let f = b.create_func()?;
+        let ty = b.get_func_type(i, &[out, i, out], None)?;
+        b.set_data_type(f, ty)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let first = b.emit_param(Some(out))?;
+        b.module_mut().set_source_loc(first, loc(21))?;
+        let input = b.emit_param(Some(i))?;
+        let last = b.emit_param(Some(out))?;
+        let a = b.emit_var(i, None)?;
+        b.module_mut().set_source_loc(a, loc(17))?;
+        let stored = b.emit_var(i, None)?;
+        b.emit_store(stored, input)?;
+        let read = b.emit_var(i, None)?;
+        let value = b.emit_load(read)?;
+        b.emit_store(last, value)?;
+        let returned = b.emit_var(i, None)?;
+        let ret = b.emit_load(returned)?;
+        b.emit_return_value(Some(ret))?;
+        initialize_out_parameters(&mut m, f)?;
+        initialize_local_variables(&mut m, f)?;
+        show(&m, f, &mut output);
+    }
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let two = b.get_int_value(i, 2)?;
+        let array = b.get_array_type_base(IrOp::ArrayType, i, Some(two), None)?;
+        let func = b.create_func()?;
+        let ty = b.func_type_from_operands(Some(array), &[Some(i), None], None)?;
+        b.set_data_type(func, ty)?;
+        let caller = b.create_func()?;
+        let void = b.get_type(IrOp::VoidType, &[])?;
+        let ty = b.get_func_type(void, &[], None)?;
+        b.set_data_type(caller, ty)?;
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block()?;
+        let input = b.emit_param(Some(i))?;
+        b.emit_param(None)?;
+        let array1 = b.emit_make_array_from_element(array, input)?;
+        b.emit_return_value(Some(array1))?;
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block()?;
+        let array2 = b.emit_make_array_from_element(array, two)?;
+        b.emit_return_value(Some(array2))?;
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block()?;
+        b.emit_return_value(None)?;
+        b.set_insert_location(InsertLocation::AtEnd(caller));
+        b.emit_block()?;
+        let dest = b.emit_var(array, None)?;
+        for _ in 0..2 {
+            let call = b.emit_call(Some(array), func, &[Some(two), None])?;
+            b.emit_store(dest, call)?;
+        }
+        b.emit_return()?;
+        legalize_array_return_type(&mut m)?;
+        show(&m, func, &mut output);
+        show(&m, caller, &mut output);
+    }
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let float = b.get_type(IrOp::FloatType, &[])?;
+        let vec = b.get_vector_type(float, 4)?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(vec)])?;
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let one = b.get_int_value(i, 1)?;
+        let two = b.get_int_value(i, 2)?;
+        let arr = b.get_array_type_base(IrOp::ArrayType, vec, Some(two), None)?;
+        let input = b.create_global_param(Some(ptr))?;
+        let out = b.create_global_param(Some(ptr))?;
+        let other = b.create_global_param(Some(ptr))?;
+        let array_ptr = b.get_type(IrOp::PtrType, &[Some(arr)])?;
+        let positions = b.create_global_param(Some(array_ptr))?;
+        b.add_decoration(input, IrOp::GLPositionInputDecoration, &[])?;
+        b.add_decoration(out, IrOp::GLPositionOutputDecoration, &[])?;
+        b.add_decoration(positions, IrOp::GLPositionOutputDecoration, &[])?;
+        let f = b.create_func()?;
+        let void = b.get_type(IrOp::VoidType, &[])?;
+        let ty = b.get_func_type(void, &[], None)?;
+        b.set_data_type(f, ty)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let read = b.emit_load(input)?;
+        b.emit_store(out, read)?;
+        let copy = b.emit_load(out)?;
+        b.emit_store(other, copy)?;
+        let indexed = b.emit_element_address_as(ptr, positions, one)?;
+        b.emit_store(indexed, copy)?;
+        let indexed_value = b.emit_load(indexed)?;
+        b.emit_store(other, indexed_value)?;
+        b.emit_return()?;
+        invert_y_of_position_output(&mut m)?;
+        rcp_w_of_position_input(&mut m)?;
+        show(&m, f, &mut output);
+    }
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

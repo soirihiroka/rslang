@@ -15,6 +15,8 @@
 #include "slang/ir-passes/slang-ir-dominators.h"
 #include "slang/ir-passes/slang-ir-entry-point-pass.h"
 #include "slang/ir-passes/slang-ir-entry-point-raw-ptr-params.h"
+#include "slang/ir-passes/slang-ir-init-local-var.h"
+#include "slang/ir-passes/slang-ir-legalize-array-return-type.h"
 #include "slang/ir-passes/slang-ir-legalize-mesh-outputs.h"
 #include "slang/ir-passes/slang-ir-legalize-uniform-buffer-load.h"
 #include "slang/ir-passes/slang-ir-mesh-output-reads.h"
@@ -24,11 +26,13 @@
 #include "slang/ir-passes/slang-ir-resolve-varying-input-ref.h"
 #include "slang/ir-passes/slang-ir-specialize-matrix-layout.h"
 #include "slang/ir-passes/slang-ir-specialize-target-switch.h"
+#include "slang/ir-passes/slang-ir-string-hash.h"
 #include "slang/ir-passes/slang-ir-strip-debug-info.h"
 #include "slang/ir-passes/slang-ir-strip-default-construct.h"
 #include "slang/ir-passes/slang-ir-strip-legalization-insts.h"
 #include "slang/ir-passes/slang-ir-strip.h"
 #include "slang/ir-passes/slang-ir-user-type-hint.h"
+#include "slang/ir-passes/slang-ir-vk-invert-y.h"
 #include "slang/ir-passes/slang-legalize-types.h"
 #include "slang/ir/slang-ir-clone.h"
 #include "slang/ir/slang-ir-insts.h"
@@ -4126,8 +4130,172 @@ static int exerciseSwitch()
     return 0;
 }
 
+static int exerciseFunctions()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("functions.slang"),
+        String("getStringHash(g)\nvar\nout\n"));
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int offset)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + offset); };
+    auto show = [&](IRInst* func)
+    {
+        IRDumpOptions options;
+        options.mode = IRDumpOptions::Mode::Detailed;
+        options.flags = IRDumpOptions::Flag::SourceLocations;
+        StringBuilder output;
+        StringWriter writer(&output);
+        dumpIR(func, options, &sources, &writer);
+        std::cout.write(output.getBuffer(), output.getLength());
+    };
+
+    // tests/diagnostics/get-string-hash-non-literal.slang lowers a static string to a load.
+    {
+        auto module = IRModule::create(session);
+        StringSlicePool pool(StringSlicePool::Style::Default);
+        addGlobalHashedStringLiterals(pool, module);
+        pool.add(toSlice("aaa"));
+        pool.add(toSlice("b\0c"));
+        pool.add(toSlice("aaa"));
+        addGlobalHashedStringLiterals(pool, module);
+        StringSlicePool output(StringSlicePool::Style::Default);
+        output.add(toSlice("existing"));
+        findGlobalHashedStringLiterals(module, output);
+        for (auto s : output.getAdded())
+        {
+            std::cout.write(s.begin(), s.getLength());
+            std::cout << '\n';
+        }
+        auto* table = module->_getOrCreateLinkingInfo()->getGlobalHashedStringLiterals();
+        std::cout << (table->findDecoration<IRKeepAliveDecoration>() != nullptr) << '\n';
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* lit = b.getStringValue(toSlice("aaa"));
+        auto* global = b.createGlobalParam(b.getPtrType(lit->getDataType()));
+        auto* f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, b.getVoidType()));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto hash = [&](IRInst* operand)
+        { return b.emitIntrinsicInst(b.getUIntType(), kIROp_GetStringHash, 1, &operand); };
+        auto* good = hash(lit);
+        std::cout << checkGetStringHashInsts(module, nullptr) << '\n';
+        auto* bad = hash(b.emitLoad(global));
+        bad->sourceLoc = loc(0);
+        hash(b.emitLoad(global))->sourceLoc = loc(17);
+        b.emitReturn();
+        List<IRGetStringHash*> hashes;
+        findGetStringHashInsts(module, hashes);
+        DiagnosticSink sink(&sources, nullptr);
+        std::cout << hashes.getCount() << (hashes[0] == good) << (hashes[1] == bad) << '\t'
+                  << checkGetStringHashInsts(module, nullptr) << '\t'
+                  << checkGetStringHashInsts(module, &sink) << '\t' << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+    }
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* i = b.getIntType();
+        auto* out = b.getOutParamType(i);
+        auto* f = b.createFunc();
+        IRType* params[] = {out, i, out};
+        f->setFullType(b.getFuncType(3, params, i));
+        b.setInsertInto(f);
+        b.emitBlock();
+        b.emitParam(out)->sourceLoc = loc(21);
+        auto* input = b.emitParam(i);
+        auto* last = b.emitParam(out);
+        auto* a = b.emitVar(i);
+        a->sourceLoc = loc(17);
+        auto* stored = b.emitVar(i);
+        b.emitStore(stored, input);
+        auto* read = b.emitVar(i);
+        auto* value = b.emitLoad(read);
+        b.emitStore(last, value);
+        auto* returned = b.emitVar(i);
+        auto* ret = b.emitLoad(returned);
+        b.emitReturn(ret);
+        initializeOutParameters(module, f);
+        initializeLocalVariables(module, f);
+        show(f);
+    }
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* i = b.getIntType();
+        auto* two = b.getIntValue(i, 2);
+        auto* array = b.getArrayTypeBase(kIROp_ArrayType, i, two);
+        auto* fn = b.createFunc();
+        IRType* args[] = {i, nullptr};
+        fn->setFullType(b.getFuncType(2, args, array));
+        auto* caller = b.createFunc();
+        caller->setFullType(b.getFuncType(0, nullptr, b.getVoidType()));
+        b.setInsertInto(fn);
+        b.emitBlock();
+        auto* input = b.emitParam(i);
+        b.emitParam(nullptr);
+        b.emitReturn(b.emitMakeArrayFromElement(array, input));
+        b.setInsertInto(fn);
+        b.emitBlock();
+        b.emitReturn(b.emitMakeArrayFromElement(array, two));
+        b.setInsertInto(fn);
+        b.emitBlock();
+        b.emitReturn(nullptr);
+        b.setInsertInto(caller);
+        b.emitBlock();
+        auto* dest = b.emitVar(array);
+        IRInst* values[] = {two, nullptr};
+        for (int j = 0; j < 2; ++j)
+            b.emitStore(dest, b.emitCallInst(array, fn, 2, values));
+        b.emitReturn();
+        legalizeArrayReturnType(module);
+        show(fn);
+        show(caller);
+    }
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* vec = b.getVectorType(b.getFloatType(), 4);
+        auto* ptr = b.getPtrType(vec);
+        auto* one = b.getIntValue(b.getIntType(), 1);
+        auto* arr = b.getArrayTypeBase(kIROp_ArrayType, vec, b.getIntValue(b.getIntType(), 2));
+        auto* input = b.createGlobalParam(ptr);
+        auto* output = b.createGlobalParam(ptr);
+        auto* other = b.createGlobalParam(ptr);
+        auto* positions = b.createGlobalParam(b.getPtrType(arr));
+        b.addDecoration(input, kIROp_GLPositionInputDecoration);
+        b.addDecoration(output, kIROp_GLPositionOutputDecoration);
+        b.addDecoration(positions, kIROp_GLPositionOutputDecoration);
+        auto* f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, b.getVoidType()));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto* read = b.emitLoad(input);
+        b.emitStore(output, read);
+        auto* copy = b.emitLoad(output);
+        b.emitStore(other, copy);
+        auto* indexed = b.emitElementAddress(ptr, positions, one);
+        b.emitStore(indexed, copy);
+        b.emitStore(other, b.emitLoad(indexed));
+        b.emitReturn();
+        invertYOfPositionOutput(module);
+        rcpWOfPositionInput(module);
+        show(f);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-functions") == 0)
+        return exerciseFunctions();
     if (argc == 2 && std::strcmp(argv[1], "ir-switch") == 0)
         return exerciseSwitch();
     if (argc == 2 && std::strcmp(argv[1], "ir-outputs") == 0)

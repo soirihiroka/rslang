@@ -195,6 +195,18 @@ pub mod ir_deduplicate_generic_children;
 #[path = "../source/slang/ir-passes/slang-ir-specialize-target-switch.rs"]
 pub mod ir_specialize_target_switch;
 
+#[path = "../source/slang/ir-passes/slang-ir-init-local-var.rs"]
+pub mod ir_init_local_var;
+
+#[path = "../source/slang/ir-passes/slang-ir-legalize-array-return-type.rs"]
+pub mod ir_legalize_array_return_type;
+
+#[path = "../source/slang/ir-passes/slang-ir-string-hash.rs"]
+pub mod ir_string_hash;
+
+#[path = "../source/slang/ir-passes/slang-ir-vk-invert-y.rs"]
+pub mod ir_vk_invert_y;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 
