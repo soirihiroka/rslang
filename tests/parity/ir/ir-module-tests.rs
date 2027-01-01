@@ -9005,3 +9005,218 @@ fn native_and_rust_match_ray_location_operands() -> Result<(), crate::ir::IrDiag
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_dll_signatures_and_wrappers() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_dll_export::generate_dll_export_funcs,
+        ir_dll_import::generate_dll_import_funcs,
+        ir_layout::LayoutTarget,
+        ir_marshal_native_call::*,
+        type_text_util::compile_target,
+    };
+    use std::io::Write as _;
+    let target = LayoutTarget::new(compile_target::CPP_SOURCE, &CompilerOptionSet::default());
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"native.slang".to_vec()),
+        b"bad import\nbad export\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |offset| view.read().unwrap().range().loc_at(offset).unwrap();
+    let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let f = b.get_type(IrOp::FloatType, &[])?;
+    let string = b.get_type(IrOp::StringType, &[])?;
+    let com = b.create_interface_type(&[])?;
+    b.add_decoration(com, IrOp::ComInterfaceDecoration, &[])?;
+    let plain = b.create_interface_type(&[])?;
+    let object = b.create_class_type()?;
+    let four = b.get_default_int_value(4)?;
+    let array = b.get_array_type_base(IrOp::ArrayType, i, Some(four), None)?;
+    let unsized_array = b.get_array_type_base(IrOp::UnsizedArrayType, i, None, None)?;
+    let node = |b: &mut IrBuilder<'_>, last| -> Result<InstId, IrError> {
+        let structure = b.create_struct_type()?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(structure)])?;
+        for ty in [ptr, last] {
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(structure), key, ty)?;
+        }
+        Ok(structure)
+    };
+    let supported = node(&mut b, array)?;
+    let managed = node(&mut b, string)?;
+    let make =
+        |b: &mut IrBuilder<'_>, result: InstId, args: &[InstId]| -> Result<InstId, IrError> {
+            let func = b.create_func()?;
+            let ty = b.get_func_type(result, args, None)?;
+            b.set_full_type(func, ty)?;
+            Ok(func)
+        };
+    let params = [
+        string,
+        b.get_type(IrOp::PtrType, &[Some(supported)])?,
+        b.get_type(IrOp::OutParamType, &[Some(i)])?,
+        b.get_type(IrOp::NativeStringType, &[])?,
+        b.get_type(IrOp::TupleType, &[Some(i), Some(f)])?,
+        array,
+        com,
+        b.get_type(IrOp::ComPtrType, &[Some(com)])?,
+        b.get_type(IrOp::NativePtrType, &[Some(com)])?,
+    ];
+    let valid = make(&mut b, supported, &params)?;
+    let method = make(&mut b, i, &[object, i])?;
+    let mut output = Vec::new();
+    write!(
+        output,
+        "{}{}",
+        u8::from(is_function_signature_valid_for_native_call(
+            b.module(),
+            valid,
+            &mut sink
+        )?),
+        u8::from(is_com_method_signature_valid_for_native_call(
+            b.module(),
+            method,
+            &mut sink
+        )?)
+    )
+    .unwrap();
+    let native_array = get_native_type(&mut b, array)?;
+    let native_array = b.module().require(native_array)?;
+    writeln!(
+        output,
+        " {} {}",
+        native_array.op().raw(),
+        native_array.operand_count()
+    )
+    .unwrap();
+    let out_string = b.get_type(IrOp::OutParamType, &[Some(string)])?;
+    let bad_import = make(&mut b, string, &[plain, out_string, unsized_array])?;
+    let ptr_string = b.get_type(IrOp::PtrType, &[Some(string)])?;
+    let tuple = b.get_type(IrOp::TupleType, &[Some(i), Some(com)])?;
+    let bad_export = make(&mut b, object, &[managed, ptr_string, tuple])?;
+    for (func, offset, name) in [
+        (bad_import, 0, b"badImport".as_slice()),
+        (bad_export, 11, b"badExport"),
+    ] {
+        b.module_mut().set_source_loc(func, loc(offset))?;
+        let text = b.get_string_value(name)?;
+        b.add_decoration(func, IrOp::NameHintDecoration, &[Some(text)])?;
+    }
+    let import =
+        |b: &mut IrBuilder<'_>, func, library: &[u8], symbol: &[u8]| -> Result<(), IrError> {
+            let lib = b.get_string_value(library)?;
+            let name = b.get_string_value(symbol)?;
+            b.add_decoration(func, IrOp::DllImportDecoration, &[Some(lib), Some(name)])?;
+            Ok(())
+        };
+    let export = |b: &mut IrBuilder<'_>, func, symbol: &[u8]| -> Result<(), IrError> {
+        let name = b.get_string_value(symbol)?;
+        b.add_decoration(func, IrOp::DllExportDecoration, &[Some(name)])?;
+        Ok(())
+    };
+    import(&mut b, bad_import, b"lib", b"bad")?;
+    export(&mut b, bad_export, b"bad")?;
+    let local = make(&mut b, i, &[i, f])?;
+    let remote = make(&mut b, i, &[string, i])?;
+    let again = make(&mut b, i, &[i])?;
+    import(&mut b, local, b"", b"local")?;
+    import(&mut b, remote, b"lib", b"remote")?;
+    import(&mut b, again, b"other", b"again")?;
+    let original = make(&mut b, i, &[string, i])?;
+    b.add_decoration(original, IrOp::PublicDecoration, &[])?;
+    b.add_decoration(original, IrOp::KeepAliveDecoration, &[])?;
+    export(&mut b, original, b"exported")?;
+    let transfer = make(&mut b, com, &[com])?;
+    export(&mut b, transfer, b"transfer")?;
+    generate_dll_import_funcs(&mut m, target, &mut sink)?;
+    generate_dll_export_funcs(&mut m, &mut sink)?;
+    writeln!(
+        output,
+        "{} {}{}{}{}",
+        sink.error_count(),
+        u8::from(m.children(bad_import)?.next().is_none()),
+        u8::from(
+            m.find_decoration(bad_export, IrOp::DllExportDecoration)?
+                .is_some()
+        ),
+        u8::from(
+            m.find_decoration(original, IrOp::PublicDecoration)?
+                .is_none()
+        ),
+        u8::from(
+            m.find_decoration(original, IrOp::KeepAliveDecoration)?
+                .is_none()
+        )
+    )
+    .unwrap();
+    output.extend_from_slice(sink.output());
+    let mut loaders = 0;
+    for global in m.children(root)? {
+        match m.require(global)?.op() {
+            IrOp::Func => {
+                if m.find_decoration(global, IrOp::TargetIntrinsicDecoration)?
+                    .is_some()
+                {
+                    loaders += 1;
+                }
+                if m.children(global)?.next().is_some() {
+                    show_function(&m, global, &sources, &mut output);
+                }
+            }
+            IrOp::GlobalVar => show_function(&m, global, &sources, &mut output),
+            _ => {}
+        }
+    }
+    writeln!(output, "loaders {loaders}").unwrap();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let result_ty = b.get_type(IrOp::ResultType, &[Some(i), Some(f)])?;
+    let result = make(&mut b, result_ty, &[i])?;
+    let wrapper = generate_dll_export_wrapper_func(&mut b, result)?;
+    show_function(b.module(), wrapper, &sources, &mut output);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let out = b.get_type(IrOp::OutParamType, &[Some(com)])?;
+    let args = [com, out, string];
+    let managed_call = make(&mut b, com, &args)?;
+    let signature = data_type(b.module(), managed_call)?;
+    let native = get_native_func_type(&mut b, signature)?;
+    let callee = b.create_func()?;
+    b.set_full_type(callee, native)?;
+    let com_ptr = b.get_type(IrOp::ComPtrType, &[Some(com)])?;
+    let caller = make(&mut b, com_ptr, &args)?;
+    b.set_insert_location(InsertLocation::AtEnd(caller));
+    b.emit_block()?;
+    let args = [
+        b.emit_param(Some(com))?,
+        b.emit_param(Some(out))?,
+        b.emit_param(Some(string))?,
+    ];
+    let value = marshal_native_call(&mut b, signature, native, callee, &args)?;
+    b.emit_return_value(Some(value))?;
+    show_function(&m, caller, &sources, &mut output);
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-native-calls")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

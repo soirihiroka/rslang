@@ -7,6 +7,9 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-marshal-native-call.h"
+#include "slang/ir-passes/slang-ir-dll-import.h"
+#include "slang/ir-passes/slang-ir-dll-export.h"
 #include "slang/ir-passes/slang-ir-early-raytracing-intrinsic-simplification.h"
 #include "slang/ir-passes/slang-ir-lower-copy-logical.h"
 #include "slang/ir-passes/slang-ir-lower-enum-type.h"
@@ -5145,6 +5148,131 @@ static int exerciseRayLocations()
     return 0;
 }
 
+static int exerciseNativeCalls()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto linkage = session->getBuiltinLinkage();
+    RefPtr<Module> program = new Module(linkage);
+    TargetRequest request(linkage, CodeGenTarget::CPPSource);
+    TargetProgram target(program, &request);
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("native.slang"),
+        String("bad import\nbad export\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    DiagnosticSink sink(&sources, nullptr);
+    auto module = IRModule::create(session);
+    auto root = module->getModuleInst();
+    IRBuilder b(module);
+    b.setInsertInto(root);
+    auto integer = b.getIntType();
+    auto floating = b.getFloatType();
+    auto string = b.getStringType();
+    auto com = b.createInterfaceType(0, nullptr);
+    b.addDecoration(com, kIROp_ComInterfaceDecoration);
+    auto plain = b.createInterfaceType(0, nullptr);
+    auto object = b.createClassType();
+    auto array = b.getArrayTypeBase(kIROp_ArrayType, integer, b.getIntValue(4));
+    auto unsized = b.getArrayTypeBase(kIROp_UnsizedArrayType, integer, nullptr);
+    auto node = [&](IRType* last)
+    {
+        auto structure = b.createStructType();
+        b.createStructField(structure, b.createStructKey(), b.getPtrType(structure));
+        b.createStructField(structure, b.createStructKey(), last);
+        return structure;
+    };
+    auto supported = node(array);
+    auto managed = node(string);
+    auto make = [&](IRType* result, std::initializer_list<IRType*> args)
+    {
+        auto func = b.createFunc();
+        List<IRType*> types;
+        for (auto t : args)
+            types.add(t);
+        func->setFullType(b.getFuncType(types.getCount(), types.getBuffer(), result));
+        return func;
+    };
+    // tests/cpu-program/dll-import-plain-data-signature.slang and
+    // tests/diagnostics/dll-signature-managed-types.slang
+    NativeCallMarshallingContext marshal;
+    marshal.diagnosticSink = &sink;
+    auto valid = make(
+        supported,
+        {string,
+         b.getPtrType(supported),
+         b.getOutParamType(integer),
+         b.getNativeStringType(),
+         b.getTupleType(integer, floating),
+         array,
+         com,
+         b.getComPtrType(com),
+         b.getNativePtrType(com)});
+    auto method = make(integer, {object, integer});
+    std::cout << marshal.isFunctionSignatureValidForNativeCall(valid)
+              << marshal.isComMethodSignatureValidForNativeCall(method);
+    auto nativeArray = marshal.getNativeType(b, array);
+    std::cout << ' ' << int(nativeArray->getOp()) << ' ' << nativeArray->getOperandCount() << '\n';
+    auto badImport = make(string, {plain, b.getOutParamType(string), unsized});
+    auto badExport = make(object, {managed, b.getPtrType(string), b.getTupleType(integer, com)});
+    badImport->sourceLoc = view->getRange().begin;
+    badExport->sourceLoc = SourceLoc::fromRaw(view->getRange().begin.getRaw() + 11);
+    b.addNameHintDecoration(badImport, toSlice("badImport"));
+    b.addNameHintDecoration(badExport, toSlice("badExport"));
+    b.addDllImportDecoration(badImport, toSlice("lib"), toSlice("bad"));
+    b.addDllExportDecoration(badExport, toSlice("bad"));
+    auto local = make(integer, {integer, floating});
+    auto remote = make(integer, {string, integer});
+    auto again = make(integer, {integer});
+    b.addDllImportDecoration(local, toSlice(""), toSlice("local"));
+    b.addDllImportDecoration(remote, toSlice("lib"), toSlice("remote"));
+    b.addDllImportDecoration(again, toSlice("other"), toSlice("again"));
+    auto original = make(integer, {string, integer});
+    b.addDecoration(original, kIROp_PublicDecoration);
+    b.addDecoration(original, kIROp_KeepAliveDecoration);
+    b.addDllExportDecoration(original, toSlice("exported"));
+    auto transfer = make(com, {com});
+    b.addDllExportDecoration(transfer, toSlice("transfer"));
+    generateDllImportFuncs(module, &target, &sink);
+    generateDllExportFuncs(module, &sink);
+    std::cout << sink.getErrorCount() << ' ' << (badImport->getFirstBlock() == nullptr)
+              << bool(badExport->findDecoration<IRDllExportDecoration>())
+              << !original->findDecoration<IRPublicDecoration>()
+              << !original->findDecoration<IRKeepAliveDecoration>() << '\n';
+    std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+    int loaders = 0;
+    for (auto global : root->getChildren())
+    {
+        if (auto f = as<IRFunc>(global))
+        {
+            if (f->findDecoration<IRTargetIntrinsicDecoration>())
+                ++loaders;
+            if (f->getFirstBlock())
+                showFunction(f, sources);
+        }
+        if (global->getOp() == kIROp_GlobalVar)
+            showFunction(global, sources);
+    }
+    std::cout << "loaders " << loaders << '\n';
+    b.setInsertInto(root);
+    auto result = make(b.getResultType(integer, floating), {integer});
+    showFunction(marshal.generateDLLExportWrapperFunc(b, result), sources);
+    b.setInsertInto(root);
+    auto managedCall = make(com, {com, b.getOutParamType(com), string});
+    auto native = marshal.getNativeFuncType(b, managedCall->getDataType());
+    auto callee = b.createFunc();
+    callee->setFullType(native);
+    auto caller = make(b.getComPtrType(com), {com, b.getOutParamType(com), string});
+    b.setInsertInto(caller);
+    b.emitBlock();
+    IRInst* args[] = {b.emitParam(com), b.emitParam(b.getOutParamType(com)), b.emitParam(string)};
+    auto value = marshal.marshalNativeCall(b, managedCall->getDataType(), native, callee, 3, args);
+    b.emitReturn(value);
+    showFunction(caller, sources);
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5157,6 +5285,8 @@ int main(int argc, char** argv)
         return exerciseEnumAndLogicalCopies();
     if (argc == 2 && std::strcmp(argv[1], "ir-ray-locations") == 0)
         return exerciseRayLocations();
+    if (argc == 2 && std::strcmp(argv[1], "ir-native-calls") == 0)
+        return exerciseNativeCalls();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

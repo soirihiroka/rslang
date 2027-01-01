@@ -1989,6 +1989,14 @@ pub fn remove_linkage_decorations(
     let Some(id) = id else {
         return Ok(());
     };
+    remove_linkage_decorations_with_builder(&mut IrBuilder::new(module), id)
+}
+
+pub(crate) fn remove_linkage_decorations_with_builder(
+    builder: &mut IrBuilder<'_>,
+    id: InstId,
+) -> Result<(), IrError> {
+    let module = builder.module();
     let decorations: Vec<_> = module
         .decorations(id)?
         .filter(|&id| {
@@ -2006,7 +2014,7 @@ pub fn remove_linkage_decorations(
             )
         })
         .collect();
-    module.retire_subtrees(&decorations)
+    builder.retire_siblings(&decorations)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

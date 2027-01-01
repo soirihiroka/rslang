@@ -1798,10 +1798,6 @@ impl IrModule {
         })
     }
 
-    pub(crate) fn retire_subtrees(&mut self, ids: &[InstId]) -> Result<(), IrError> {
-        self.with_graph_undo(|module, undo| module.retire_forest_impl(ids, undo))
-    }
-
     pub(crate) fn move_insts(
         &mut self,
         moves: impl IntoIterator<Item = (InstId, InsertLocation)>,
@@ -7903,7 +7899,7 @@ impl IrBuilder<'_> {
 }
 
 impl IrBuilder<'_> {
-    fn native_pointee_for_managed_type(&self, ty: InstId) -> Result<InstId, IrError> {
+    pub(crate) fn native_pointee_for_managed_type(&self, ty: InstId) -> Result<InstId, IrError> {
         let inst = self.module.require(ty)?;
         match inst.op() {
             IrOp::InterfaceType => Ok(ty),
