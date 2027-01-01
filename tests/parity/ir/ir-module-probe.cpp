@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-any-value-marshalling.h"
 #include "slang/ir-passes/slang-ir-specialize-address-space.h"
 #include "slang/ir-passes/slang-ir-eliminate-undefined-opaque-handles.h"
 #include "slang/ir-passes/slang-ir-specialize-function-call.h"
@@ -11908,6 +11909,167 @@ static int exerciseAddressSpaces()
     return 0;
 }
 
+static int exerciseAnyValueMarshalling()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (int mode = 0; mode < 43; mode++)
+    {
+        auto format = CodeGenTarget::SPIRV;
+        if (mode == 23 || mode == 25 || mode == 26 || mode == 30 || mode == 31 || mode == 38)
+            format = CodeGenTarget::CPPSource;
+        if (mode == 24 || mode == 27)
+            format = CodeGenTarget::CUDASource;
+        if (mode == 28)
+            format = CodeGenTarget::HostLLVMIR;
+        if (mode == 29)
+            format = CodeGenTarget::Metal;
+        TargetRequest request(linkage, format);
+        TargetProgram target(program, &request);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        IRType* i = b.getIntType();
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto three = b.getIntValue(3);
+        auto sampler = b.getType(kIROp_SamplerStateType);
+        auto record = [&](std::initializer_list<IRType*> fields) -> IRType*
+        {
+            auto s = b.createStructType();
+            for (auto ty : fields)
+                b.createStructField(s, b.createStructKey(), ty);
+            return s;
+        };
+        IROp scalar[] = {
+            kIROp_IntType,
+            kIROp_UIntType,
+            kIROp_FloatType,
+            kIROp_BoolType,
+            kIROp_UInt8Type,
+            kIROp_Int8Type,
+            kIROp_FloatE4M3Type,
+            kIROp_FloatE5M2Type,
+            kIROp_UInt16Type,
+            kIROp_Int16Type,
+            kIROp_HalfType,
+            kIROp_BFloat16Type,
+            kIROp_UInt64Type,
+            kIROp_Int64Type,
+            kIROp_DoubleType,
+            kIROp_UIntPtrType,
+            kIROp_IntPtrType};
+        IRType* ty = i;
+        if (mode < 17)
+            ty = b.getType(scalar[mode]);
+        else if (mode == 17)
+            ty = b.getPtrType(i);
+        else if (mode == 18)
+            ty = b.getVectorType(b.getType(kIROp_Int8Type), IRIntegerValue(4));
+        else if (mode == 19)
+            ty = b.getArrayType(b.getType(kIROp_HalfType), three);
+        else if (mode == 20 || mode == 21)
+        {
+            IRInst* args[] = {i, two, three, mode == 20 ? one : two};
+            ty = b.getType(kIROp_MatrixType, 4, args);
+        }
+        else if (mode == 22)
+        {
+            auto byte = b.getType(kIROp_UInt8Type);
+            auto half = b.getType(kIROp_HalfType);
+            auto inner = record({half, byte});
+            ty = record({byte, inner, byte, i});
+        }
+        else if (mode == 25)
+            ty = record({i, b.getFloatType()});
+        else if (mode == 26 || mode == 27)
+            ty = b.getVectorType(i, IRIntegerValue(2));
+        else if (mode == 29 || mode == 30 || mode == 32 || mode == 33)
+            ty = b.getType(kIROp_DescriptorHandleType, sampler);
+        else if (mode == 31)
+        {
+            auto buf = b.getType(kIROp_HLSLStructuredBufferType, i);
+            ty = b.getType(kIROp_DescriptorHandleType, buf);
+        }
+        else if (mode == 34 || mode == 35)
+            ty = sampler;
+        else if (mode == 36)
+            ty = b.getType(kIROp_DoubleType);
+        else if (mode == 37 || mode == 38)
+            ty = b.createEnumType(i);
+        else if (mode == 39)
+            ty = b.getAnyValueType(4);
+        else if (mode == 42)
+            ty = b.getType(kIROp_VoidType);
+        auto size = getAnyValueSize(ty, &request);
+        std::cout << "case " << mode << " " << size << "\n";
+        if (size < 0)
+            return 1;
+        IRIntegerValue capacity = size;
+        if (mode == 33 || mode == 35 || mode == 36)
+            capacity = 4;
+        if (mode == 39 || mode == 40)
+            capacity = 7;
+        if (mode == 42)
+            capacity = 0;
+        IRType* any = mode == 41 ? ty : static_cast<IRType*>(b.getAnyValueType(capacity));
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(1, &ty, ty));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto p = b.emitParam(ty);
+        auto val = b.emitUnpackAnyValue(ty, b.emitPackAnyValue(any, p));
+        if (mode == 40)
+        {
+            val = b.emitUnpackAnyValue(ty, b.emitPackAnyValue(any, val));
+            auto small = b.getAnyValueType(4);
+            val = b.emitUnpackAnyValue(ty, b.emitPackAnyValue(small, val));
+        }
+        b.emitReturn(val);
+        generateAnyValueMarshallingFunctions(m, &target);
+        for (auto inst : m->getGlobalInsts())
+            if (as<IRFunc>(inst) || as<IRStructType>(inst) || as<IRStructKey>(inst))
+                showFunction(inst, sources);
+    }
+    {
+        TargetRequest request(linkage, CodeGenTarget::SPIRV);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto a = b.createInterfaceType(0, nullptr);
+        auto c = b.createInterfaceType(0, nullptr);
+        b.addDecoration(a, kIROp_AnyValueSizeDecoration, b.getIntValue(17));
+        b.addDecoration(c, kIROp_AnyValueSizeDecoration, b.getIntValue(6));
+        IRInst* constraints[] = {a, c};
+        auto assoc = b.getType(kIROp_AssociatedType, 2, constraints);
+        auto key = b.createStructKey();
+        auto wrong = b.createStructKey();
+        IRInst* requirements[] = {
+            b.createInterfaceRequirementEntry(wrong, b.getIntType()),
+            b.createInterfaceRequirementEntry(key, b.getIntType()),
+            b.createInterfaceRequirementEntry(key, assoc)};
+        auto iface = b.createInterfaceType(3, requirements);
+        auto w = b.createGlobalParam(b.getType(kIROp_WitnessTableType, iface));
+        IRInst* good[] = {w, key};
+        IRInst* bad[] = {w, wrong};
+        IRInst* shape[] = {b.getIntType(), b.getIntValue(2)};
+        IRType* types[] = {
+            assoc,
+            b.getType(kIROp_ThisType, a),
+            b.getType(kIROp_ExtractExistentialType, b.createGlobalParam(c)),
+            b.getType(kIROp_LookupWitnessMethod, 2, good),
+            b.getType(kIROp_LookupWitnessMethod, 2, bad),
+            b.getType(kIROp_CoopVectorType, 2, shape)};
+        for (auto ty : types)
+            std::cout << "size " << getAnyValueSize(ty, &request) << "\n";
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -12018,6 +12180,8 @@ int main(int argc, char** argv)
         return exerciseUndefinedHandles();
     if (argc == 2 && std::strcmp(argv[1], "ir-address-spaces") == 0)
         return exerciseAddressSpaces();
+    if (argc == 2 && std::strcmp(argv[1], "ir-any-value-marshalling") == 0)
+        return exerciseAnyValueMarshalling();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

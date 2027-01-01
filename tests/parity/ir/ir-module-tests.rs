@@ -18037,3 +18037,251 @@ fn address_space_generic_recursion_finishes_the_caller() -> Result<(), crate::ir
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_any_value_marshalling() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        ir::{IrBuilder, IrError},
+        ir_any_value_marshalling::*,
+        ir_layout::LayoutTarget,
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    fn record(b: &mut IrBuilder<'_>, fields: &[InstId]) -> Result<InstId, IrError> {
+        let s = b.create_struct_type()?;
+        for &ty in fields {
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(s), key, ty)?;
+        }
+        Ok(s)
+    }
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let options = CompilerOptionSet::default();
+    for mode in 0..43 {
+        let format = match mode {
+            23 | 25 | 26 | 30 | 31 | 38 => t::CPP_SOURCE,
+            24 | 27 => t::CUDA_SOURCE,
+            28 => t::HOST_LLVM_IR,
+            29 => t::METAL,
+            _ => t::SPIRV,
+        };
+        let target = LayoutTarget::new(format, &options);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let three = b.get_default_int_value(3)?;
+        let sampler = b.get_type(IrOp::SamplerStateType, &[])?;
+        let scalar = [
+            IrOp::IntType,
+            IrOp::UIntType,
+            IrOp::FloatType,
+            IrOp::BoolType,
+            IrOp::UInt8Type,
+            IrOp::Int8Type,
+            IrOp::FloatE4M3Type,
+            IrOp::FloatE5M2Type,
+            IrOp::UInt16Type,
+            IrOp::Int16Type,
+            IrOp::HalfType,
+            IrOp::BFloat16Type,
+            IrOp::UInt64Type,
+            IrOp::Int64Type,
+            IrOp::DoubleType,
+            IrOp::UIntPtrType,
+            IrOp::IntPtrType,
+        ];
+        let ty = match mode {
+            0..=16 => b.get_type(scalar[mode], &[])?,
+            17 => b.get_type(IrOp::PtrType, &[Some(i)])?,
+            18 => {
+                let byte = b.get_type(IrOp::Int8Type, &[])?;
+                b.get_vector_type(byte, 4)?
+            }
+            19 => {
+                let half = b.get_type(IrOp::HalfType, &[])?;
+                b.get_array_type(half, Some(three), None)?
+            }
+            20 | 21 => b.get_type(
+                IrOp::MatrixType,
+                &[i, two, three, if mode == 20 { one } else { two }].map(Some),
+            )?,
+            22 => {
+                let byte = b.get_type(IrOp::UInt8Type, &[])?;
+                let half = b.get_type(IrOp::HalfType, &[])?;
+                let inner = record(&mut b, &[half, byte])?;
+                record(&mut b, &[byte, inner, byte, i])?
+            }
+            25 => {
+                let f = b.get_type(IrOp::FloatType, &[])?;
+                record(&mut b, &[i, f])?
+            }
+            26 | 27 => b.get_vector_type(i, 2)?,
+            29 | 30 | 32 | 33 => b.get_type(IrOp::DescriptorHandleType, &[Some(sampler)])?,
+            31 => {
+                let buffer = b.get_type(IrOp::HLSLStructuredBufferType, &[Some(i)])?;
+                b.get_type(IrOp::DescriptorHandleType, &[Some(buffer)])?
+            }
+            34 | 35 => sampler,
+            36 => b.get_type(IrOp::DoubleType, &[])?,
+            37 | 38 => b.create_enum_type(i)?,
+            39 => b.get_any_value_type(4)?,
+            42 => b.get_type(IrOp::VoidType, &[])?,
+            _ => i,
+        };
+        let size = get_any_value_size(&mut m, ty, target)?;
+        assert!(size >= 0, "mode {mode}");
+        writeln!(output, "case {mode} {size}").unwrap();
+        let capacity = match mode {
+            33 | 35 | 36 => 4,
+            39 | 40 => 7,
+            42 => 0,
+            _ => size,
+        };
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let any = if mode == 41 {
+            ty
+        } else {
+            b.get_any_value_type(capacity)?
+        };
+        let f = b.create_func()?;
+        let sig = b.get_func_type(ty, &[ty], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let p = b.emit_param(Some(ty))?;
+        let packed = b.emit_pack_any_value(any, p)?;
+        let mut val = b.emit_unpack_any_value(ty, packed)?;
+        if mode == 40 {
+            let packed = b.emit_pack_any_value(any, val)?;
+            val = b.emit_unpack_any_value(ty, packed)?;
+            let small = b.get_any_value_type(4)?;
+            let packed = b.emit_pack_any_value(small, val)?;
+            val = b.emit_unpack_any_value(ty, packed)?;
+        }
+        b.emit_return_value(Some(val))?;
+        generate_any_value_marshalling_functions(&mut m, target, false)?;
+        for id in m.children(root)? {
+            if matches!(
+                m.require(id)?.op(),
+                IrOp::Func | IrOp::StructType | IrOp::StructKey
+            ) {
+                show_function(&m, id, &sources, &mut output);
+            }
+        }
+    }
+    {
+        let target = LayoutTarget::new(t::SPIRV, &options);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let a = b.create_interface_type(&[])?;
+        let c = b.create_interface_type(&[])?;
+        for (interface, size) in [(a, 17), (c, 6)] {
+            let n = b.get_default_int_value(size)?;
+            b.add_decoration(interface, IrOp::AnyValueSizeDecoration, &[Some(n)])?;
+        }
+        let assoc = b.get_type(IrOp::AssociatedType, &[a, c].map(Some))?;
+        let key = b.create_struct_key()?;
+        let wrong = b.create_struct_key()?;
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let first = b.create_interface_requirement_entry(wrong, Some(i))?;
+        let ordinary = b.create_interface_requirement_entry(key, Some(i))?;
+        let second = b.create_interface_requirement_entry(key, Some(assoc))?;
+        let iface = b.create_interface_type(&[first, ordinary, second].map(Some))?;
+        let witness = b.get_type(IrOp::WitnessTableType, &[Some(iface)])?;
+        let w = b.create_global_param(Some(witness))?;
+        let two = b.get_default_int_value(2)?;
+        let global = b.create_global_param(Some(c))?;
+        let types = [
+            assoc,
+            b.get_type(IrOp::ThisType, &[Some(a)])?,
+            b.get_type(IrOp::ExtractExistentialType, &[Some(global)])?,
+            b.get_type(IrOp::LookupWitnessMethod, &[w, key].map(Some))?,
+            b.get_type(IrOp::LookupWitnessMethod, &[w, wrong].map(Some))?,
+            b.get_type(IrOp::CoopVectorType, &[i, two].map(Some))?,
+        ];
+        for ty in types {
+            writeln!(output, "size {}", get_any_value_size(&mut m, ty, target)?).unwrap();
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-any-value-marshalling")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn any_value_32_bit_pointer_cursor_matches_pinned_pack_and_unpack() -> Result<(), crate::ir::IrError>
+{
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        ir::{IrBuilder, IrError},
+        ir_any_value_marshalling::generate_any_value_marshalling_functions,
+        ir_layout::LayoutTarget,
+        type_text_util::compile_target,
+    };
+    let mut target = LayoutTarget::new(compile_target::CPP_SOURCE, &CompilerOptionSet::default());
+    target.pointer_size = 4;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+    let two = b.get_default_int_value(2)?;
+    let array = b.get_array_type(ptr, Some(two), None)?;
+    let payload = b.get_any_value_type(8)?;
+    let f = b.create_func()?;
+    let sig = b.get_func_type(payload, &[array], None)?;
+    b.set_full_type(f, sig)?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    b.emit_block()?;
+    let p = b.emit_param(Some(array))?;
+    let packed = b.emit_pack_any_value(payload, p)?;
+    b.emit_return_value(Some(packed))?;
+    generate_any_value_marshalling_functions(&mut m, target, false)?;
+    let fields = |name: &[u8]| -> Result<Vec<String>, IrError> {
+        let helper = m
+            .children(root)?
+            .find(|&id| m.name_hint(id) == Ok(Some(name)))
+            .unwrap();
+        let mut seen = Vec::new();
+        m.visit_children_preorder(helper, |id| -> Result<(), IrError> {
+            let node = m.require(id)?;
+            if node.op() == IrOp::FieldAddress {
+                let key = node.required_operand(1)?;
+                seen.push(String::from_utf8(m.name_hint(key)?.unwrap().to_vec()).unwrap());
+            }
+            Ok(())
+        })?;
+        Ok(seen)
+    };
+    // The first two addresses zero the payload. Both pointer stores use word zero.
+    assert_eq!(
+        fields(b"packAnyValue8")?,
+        ["field0", "field1", "field0", "field0"]
+    );
+    assert_eq!(fields(b"unpackAnyValue8")?, ["field0", "field1"]);
+    Ok(())
+}

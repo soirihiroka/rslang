@@ -363,6 +363,9 @@ pub mod ir_eliminate_undefined_opaque_handles;
 #[path = "../source/slang/ir-passes/slang-ir-specialize-address-space.rs"]
 pub mod ir_specialize_address_space;
 
+#[path = "../source/slang/ir-passes/slang-ir-any-value-marshalling.rs"]
+pub mod ir_any_value_marshalling;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

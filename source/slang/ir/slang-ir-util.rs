@@ -2090,13 +2090,25 @@ pub fn find_interface_requirement(
     interface: InstId,
     key: Option<InstId>,
 ) -> Result<Option<InstId>, IrError> {
+    find_interface_requirement_matching(module, interface, key, |_| Ok(true))
+}
+
+pub(crate) fn find_interface_requirement_matching(
+    module: &IrModule,
+    interface: InstId,
+    key: Option<InstId>,
+    matches: impl Fn(Option<InstId>) -> Result<bool, IrError>,
+) -> Result<Option<InstId>, IrError> {
     for operand in module.require(interface)?.operands() {
         if let Some(requirement) = module.match_through_attributed_type(operand, |op| {
             op.main_op() == IrOp::InterfaceRequirementEntry
         })? {
             let mut operands = requirement.operands();
             if operands.next().ok_or(IrError::InvalidOperand)? == key {
-                return operands.next().ok_or(IrError::InvalidOperand);
+                let value = operands.next().ok_or(IrError::InvalidOperand)?;
+                if matches(value)? {
+                    return Ok(value);
+                }
             }
         }
     }
