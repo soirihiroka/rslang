@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-resource-selection-diagnostics.h"
+#include <spirv/unified1/spirv.h>
 #include "slang/ir-passes/slang-ir-insert-debug-value-store.h"
 #include "slang/ir-passes/slang-ir-bind-existentials.h"
 #include "slang/ir-passes/slang-ir-lower-bit-cast.h"
@@ -8214,6 +8216,132 @@ static int exerciseDebugStores()
     return 0;
 }
 
+static int exerciseSelectionWarnings()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("selection.slang"),
+        String("select\nconsume\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = view->getRange().begin;
+    auto useLoc = SourceLoc::fromRaw(loc.getRaw() + 7);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    DiagnosticSink sink(&sources, nullptr);
+    TargetRequest req(linkage, CodeGenTarget::HLSL);
+    req.setTargetCaps(CapabilitySet(Slang::CapabilityName::hlsl));
+    TargetProgram target(program, &req);
+    CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+    CodeGenContext context(&shared);
+    auto m = IRModule::create(session);
+    auto check = [&](IRInst* consumer)
+    {
+        diagnoseResourceSelectionDispatch(&context, consumer);
+        std::cout << sink.outputBuffer.getLength() << ' ';
+    };
+    // The ordinary classifier only reads the opcode. Build the traversed shapes below.
+    for (int n = 0; n < kIROpCount; ++n)
+    {
+        auto op = IROp(n);
+        if (op == kIROp_Call || op == kIROp_SPIRVAsm || op == kIROp_AttributedType)
+            continue;
+        auto inst = m->_allocateInst(op, 0);
+        inst->sourceLoc = loc;
+        check(inst);
+    }
+    IRBuilder b(m);
+    b.setInsertInto(m->getModuleInst());
+    auto i = b.getIntType();
+    auto sig = b.getFuncType(0, nullptr, i);
+    auto func = [&]()
+    {
+        b.setInsertInto(m->getModuleInst());
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        return f;
+    };
+    auto caller = func();
+    b.setInsertInto(caller);
+    auto entry = b.emitBlock();
+    auto dynamic = b.emitParam(sig);
+    auto assembly = [&](int op)
+    {
+        b.setInsertInto(entry);
+        auto block = b.emitSPIRVAsm(i);
+        block->sourceLoc = loc;
+        b.setInsertInto(block);
+        auto emit = [&](int value)
+        {
+            IRInst* opcode;
+            if (value < 0)
+                opcode = b.emitSPIRVAsmOperandTruncate();
+            else if (value % 2)
+                opcode = b.emitSPIRVAsmOperandLiteral(b.getIntValue(value));
+            else
+                opcode = b.emitSPIRVAsmOperandEnum(b.getIntValue(value));
+            if (value % 3 == 0)
+                opcode = b.emitGlobalValueRef(opcode);
+            b.emitSPIRVAsmInst(opcode, {});
+        };
+        emit(op);
+        if (op == 9999)
+            emit(SpvOpDPdx);
+        check(block);
+    };
+    for (int op = -1; op <= int(SpvOpImageSparseRead); op++)
+        assembly(op);
+    assembly(9999);
+    auto leaf = func();
+    auto recursive = func();
+    auto indirect = func();
+    auto intrinsic = func();
+    auto decl = func();
+    auto quiet = func();
+    auto call = [&](IRInst* callee) { return b.emitCallInst(i, callee, 0, nullptr); };
+    auto body = [&](IRFunc* f)
+    {
+        b.setInsertInto(f);
+        b.emitBlock();
+    };
+    body(leaf);
+    b.emitIntrinsicInst(i, kIROp_RequireComputeDerivative, 0, nullptr);
+    b.emitReturn(b.getIntValue(1));
+    body(recursive);
+    call(decl);
+    call(indirect);
+    b.emitReturn(call(leaf));
+    body(indirect);
+    b.emitReturn(call(recursive));
+    body(intrinsic);
+    b.emitReturn(call(leaf));
+    b.addTargetIntrinsicDecoration(intrinsic, CapabilitySet(), toSlice("target"));
+    body(quiet);
+    b.emitReturn(call(quiet));
+    b.setInsertInto(m->getModuleInst());
+    auto generic = b.emitGeneric();
+    b.setInsertInto(generic);
+    b.emitBlock();
+    b.emitReturn(leaf);
+    b.setInsertInto(entry);
+    auto specialized = b.emitSpecializeInst(sig, generic, 0, nullptr);
+    IRInst* targets[] = {decl, quiet, intrinsic, indirect, dynamic, leaf, specialized};
+    for (auto callee : targets)
+    {
+        auto value = call(callee);
+        auto user = b.emitAdd(i, value, value);
+        user->sourceLoc = useLoc;
+        if (callee == leaf)
+            value->sourceLoc = loc;
+        check(value);
+    }
+    std::cout << '\n' << sink.getErrorCount() << '\n';
+    std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -8282,6 +8410,8 @@ int main(int argc, char** argv)
         return exerciseExistentialSlots();
     if (argc == 2 && std::strcmp(argv[1], "ir-debug-stores") == 0)
         return exerciseDebugStores();
+    if (argc == 2 && std::strcmp(argv[1], "ir-selection-warnings") == 0)
+        return exerciseSelectionWarnings();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

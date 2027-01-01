@@ -13301,3 +13301,142 @@ fn native_and_rust_match_debug_stores() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_selection_warnings() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrDiagnosticError, IrError},
+        ir_resource_selection_diagnostics::diagnose_resource_selection_dispatch,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"selection.slang".to_vec()),
+        b"select\nconsume\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    let use_loc = view.read().unwrap().range().loc_at(7).unwrap();
+    let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+    let caps = CapabilitySet::from_capability(CapabilityName::lookup(b"hlsl"));
+    let mut m = IrModule::new();
+    let mut check = |m: &IrModule, consumer| -> Result<(), IrDiagnosticError> {
+        diagnose_resource_selection_dispatch(m, &caps, &mut sink, consumer)?;
+        write!(output, "{} ", sink.output().len()).unwrap();
+        Ok(())
+    };
+    for n in 0..IrOp::COUNT {
+        let op = IrOp::from_raw(n as i32);
+        if matches!(op, IrOp::Call | IrOp::SPIRVAsm | IrOp::AttributedType) {
+            continue;
+        }
+        let inst = m.allocate_inst(op, 0)?;
+        m.set_source_loc(inst, loc)?;
+        check(&m, inst)?;
+    }
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let sig = b.get_func_type(i, &[], None)?;
+    let func = |b: &mut IrBuilder<'_>| -> Result<InstId, IrError> {
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        Ok(f)
+    };
+    let caller = func(&mut b)?;
+    b.set_insert_location(InsertLocation::AtEnd(caller));
+    let entry = b.emit_block()?;
+    let dynamic = b.emit_param(Some(sig))?;
+    for op in (-1..=spirv::Op::ImageSparseRead as i64).chain([9999]) {
+        b.set_insert_location(InsertLocation::AtEnd(entry));
+        let block = b.emit_spirv_asm(Some(i))?;
+        b.set_inst_source_loc(block, loc)?;
+        b.set_insert_location(InsertLocation::AtEnd(block));
+        let mut emit = |value: i64| -> Result<(), IrError> {
+            let mut opcode = if value < 0 {
+                b.emit_spirv_asm_operand_truncate()?
+            } else {
+                let word = b.get_default_int_value(value)?;
+                if value % 2 != 0 {
+                    b.emit_spirv_asm_operand_literal(word)?
+                } else {
+                    b.emit_spirv_asm_operand_enum(word)?
+                }
+            };
+            if value % 3 == 0 {
+                opcode = b.emit_global_value_ref(opcode)?;
+            }
+            b.emit_spirv_asm_inst(opcode, &[])?;
+            Ok(())
+        };
+        emit(op)?;
+        if op == 9999 {
+            emit(spirv::Op::DPdx as i64)?;
+        }
+        check(b.module(), block)?;
+    }
+    let leaf = func(&mut b)?;
+    let recursive = func(&mut b)?;
+    let indirect = func(&mut b)?;
+    let intrinsic = func(&mut b)?;
+    let decl = func(&mut b)?;
+    let quiet = func(&mut b)?;
+    let body = |b: &mut IrBuilder<'_>, f| {
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()
+    };
+    body(&mut b, leaf)?;
+    b.emit_inst(IrOp::RequireComputeDerivative, Some(i), &[])?;
+    let one = b.get_default_int_value(1)?;
+    b.emit_return_value(Some(one))?;
+    body(&mut b, recursive)?;
+    b.emit_call(Some(i), decl, &[])?;
+    b.emit_call(Some(i), indirect, &[])?;
+    let ret = b.emit_call(Some(i), leaf, &[])?;
+    b.emit_return_value(Some(ret))?;
+    for (function, callee) in [(indirect, recursive), (intrinsic, leaf), (quiet, quiet)] {
+        body(&mut b, function)?;
+        let ret = b.emit_call(Some(i), callee, &[])?;
+        b.emit_return_value(Some(ret))?;
+    }
+    b.add_target_intrinsic_decoration(intrinsic, &CapabilitySet::default(), b"target", None)?;
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let generic = b.emit_generic()?;
+    b.set_insert_location(InsertLocation::AtEnd(generic));
+    b.emit_block()?;
+    b.emit_return_value(Some(leaf))?;
+    b.set_insert_location(InsertLocation::AtEnd(entry));
+    let specialized = b.emit_specialize(Some(sig), generic, &[])?;
+    for callee in [decl, quiet, intrinsic, indirect, dynamic, leaf, specialized] {
+        let value = b.emit_call(Some(i), callee, &[])?;
+        let user = b.emit_add(i, value, value)?;
+        b.set_inst_source_loc(user, use_loc)?;
+        if callee == leaf {
+            b.set_inst_source_loc(value, loc)?;
+        }
+        check(b.module(), value)?;
+    }
+    writeln!(output, "\n{}", sink.error_count()).unwrap();
+    output.extend_from_slice(sink.output());
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-selection-warnings")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
