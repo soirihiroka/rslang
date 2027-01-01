@@ -339,6 +339,13 @@ static int exerciseBuilder()
     std::cout << "array\t" << (array == equivalent) << '\t'
               << (array->getOperand(1) == signedLength) << '\n';
 
+    auto* generated = builder.getArrayType(floatType, unsignedLength);
+    auto* strided = builder.getArrayType(floatType, unsignedLength, signedLength);
+    std::cout << "generated-array\t" << (generated == equivalent) << '\t'
+              << (generated->getOperand(1) == unsignedLength) << '\t'
+              << (strided->getOperand(1) == unsignedLength) << '\t'
+              << (strided->getOperand(2) == signedLength) << '\n';
+
     auto* root = module->getModuleInst();
     auto* specRate = builder.getSpecConstRate();
     auto* constExpr = builder.getConstExprRate();

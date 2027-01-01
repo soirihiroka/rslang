@@ -28,7 +28,7 @@ pub fn legalize_mesh_output_types(module: &mut IrModule) -> Result<(), IrError> 
             };
             let element = inst.operands().next().ok_or(IrError::InvalidOperand)?;
             let count = inst.operands().nth(1).ok_or(IrError::InvalidOperand)?;
-            let array = b.get_array_type_base(IrOp::ArrayType, element, count, None)?;
+            let array = b.get_array_type(element, count, None)?;
             b.traverse_uses(mesh, |b, edge| {
                 if let Some(param) = b
                     .module()

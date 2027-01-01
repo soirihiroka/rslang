@@ -1944,6 +1944,22 @@ fn native_and_rust_builders_match_literal_bits_array_identity_and_specialization
     )
     .unwrap();
 
+    let generated = builder
+        .get_array_type(float_type, Some(unsigned_length), None)
+        .unwrap();
+    let strided = builder
+        .get_array_type(float_type, Some(unsigned_length), Some(signed_length))
+        .unwrap();
+    writeln!(
+        output,
+        "generated-array\t{}\t{}\t{}\t{}",
+        u8::from(generated == equivalent),
+        u8::from(builder.module().inst(generated).unwrap().operand(1) == Some(unsigned_length)),
+        u8::from(builder.module().inst(strided).unwrap().operand(1) == Some(unsigned_length)),
+        u8::from(builder.module().inst(strided).unwrap().operand(2) == Some(signed_length))
+    )
+    .unwrap();
+
     let spec_rate = builder.get_type(IrOp::SpecConstRate, &[]).unwrap();
     let const_expr = builder.get_type(IrOp::ConstExprRate, &[]).unwrap();
     let spec_int = builder

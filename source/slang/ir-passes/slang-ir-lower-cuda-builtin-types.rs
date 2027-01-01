@@ -115,7 +115,7 @@ fn lower_storage(
         }
         Shape::Vector { .. } => dim,
     };
-    let array = b.get_array_type_base(IrOp::ArrayType, element, Some(length), None)?;
+    let array = b.get_array_type(element, Some(length), None)?;
     b.create_struct_field(Some(structure), key, array)?;
     // Only matrix lowering publishes the inner array and key to callers.
     if matrix {
@@ -365,7 +365,7 @@ impl BuiltinTypeLoweringEnv {
         let count = array.checked_operand(1)?;
         let original_element = array.checked_operand(0)?;
         let element = self.lower(b, original_element, suffix)?;
-        let lowered = b.get_array_type_base(IrOp::ArrayType, element.lowered_type, count, None)?;
+        let lowered = b.get_array_type(element.lowered_type, count, None)?;
         let mut info = LoweredBuiltinTypeInfo::new(ty, lowered);
         converters(
             b,

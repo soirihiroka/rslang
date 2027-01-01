@@ -26,7 +26,7 @@ fn array_type(
     let vector = b.module().require(ty)?;
     let element = vector.checked_operand(0)?;
     let count = vector.checked_operand(1)?;
-    let array = b.get_array_type_base(IrOp::ArrayType, element, count, None)?;
+    let array = b.get_array_type(element, count, None)?;
     let name = b.get_string_value(b"CoopVec")?;
     b.add_decoration(array, IrOp::NameHintDecoration, &[Some(name)])?;
     types.insert(ty, array);

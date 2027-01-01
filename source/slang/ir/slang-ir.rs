@@ -3027,6 +3027,20 @@ impl IrBuilder<'_> {
         }
     }
 
+    /// The generated getArrayType passes lists to createIntrinsicInst.
+    /// Only fixed operands (as used by getArrayTypeBase) canonicalize the
+    /// count to an Int literal before interning.
+    pub fn get_array_type(
+        &mut self,
+        element: impl Into<Option<InstId>>,
+        count: Option<InstId>,
+        stride: Option<InstId>,
+    ) -> Result<InstId, IrError> {
+        let operands = [element.into(), count, stride];
+        let len = 2 + usize::from(stride.is_some());
+        self.create_inst(IrOp::ArrayType, None, &[], &[&operands[..len]])
+    }
+
     pub fn get_array_type_base(
         &mut self,
         op: IrOp,
