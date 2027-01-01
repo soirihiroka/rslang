@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-thread-switch-on-constant-phi.h"
 #include "slang/ir-passes/slang-ir-ssa.h"
 #include "slang/ir-passes/slang-ir-defer-buffer-load.h"
 #include "slang/ir-passes/slang-ir-redundancy-removal.h"
@@ -9919,6 +9920,150 @@ static int exerciseSSA()
     return 0;
 }
 
+
+static int exerciseSwitchThreading()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 22; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto boolean = b.getBoolType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto src = b.emitDebugSource(toSlice("switch.slang"), toSlice("if"), false);
+        IRType* param = i;
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(1, &param, boolean));
+        b.setInsertInto(f);
+        auto start = b.emitBlock();
+        auto x = b.emitParam(i);
+        auto cond = b.emitLess(x, one);
+        auto a = b.emitBlock();
+        auto c = b.emitBlock();
+        int depth = mode == 16   ? 127
+                    : mode == 17 ? 128
+                                 : (mode == 1 || mode == 2 || mode == 8 || mode == 9 ? 1 : 0);
+        std::vector<IRBlock*> via;
+        for (int j = 0; j < depth; j++)
+            via.push_back(b.emitBlock());
+        std::vector<IRInst*> dispatch, labels;
+        std::vector<IRBlock*> arms, bodies;
+        if (mode == 19 || mode == 20)
+        {
+            dispatch = {one, c};
+            for (int j = 2; j < (mode == 19 ? 64 : 65); j++)
+            {
+                auto val = b.getIntValue(j);
+                auto arm = b.emitBlock();
+                auto body = b.emitBlock();
+                dispatch.push_back(val);
+                dispatch.push_back(arm);
+                labels.push_back(val);
+                labels.push_back(body);
+                arms.push_back(arm);
+                bodies.push_back(body);
+            }
+        }
+        auto header = b.emitBlock();
+        auto first = b.emitBlock();
+        auto second = b.emitBlock();
+        auto other = b.emitBlock();
+        auto merge = b.emitBlock();
+        b.setInsertInto(start);
+        auto join = depth ? via.front() : header;
+        if (mode == 19 || mode == 20)
+            b.emitSwitch(x, merge, a, UInt(dispatch.size()), dispatch.data());
+        else
+            b.emitIfElse(cond, a, c, mode == 13 ? first : join);
+        for (size_t j = 0; j < arms.size(); j++)
+        {
+            b.setInsertInto(arms[j]);
+            b.emitBranch(join, 1, &labels[j * 2]);
+            b.setInsertInto(bodies[j]);
+            IRInst* value = b.emitLess(x, labels[j * 2]);
+            b.emitBranch(merge, 1, &value);
+        }
+        b.setInsertInto(a);
+        IRInst* tag = zero;
+        b.emitBranch(join, 1, &tag);
+        b.setInsertInto(c);
+        tag = one;
+        if (mode == 3)
+            tag = zero;
+        if (mode == 4)
+            tag = two;
+        if (mode == 5)
+            tag = x;
+        b.emitBranch(join, 1, &tag);
+        for (int j = 0; j < depth; j++)
+        {
+            b.setInsertInto(via[j]);
+            IRInst* arg = b.emitParam(i);
+            if (mode == 2)
+                b.emitDebugLine(src, 1, 1, 0, 1);
+            if (mode == 8)
+                b.emitAdd(i, x, one);
+            if (mode == 9)
+                b.emitAdd(i, arg, one);
+            b.emitBranch(j + 1 == depth ? header : via[j + 1], 1, &arg);
+        }
+        b.setInsertInto(header);
+        auto selector = b.emitParam(i);
+        if (mode == 6)
+            b.emitAdd(i, selector, one);
+        if (mode == 7)
+            b.emitStore(b.emitVar(i), x);
+        auto extra = b.emitAdd(i, x, two);
+        IRInst* cases[] = {zero, first, one, second};
+        if (mode == 10)
+            cases[2] = x;
+        if (mode == 11)
+            cases[3] = first;
+        labels.insert(labels.begin(), cases, cases + 4);
+        b.emitSwitch(
+            selector,
+            merge,
+            mode == 12 || mode == 21 ? merge : other,
+            mode == 18 ? 0 : UInt(labels.size()),
+            labels.data());
+        auto finish = [&](IRInst* value)
+        {
+            IRInst* args[] = {value, x};
+            b.emitBranch(merge, mode == 15 ? 2 : 1, args);
+        };
+        b.setInsertInto(first);
+        IRInst* result = b.emitLess(mode == 14 ? extra : x, two);
+        finish(result);
+        b.setInsertInto(second);
+        result = b.emitLess(zero, x);
+        finish(result);
+        b.setInsertInto(other);
+        if (mode == 12 || mode == 21)
+            b.emitUnreachable();
+        else
+        {
+            result = b.emitLess(one, extra);
+            finish(result);
+        }
+        b.setInsertInto(merge);
+        auto joined = b.emitParam(boolean);
+        if (mode == 15)
+            b.emitParam(i);
+        b.emitReturn(mode == 21 ? b.emitLess(extra, two) : joined);
+        auto changed = threadSwitchOnConstantPhi(m);
+        std::cout << mode << " " << int(changed) << "\n";
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -10011,6 +10156,8 @@ int main(int argc, char** argv)
         return exerciseDeferredLoads();
     if (argc == 2 && std::strcmp(argv[1], "ir-ssa") == 0)
         return exerciseSSA();
+    if (argc == 2 && std::strcmp(argv[1], "ir-switch-threading") == 0)
+        return exerciseSwitchThreading();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

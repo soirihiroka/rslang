@@ -15559,3 +15559,172 @@ fn native_and_rust_match_ssa_construction() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_switch_threading() -> Result<(), crate::ir::IrError> {
+    use crate::{ir::IrBuilder, ir_thread_switch_on_constant_phi::thread_switch_on_constant_phi};
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..22 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let boolean = b.get_type(IrOp::BoolType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let src = b.emit_debug_source(b"switch.slang", b"if", false)?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(boolean, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let start = b.emit_block()?;
+        let x = b.emit_param(Some(i))?;
+        let cond = b.emit_less(x, one)?;
+        let a = b.emit_block()?;
+        let c = b.emit_block()?;
+        let depth = match mode {
+            16 => 127,
+            17 => 128,
+            1 | 2 | 8 | 9 => 1,
+            _ => 0,
+        };
+        let mut via = Vec::new();
+        for _ in 0..depth {
+            via.push(b.emit_block()?);
+        }
+        let mut dispatch = vec![Some(one), Some(c)];
+        let mut additional = Vec::new();
+        if mode == 19 || mode == 20 {
+            for j in 2..if mode == 19 { 64 } else { 65 } {
+                let value = b.get_default_int_value(j)?;
+                let arm = b.emit_block()?;
+                let body = b.emit_block()?;
+                dispatch.extend([Some(value), Some(arm)]);
+                additional.push((value, arm, body));
+            }
+        }
+        let header = b.emit_block()?;
+        let first = b.emit_block()?;
+        let second = b.emit_block()?;
+        let other = b.emit_block()?;
+        let merge = b.emit_block()?;
+        b.set_insert_location(InsertLocation::AtEnd(start));
+        let join = via.first().copied().unwrap_or(header);
+        if mode == 19 || mode == 20 {
+            b.emit_switch(x, merge, a, &dispatch)?;
+        } else {
+            b.emit_if_else(cond, a, c, if mode == 13 { first } else { join })?;
+        }
+        for &(value, arm, body) in &additional {
+            b.set_insert_location(InsertLocation::AtEnd(arm));
+            b.emit_branch(join, &[Some(value)])?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            let result = b.emit_less(x, value)?;
+            b.emit_branch(merge, &[Some(result)])?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(a));
+        b.emit_branch(join, &[Some(zero)])?;
+        b.set_insert_location(InsertLocation::AtEnd(c));
+        let tag = match mode {
+            3 => zero,
+            4 => two,
+            5 => x,
+            _ => one,
+        };
+        b.emit_branch(join, &[Some(tag)])?;
+        for (j, &block) in via.iter().enumerate() {
+            b.set_insert_location(InsertLocation::AtEnd(block));
+            let arg = b.emit_param(Some(i))?;
+            if mode == 2 {
+                b.emit_debug_line(src, 1, 1, 0, 1)?;
+            }
+            if mode == 8 {
+                b.emit_add(i, x, one)?;
+            }
+            if mode == 9 {
+                b.emit_add(i, arg, one)?;
+            }
+            b.emit_branch(via.get(j + 1).copied().unwrap_or(header), &[Some(arg)])?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(header));
+        let selector = b.emit_param(Some(i))?;
+        if mode == 6 {
+            b.emit_add(i, selector, one)?;
+        }
+        if mode == 7 {
+            let var = b.emit_var(i, None)?;
+            b.emit_store(var, x)?;
+        }
+        let extra = b.emit_add(i, x, two)?;
+        let mut cases = [
+            zero,
+            first,
+            if mode == 10 { x } else { one },
+            if mode == 11 { first } else { second },
+        ]
+        .map(Some)
+        .to_vec();
+        for (value, _, body) in additional {
+            cases.extend([Some(value), Some(body)]);
+        }
+        b.emit_switch(
+            selector,
+            merge,
+            if mode == 12 || mode == 21 { merge } else { other },
+            if mode == 18 { &[] } else { &cases },
+        )?;
+        let finish = |b: &mut IrBuilder<'_>, value| {
+            let args = [Some(value), Some(x)];
+            b.emit_branch(merge, &args[..if mode == 15 { 2 } else { 1 }])
+        };
+        b.set_insert_location(InsertLocation::AtEnd(first));
+        let result = b.emit_less(if mode == 14 { extra } else { x }, two)?;
+        finish(&mut b, result)?;
+        b.set_insert_location(InsertLocation::AtEnd(second));
+        let result = b.emit_less(zero, x)?;
+        finish(&mut b, result)?;
+        b.set_insert_location(InsertLocation::AtEnd(other));
+        if mode == 12 || mode == 21 {
+            b.emit_unreachable()?;
+        } else {
+            let result = b.emit_less(one, extra)?;
+            finish(&mut b, result)?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(merge));
+        let joined = b.emit_param(Some(boolean))?;
+        if mode == 15 {
+            b.emit_param(Some(i))?;
+        }
+        let returned = if mode == 21 { b.emit_less(extra, two)? } else { joined };
+        b.emit_return_value(Some(returned))?;
+        let changed = thread_switch_on_constant_phi(&mut m)?;
+        match mode {
+            0 | 16 | 19 => assert!(changed, "mode {mode}"),
+            17 | 20 | 21 => assert!(!changed, "mode {mode}"),
+            _ => {}
+        }
+        writeln!(output, "{mode} {}", u8::from(changed)).unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-switch-threading")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
