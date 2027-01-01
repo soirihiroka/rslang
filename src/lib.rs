@@ -216,6 +216,12 @@ pub mod ir_lower_glsl_ssbo_types;
 #[path = "../source/slang/ir-passes/slang-ir-lower-coopvec.rs"]
 pub mod ir_lower_coopvec;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-l-value-cast.rs"]
+pub mod ir_lower_l_value_cast;
+
+#[path = "../source/slang/ir-passes/slang-ir-legalize-image-subscript.rs"]
+pub mod ir_legalize_image_subscript;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

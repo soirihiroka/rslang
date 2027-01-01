@@ -7455,13 +7455,13 @@ impl IrBuilder<'_> {
         &mut self,
         ty: Option<InstId>,
         base: InstId,
-        source: InstId,
+        source: impl Into<Option<InstId>>,
         indices: &[Option<InstId>],
     ) -> Result<InstId, IrError> {
         self.emit_with_operand_lists(
             IrOp::SwizzleSet,
             ty,
-            &[Some(base), Some(source)],
+            &[Some(base), source.into()],
             &[indices],
         )
     }

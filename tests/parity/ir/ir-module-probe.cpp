@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-l-value-cast.h"
+#include "slang/ir-passes/slang-ir-legalize-image-subscript.h"
 #include "slang/ir-passes/slang-ir-lower-glsl-ssbo-types.h"
 #include "slang/ir-passes/slang-ir-lower-coopvec.h"
 #include "slang/ir-passes/slang-ir-legalize-vector-types.h"
@@ -5954,6 +5956,132 @@ static int exerciseBufferAndCoop()
     return 0;
 }
 
+static int exerciseStoreLegalization()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto linkage = session->getBuiltinLinkage();
+    RefPtr<Module> program = new Module(linkage);
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("image.slang"),
+        String("rwTexture\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    for (auto target : {CodeGenTarget::HLSL, CodeGenTarget::CPPSource, CodeGenTarget::GLSL})
+    {
+        TargetRequest request(linkage, target);
+        TargetProgram tp(program, &request);
+        for (int mode = 0; mode < 5; ++mode)
+        {
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            b.setInsertInto(m->getModuleInst());
+            auto i = b.getIntType();
+            auto u = b.getUIntType();
+            IRType* from = i;
+            IRType* to = mode == 1 ? b.getFloatType() : static_cast<IRType*>(u);
+            if (mode == 2)
+            {
+                from = b.getVectorType(i, 2);
+                to = b.getVectorType(u, 2);
+            }
+            if (mode == 3)
+            {
+                IRInst* dims[] = {i, b.getIntValue(2), b.getIntValue(3), b.getIntValue(u, 0)};
+                from = b.getType(kIROp_MatrixType, 4, dims);
+                dims[0] = u;
+                dims[1] = b.getIntValue(4);
+                to = b.getType(kIROp_MatrixType, 4, dims);
+            }
+            auto src = b.getPtrType(from);
+            auto dst = b.getPtrType(to);
+            IRType* params[] = {src, to};
+            auto f = b.createFunc();
+            f->setFullType(b.getFuncType(2, params, to));
+            b.setInsertInto(f);
+            b.emitBlock();
+            IRInst* p = b.emitParam(src);
+            auto val = b.emitParam(to);
+            b.addNameHintDecoration(p, toSlice("destination"));
+            auto casted = b.emitIntrinsicInst(
+                dst,
+                mode == 4 ? kIROp_OutImplicitCast : kIROp_InOutImplicitCast,
+                1,
+                &p);
+            if (mode == 0 && target == CodeGenTarget::HLSL)
+            {
+                auto flags = b.emitOutImplicitCast(i, b.getIntValue(3));
+                b.emitIntrinsicInst(i, kIROp_GetEnumBarrierMemoryTypeFlags, 1, &flags);
+            }
+            if (mode == 0 && target == CodeGenTarget::GLSL)
+            {
+                IRInst* empty[] = {nullptr};
+                auto ptr = b.getType(kIROp_PtrType, 1, empty);
+                b.emitOutImplicitCast(ptr, p);
+            }
+            b.emitStore(casted, val);
+            b.emitReturn(b.emitLoad(casted));
+            lowerLValueCast(m, &tp);
+            showFunction(f, sources);
+        }
+    }
+    for (int mode = 0; mode < 9; ++mode)
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        bool metal = mode == 5 || mode == 6;
+        TargetRequest request(linkage, metal ? CodeGenTarget::Metal : CodeGenTarget::GLSL);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto u = b.getUIntType();
+        auto v = b.getVoidType();
+        auto scalar = b.getFloatType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto shape = b.getType(kIROp_TextureShape2DType);
+        auto texel = b.getVectorType(scalar, mode == 1 ? 4 : mode == 8 ? 0 : 2);
+        auto coordTy = b.getVectorType(i, metal ? 3 : 2);
+        IRInst* textureArgs[] =
+            {texel, shape, metal ? one : zero, mode >= 6 ? one : zero, zero, one, zero, zero, zero};
+        auto texture = b.getType(kIROp_TextureType, 9, textureArgs);
+        auto image = b.createGlobalParam(texture);
+        image->sourceLoc = view->getRange().begin;
+        IRType* params[] = {coordTy, texel, scalar, u};
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(4, params, v));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto coord = b.emitParam(coordTy);
+        auto value = b.emitParam(texel);
+        auto lane = b.emitParam(scalar);
+        auto index = b.emitParam(u);
+        IRInst* subArgs[] = {image, coord, mode >= 6 ? one : nullptr};
+        auto addr = b.emitIntrinsicInst(b.getPtrType(texel), kIROp_ImageSubscript, 3, subArgs);
+        if (mode == 2 || mode == 3 || mode == 5 || mode == 7 || mode == 8)
+        {
+            IRInst* args[] = {addr, mode == 2 ? one : mode == 8 ? nullptr : static_cast<IRInst*>(index)};
+            auto component =
+                b.emitIntrinsicInst(b.getPtrType(scalar), kIROp_GetElementPtr, 2, args);
+            b.emitStore(component, lane);
+        }
+        else if (mode == 4)
+        {
+            IRInst* args[] = {addr, value, one, zero};
+            b.emitIntrinsicInst(nullptr, kIROp_SwizzledStore, 4, args);
+        }
+        else
+            b.emitStore(addr, value);
+        b.emitReturn();
+        legalizeImageSubscript(m, &request, &sink);
+        std::cout << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5982,6 +6110,8 @@ int main(int argc, char** argv)
         return exerciseShapeLegalization();
     if (argc == 2 && std::strcmp(argv[1], "ir-buffer-coop") == 0)
         return exerciseBufferAndCoop();
+    if (argc == 2 && std::strcmp(argv[1], "ir-store-legalization") == 0)
+        return exerciseStoreLegalization();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

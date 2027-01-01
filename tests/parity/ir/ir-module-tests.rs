@@ -10151,3 +10151,170 @@ fn native_and_rust_match_ssbo_and_cooperative_vectors() -> Result<(), crate::ir:
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_l_value_casts_and_image_stores() -> Result<(), crate::ir::IrDiagnosticError>
+{
+    use crate::{
+        diagnostic_sink::DiagnosticSink, ir::IrBuilder,
+        ir_legalize_image_subscript::legalize_image_subscript,
+        ir_lower_l_value_cast::lower_l_value_cast, profile::SourceLanguage,
+        type_text_util::compile_target as target,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"image.slang".to_vec()),
+        b"rwTexture\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let mut output = Vec::new();
+    for language in [
+        SourceLanguage::HLSL,
+        SourceLanguage::CPP,
+        SourceLanguage::GLSL,
+    ] {
+        for mode in 0..5 {
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let u = b.get_type(IrOp::UIntType, &[])?;
+            let (from, to) = match mode {
+                1 => (i, b.get_type(IrOp::FloatType, &[])?),
+                2 => (b.get_vector_type(i, 2)?, b.get_vector_type(u, 2)?),
+                3 => {
+                    let two = b.get_default_int_value(2)?;
+                    let three = b.get_default_int_value(3)?;
+                    let layout = b.get_int_value(u, 0)?;
+                    let from = b.get_type(IrOp::MatrixType, &[i, two, three, layout].map(Some))?;
+                    let four = b.get_default_int_value(4)?;
+                    let to = b.get_type(IrOp::MatrixType, &[u, four, three, layout].map(Some))?;
+                    (from, to)
+                }
+                _ => (i, u),
+            };
+            let src = b.get_type(IrOp::PtrType, &[Some(from)])?;
+            let dst = b.get_type(IrOp::PtrType, &[Some(to)])?;
+            let f = b.create_func()?;
+            let sig = b.get_func_type(to, &[src, to], None)?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let p = b.emit_param(Some(src))?;
+            let val = b.emit_param(Some(to))?;
+            let name = b.get_string_value(b"destination")?;
+            b.add_decoration(p, IrOp::NameHintDecoration, &[Some(name)])?;
+            let cast = b.emit_inst(
+                if mode == 4 {
+                    IrOp::OutImplicitCast
+                } else {
+                    IrOp::InOutImplicitCast
+                },
+                Some(dst),
+                &[Some(p)],
+            )?;
+            if mode == 0 && language == SourceLanguage::HLSL {
+                let three = b.get_default_int_value(3)?;
+                let flags = b.emit_out_implicit_cast(i, three)?;
+                b.emit_inst(IrOp::GetEnumBarrierMemoryTypeFlags, Some(i), &[Some(flags)])?;
+            }
+            if mode == 0 && language == SourceLanguage::GLSL {
+                let ptr = b.get_type(IrOp::PtrType, &[None])?;
+                b.emit_out_implicit_cast(ptr, p)?;
+            }
+            b.emit_store(cast, val)?;
+            let read = b.emit_load(cast)?;
+            b.emit_return_value(Some(read))?;
+            lower_l_value_cast(&mut m, language)?;
+            show_function(&m, f, &sources, &mut output);
+        }
+    }
+    for mode in 0..9 {
+        let mut m = IrModule::new();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let metal = mode == 5 || mode == 6;
+        let target = if metal { target::METAL } else { target::GLSL };
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let scalar = b.get_type(IrOp::FloatType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+        let width = match mode { 1 => 4, 8 => 0, _ => 2 };
+        let texel = b.get_vector_type(scalar, width)?;
+        let coord_ty = b.get_vector_type(i, if metal { 3 } else { 2 })?;
+        let args = [
+            texel,
+            shape,
+            if metal { one } else { zero },
+            if mode >= 6 { one } else { zero },
+            zero,
+            one,
+            zero,
+            zero,
+            zero,
+        ];
+        let texture = b.get_type(IrOp::TextureType, &args.map(Some))?;
+        let image = b.create_global_param(Some(texture))?;
+        b.set_inst_source_loc(image, view.read().unwrap().range().loc_at(0).unwrap())?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(v, &[coord_ty, texel, scalar, u], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let coord = b.emit_param(Some(coord_ty))?;
+        let value = b.emit_param(Some(texel))?;
+        let lane = b.emit_param(Some(scalar))?;
+        let index = b.emit_param(Some(u))?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(texel)])?;
+        let addr = b.emit_inst(
+            IrOp::ImageSubscript,
+            Some(ptr),
+            &[Some(image), Some(coord), (mode >= 6).then_some(one)],
+        )?;
+        if matches!(mode, 2 | 3 | 5 | 7 | 8) {
+            let ptr = b.get_type(IrOp::PtrType, &[Some(scalar)])?;
+            let component = b.emit_inst(
+                IrOp::GetElementPtr,
+                Some(ptr),
+                &[Some(addr), (mode != 8).then_some(if mode == 2 { one } else { index })],
+            )?;
+            b.emit_store(component, lane)?;
+        } else if mode == 4 {
+            b.emit_inst(
+                IrOp::SwizzledStore,
+                None,
+                &[addr, value, one, zero].map(Some),
+            )?;
+        } else {
+            b.emit_store(addr, value)?;
+        }
+        b.emit_return()?;
+        legalize_image_subscript(&mut m, target, &mut sink)?;
+        writeln!(output, "{}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-store-legalization")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
