@@ -11761,3 +11761,151 @@ fn layout_size_product_observes_sentinels_and_overflow() {
     assert_eq!(Size::from_raw(Size::MAX_FINITE) * two, Size::INVALID);
     assert_eq!(Size::from_raw(Size::INVALID.raw() / 2) * two, Size::INVALID);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_entry_point_decorations() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_entry_point_decorations::{
+            check_entry_point_decorations, convert_output_topology_string_to_enum,
+        },
+        profile::Stage,
+        type_text_util::compile_target as target,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"decorations.slang".to_vec()),
+        b"main\nwave\npost\ntopology\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    let mut output = Vec::new();
+    for target in [
+        target::HLSL,
+        target::GLSL,
+        target::SPIRV,
+        target::SPIRV_ASM,
+        target::METAL,
+        target::METAL_LIB,
+        target::METAL_LIB_ASM,
+        target::CUDA_SOURCE,
+        target::CUDA_HEADER,
+        target::PTX,
+        target::WGSL,
+        target::WGSL_SPIRV,
+        target::WGSL_SPIRV_ASM,
+    ] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let name = b.get_string_value(b"main")?;
+        let entry = |b: &mut IrBuilder<'_>, stage: Stage| -> Result<InstId, IrError> {
+            let f = b.create_func()?;
+            b.set_inst_source_loc(f, loc(0))?;
+            let stage = b.get_default_int_value(i64::from(stage.raw()))?;
+            b.add_decoration(
+                f,
+                IrOp::EntryPointDecoration,
+                &[stage, name, name].map(Some),
+            )?;
+            Ok(f)
+        };
+        write!(
+            output,
+            "{}",
+            convert_output_topology_string_to_enum(b"TrIaNgLe\0suffix") as i32
+        )
+        .unwrap();
+        for (index, spelling) in [
+            "PoInT",
+            "LINE",
+            "Triangle",
+            "TRIANGLE_CW",
+            "triangle_ccw",
+            "quads",
+            "line ",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let kind = convert_output_topology_string_to_enum(spelling.as_bytes());
+            write!(output, "{}", kind as i32).unwrap();
+            let stage = if index % 2 == 1 {
+                Stage::Domain
+            } else {
+                Stage::Hull
+            };
+            let mut add = |stage| -> Result<(), IrError> {
+                let f = entry(&mut b, stage)?;
+                let text = b.get_string_value(spelling.as_bytes())?;
+                let code = b.get_default_int_value(i64::from(kind as i32))?;
+                let decor =
+                    b.add_decoration(f, IrOp::OutputTopologyDecoration, &[text, code].map(Some))?;
+                b.set_inst_source_loc(decor, loc(15))
+            };
+            add(stage)?;
+            if matches!(
+                target,
+                target::HLSL
+                    | target::GLSL
+                    | target::SPIRV
+                    | target::SPIRV_ASM
+                    | target::METAL
+                    | target::METAL_LIB
+                    | target::METAL_LIB_ASM
+            ) {
+                add(Stage::Mesh)?;
+            }
+        }
+        let plain = b.create_func()?;
+        let post = b.add_decoration(plain, IrOp::PostDepthCoverageDecoration, &[])?;
+        b.set_inst_source_loc(post, loc(0))?;
+        let fragment = entry(&mut b, Stage::Fragment)?;
+        let post = b.add_decoration(fragment, IrOp::PostDepthCoverageDecoration, &[])?;
+        b.set_inst_source_loc(post, loc(10))?;
+        let one = b.get_default_int_value(1)?;
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let expr = b.emit_add(i, one, one)?;
+        for n in 0..6 {
+            let f = entry(&mut b, Stage::Compute)?;
+            let wave = if n == 3 {
+                expr
+            } else {
+                b.get_default_int_value(if n == 1 { 32 } else { 64 })?
+            };
+            if n != 2 {
+                let x = if n == 4 {
+                    expr
+                } else {
+                    b.get_default_int_value(if n == 5 { 128 } else { 48 })?
+                };
+                b.add_num_threads_decoration(f, x, one, one)?;
+            }
+            let decor = b.add_wave_size_decoration(f, wave)?;
+            b.set_inst_source_loc(decor, loc(5))?;
+        }
+        check_entry_point_decorations(&m, target, &mut sink)?;
+        writeln!(output, " {}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-entry-decorations")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-entry-point-decorations.h"
 #include "slang/ir-passes/slang-ir-lower-combined-texture-sampler.h"
 #include "slang/ir-passes/slang-ir-variable-scope-correction.h"
 #include "slang/ir-passes/slang-ir-addr-inst-elimination.h"
@@ -7065,6 +7066,101 @@ static int exerciseCombinedSamplers()
     return 0;
 }
 
+static int exerciseEntryDecorations()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("decorations.slang"),
+        String("main\nwave\npost\ntopology\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int n) { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + n); };
+    for (auto target :
+         {CodeGenTarget::HLSL,
+          CodeGenTarget::GLSL,
+          CodeGenTarget::SPIRV,
+          CodeGenTarget::SPIRVAssembly,
+          CodeGenTarget::Metal,
+          CodeGenTarget::MetalLib,
+          CodeGenTarget::MetalLibAssembly,
+          CodeGenTarget::CUDASource,
+          CodeGenTarget::CUDAHeader,
+          CodeGenTarget::PTX,
+          CodeGenTarget::WGSL,
+          CodeGenTarget::WGSLSPIRV,
+          CodeGenTarget::WGSLSPIRVAssembly})
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto name = b.getStringValue(toSlice("main"));
+        auto entry = [&](Stage stage)
+        {
+            auto f = b.createFunc();
+            f->sourceLoc = loc(0);
+            b.addDecoration(
+                f,
+                kIROp_EntryPointDecoration,
+                b.getIntValue((IRIntegerValue)stage),
+                name,
+                name);
+            return f;
+        };
+        const char embedded[] = "TrIaNgLe\0suffix";
+        std::cout << int(convertOutputTopologyStringToEnum(
+            String(embedded, embedded + sizeof(embedded) - 1)));
+        int index = 0;
+        for (auto spelling :
+             {"PoInT", "LINE", "Triangle", "TRIANGLE_CW", "triangle_ccw", "quads", "line "})
+        {
+            auto kind = convertOutputTopologyStringToEnum(String(spelling));
+            std::cout << int(kind);
+            Stage stage = index % 2 ? Stage::Domain : Stage::Hull;
+            auto add = [&](IRFunc* f)
+            {
+                b.addDecoration(
+                     f,
+                     kIROp_OutputTopologyDecoration,
+                     b.getStringValue(UnownedStringSlice(spelling, std::strlen(spelling))),
+                     b.getIntValue((IRIntegerValue)kind))
+                    ->sourceLoc = loc(15);
+            };
+            add(entry(stage));
+            if (target == CodeGenTarget::HLSL || target == CodeGenTarget::GLSL ||
+                target == CodeGenTarget::SPIRV || target == CodeGenTarget::SPIRVAssembly ||
+                target == CodeGenTarget::Metal || target == CodeGenTarget::MetalLib ||
+                target == CodeGenTarget::MetalLibAssembly)
+                add(entry(Stage::Mesh));
+            ++index;
+        }
+        auto plain = b.createFunc();
+        b.addDecoration(plain, kIROp_PostDepthCoverageDecoration)->sourceLoc = loc(0);
+        b.addDecoration(entry(Stage::Fragment), kIROp_PostDepthCoverageDecoration)->sourceLoc =
+            loc(10);
+        auto one = b.getIntValue(1);
+        auto expr = b.emitAdd(b.getIntType(), one, one);
+        for (int n = 0; n < 6; ++n)
+        {
+            auto f = entry(Stage::Compute);
+            auto wave = n == 3 ? expr : b.getIntValue(n == 1 ? 32 : 64);
+            if (n != 2)
+                b.addNumThreadsDecoration(
+                    f,
+                    n == 4 ? expr : b.getIntValue(n == 5 ? 128 : 48),
+                    one,
+                    one);
+            b.addWaveSizeDecoration(f, wave)->sourceLoc = loc(5);
+        }
+        checkEntryPointDecorations(m, target, &sink);
+        std::cout << ' ' << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -7113,6 +7209,8 @@ int main(int argc, char** argv)
         return exerciseLoopScopes();
     if (argc == 2 && std::strcmp(argv[1], "ir-combined-samplers") == 0)
         return exerciseCombinedSamplers();
+    if (argc == 2 && std::strcmp(argv[1], "ir-entry-decorations") == 0)
+        return exerciseEntryDecorations();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

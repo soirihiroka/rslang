@@ -18,6 +18,10 @@ pub(crate) fn is_wgpu_target(target: i32) -> bool {
     )
 }
 
+pub(crate) fn is_khronos_target(target: i32) -> bool {
+    matches!(target, target::GLSL | target::SPIRV | target::SPIRV_ASM)
+}
+
 pub fn check_for_missing_returns(
     module: &IrModule,
     sink: &mut DiagnosticSink,
@@ -25,8 +29,7 @@ pub fn check_for_missing_returns(
     target: i32,
     diagnose_warning: bool,
 ) -> Result<(), IrDiagnosticError> {
-    let requires_return = matches!(target, target::GLSL | target::SPIRV | target::SPIRV_ASM)
-        || is_wgpu_target(target);
+    let requires_return = is_khronos_target(target) || is_wgpu_target(target);
     let mut pending = vec![module.root()];
     while let Some(id) = pending.pop() {
         if let Some(code) = module.match_id_through_attributed_type(Some(id), |op| {

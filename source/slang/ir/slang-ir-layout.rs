@@ -115,12 +115,15 @@ impl LayoutTarget {
     }
 }
 
+pub(crate) fn is_cuda_target(target: i32) -> bool {
+    matches!(
+        target,
+        target::CUDA_SOURCE | target::CUDA_HEADER | target::PTX
+    )
+}
+
 pub(crate) fn cpu_or_cuda(target: i32) -> bool {
-    ArtifactDesc::for_compile_target(target).is_cpu_like_target()
-        || matches!(
-            target,
-            target::CUDA_SOURCE | target::CUDA_HEADER | target::PTX
-        )
+    ArtifactDesc::for_compile_target(target).is_cpu_like_target() || is_cuda_target(target)
 }
 
 pub(crate) fn is_metal_target(target: i32) -> bool {
