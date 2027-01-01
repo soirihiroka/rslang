@@ -8506,11 +8506,12 @@ impl IrBuilder<'_> {
 }
 
 impl IrInst {
+    pub(crate) fn checked_operand(&self, index: usize) -> Result<Option<InstId>, IrError> {
+        self.operands().nth(index).ok_or(IrError::InvalidOperand)
+    }
+
     pub(crate) fn required_operand(&self, index: usize) -> Result<InstId, IrError> {
-        self.operands()
-            .nth(index)
-            .flatten()
-            .ok_or(IrError::InvalidOperand)
+        self.checked_operand(index)?.ok_or(IrError::InvalidOperand)
     }
 }
 

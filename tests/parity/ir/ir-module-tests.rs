@@ -8555,3 +8555,175 @@ fn native_and_rust_match_source_emitter_base() -> Result<(), crate::ir::IrError>
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_parameter_copy_and_generic_rewrites() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        capability::CapabilitySet, ir::IrBuilder,
+        ir_remove_unused_generic_param::remove_unused_generic_param,
+        ir_undo_param_copy::undo_parameter_copy,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for mode in 0..8 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+        let callee = b.create_func()?;
+        let ty = b.get_func_type(v, &[ptr], None)?;
+        b.set_full_type(callee, ty)?;
+        let f = b.create_func()?;
+        let ty = b.get_func_type(i, &[ptr], None)?;
+        b.set_full_type(f, ty)?;
+        b.add_decoration(f, IrOp::KeepAliveDecoration, &[])?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let p = b.emit_param(Some(ptr))?;
+        let temp = b.emit_var(i, None)?;
+        if mode != 2 {
+            let op = if mode == 1 {
+                IrOp::TempCallArgImmutableVarDecoration
+            } else {
+                IrOp::TempCallArgVarDecoration
+            };
+            b.add_decoration(temp, op, &[])?;
+        }
+        match mode {
+            3 => {
+                b.emit_var(i, None)?;
+            }
+            4 => {
+                b.emit_call(Some(v), callee, &[Some(p)])?;
+            }
+            5 => {
+                let one = b.get_default_int_value(1)?;
+                b.emit_store(temp, one)?;
+            }
+            7 => {
+                b.emit_store(temp, None)?;
+            }
+            _ => {}
+        }
+        let initial = b.emit_load(p)?;
+        b.emit_store(temp, initial)?;
+        b.emit_call(Some(v), callee, &[Some(temp)])?;
+        if mode == 6 {
+            let next = b.create_block()?;
+            b.emit_branch(next, &[])?;
+            b.insert_block(next)?;
+        }
+        let copied = b.emit_load(temp)?;
+        b.emit_store(p, copied)?;
+        let two = b.get_default_int_value(2)?;
+        b.emit_store(p, two)?;
+        let value = b.emit_load(temp)?;
+        b.emit_return_value(Some(value))?;
+        undo_parameter_copy(&mut m)?;
+        show_function(&m, f, &sources, &mut output);
+    }
+    for mode in 0..6 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let kind = b.get_type(IrOp::TypeKind, &[])?;
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let g = b.emit_generic()?;
+        b.set_insert_location(InsertLocation::AtEnd(g));
+        b.emit_block()?;
+        let a = b.emit_param(Some(kind))?;
+        let middle = b.emit_param(Some(kind))?;
+        let c = b.emit_param(Some(kind))?;
+        let result = match mode {
+            4 => b.get_func_type(i, &[], None)?,
+            1 => b.create_class_type()?,
+            _ => b.create_struct_type()?,
+        };
+        if mode == 1 || mode == 5 {
+            for param in [a, c, middle]
+                .into_iter()
+                .take(if mode == 1 { 2 } else { 3 })
+            {
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(result), key, param)?;
+            }
+        }
+        if mode == 3 {
+            b.add_target_intrinsic_decoration(result, &CapabilitySet::default(), b"native", None)?;
+        }
+        b.emit_return_value(Some(result))?;
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let args = [
+            i,
+            b.get_type(IrOp::BoolType, &[])?,
+            b.get_type(IrOp::FloatType, &[])?,
+        ]
+        .map(Some);
+        let spec = b.emit_specialize(Some(kind), g, &args)?;
+        b.add_decoration(spec, IrOp::KeepAliveDecoration, &[])?;
+        let user = b.create_global_param(Some(spec))?;
+        if mode == 2 {
+            let iface = b.create_interface_type(&[])?;
+            b.create_witness_table(iface, Some(spec))?;
+        }
+        let later = b.emit_generic()?;
+        b.set_insert_location(InsertLocation::AtEnd(later));
+        b.emit_block()?;
+        if mode < 3 {
+            b.emit_param(Some(kind))?;
+        }
+        let marker = b.create_struct_type()?;
+        b.emit_return_value(Some(marker))?;
+        let changed = remove_unused_generic_param(&mut m)?;
+        let live = m.require(user)?.full_type().unwrap();
+        let params = if m.inst(g).is_some() {
+            m.entry_params(g)?.count()
+        } else {
+            0
+        };
+        write!(
+            output,
+            "{}{}{}{}{}{}{}",
+            u8::from(changed),
+            u8::from(m.require(result)?.parent() == Some(root)),
+            params,
+            u8::from(m.require(marker)?.parent() == Some(root)),
+            u8::from(live == result),
+            u8::from(live == spec),
+            u8::from(
+                m.find_decoration(live, IrOp::KeepAliveDecoration)?
+                    .is_some()
+            )
+        )
+        .unwrap();
+        let inst = m.require(live)?;
+        if inst.op() == IrOp::Specialize {
+            write!(output, "{}", inst.operand_count() - 1).unwrap();
+            for arg in inst.operands().skip(1) {
+                write!(output, "{}", args.iter().position(|&v| v == arg).unwrap()).unwrap();
+            }
+        }
+        output.push(b'\n');
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-parameter-rewrites")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

@@ -156,6 +156,12 @@ pub mod ir_insts_info;
 #[path = "../source/slang/ir/slang-ir-insts-stable-names.rs"]
 pub mod ir_insts_stable_names;
 
+#[path = "../source/slang/ir-passes/slang-ir-remove-unused-generic-param.rs"]
+pub mod ir_remove_unused_generic_param;
+
+#[path = "../source/slang/ir-passes/slang-ir-undo-param-copy.rs"]
+pub mod ir_undo_param_copy;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

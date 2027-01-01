@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-remove-unused-generic-param.h"
+#include "slang/ir-passes/slang-ir-undo-param-copy.h"
 #include "slang/ir-passes/slang-ir-call-graph.h"
 #include "slang/ir-passes/slang-ir-check-optional-none-usage.h"
 #include "slang/ir-passes/slang-ir-check-push-constant-blocks.h"
@@ -4811,12 +4813,141 @@ static int exerciseEmitterBase()
     return 0;
 }
 
+static int exerciseParameterRewrites()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    // Direct inout forwarding, immutable temps, unmarked temps, two scan
+    // barriers, a non-load initializer, and a later block with copy-back.
+    for (int mode = 0; mode < 8; ++mode)
+    {
+        auto module = IRModule::create(session);
+        auto root = module->getModuleInst();
+        IRBuilder b(module);
+        b.setInsertInto(root);
+        auto i = b.getIntType();
+        auto v = b.getVoidType();
+        IRType* args[] = {b.getPtrType(i)};
+        auto callee = b.createFunc();
+        callee->setFullType(b.getFuncType(1, args, v));
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(1, args, i));
+        b.addDecoration(f, kIROp_KeepAliveDecoration);
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto p = b.emitParam(args[0]);
+        auto tmp = b.emitVar(i);
+        if (mode != 2)
+            b.addDecoration(
+                tmp,
+                mode == 1 ? kIROp_TempCallArgImmutableVarDecoration
+                          : kIROp_TempCallArgVarDecoration);
+        if (mode == 3)
+            b.emitVar(i);
+        if (mode == 4)
+        {
+            IRInst* params[] = {p};
+            b.emitCallInst(v, callee, 1, params);
+        }
+        if (mode == 5)
+            b.emitStore(tmp, b.getIntValue(1));
+        if (mode == 7)
+            b.emitStore(tmp, nullptr);
+        b.emitStore(tmp, b.emitLoad(p));
+        IRInst* params[] = {tmp};
+        b.emitCallInst(v, callee, 1, params);
+        if (mode == 6)
+        {
+            auto next = b.createBlock();
+            b.emitBranch(next);
+            next->insertAtEnd(f);
+            b.setInsertInto(next);
+        }
+        b.emitStore(p, b.emitLoad(tmp));
+        b.emitStore(p, b.getIntValue(2));
+        b.emitReturn(b.emitLoad(tmp));
+        undoParameterCopy(module);
+        showFunction(f, sources);
+    }
+
+    for (int mode = 0; mode < 6; ++mode)
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        auto root = module->getModuleInst();
+        b.setInsertInto(root);
+        auto kind = b.getTypeKind();
+        auto i = b.getIntType();
+        auto g = b.emitGeneric();
+        b.setInsertInto(g);
+        b.emitBlock();
+        auto a = (IRType*)b.emitParam(kind);
+        auto unused = (IRType*)b.emitParam(kind);
+        auto c = (IRType*)b.emitParam(kind);
+        IRType* result;
+        if (mode == 4)
+            result = b.getFuncType(0, nullptr, i);
+        else if (mode == 1)
+            result = b.createClassType();
+        else
+            result = b.createStructType();
+        if (mode == 1 || mode == 5)
+        {
+            b.createStructField(result, b.createStructKey(), a);
+            b.createStructField(result, b.createStructKey(), c);
+            if (mode == 5)
+                b.createStructField(result, b.createStructKey(), unused);
+        }
+        if (mode == 3)
+            b.addTargetIntrinsicDecoration(result, CapabilitySet(), toSlice("native"));
+        b.emitReturn(result);
+        b.setInsertInto(root);
+        IRInst* args[] = {i, b.getBoolType(), b.getFloatType()};
+        auto spec = b.emitSpecializeInst(kind, g, 3, args);
+        b.addDecoration(spec, kIROp_KeepAliveDecoration);
+        auto user = b.createGlobalParam((IRType*)spec);
+        if (mode == 2)
+            b.createWitnessTable(b.createInterfaceType(0, nullptr), (IRType*)spec);
+        auto later = b.emitGeneric();
+        b.setInsertInto(later);
+        b.emitBlock();
+        if (mode < 3)
+            b.emitParam(kind);
+        auto marker = b.createStructType();
+        b.emitReturn(marker);
+        bool changed = removeUnusedGenericParam(module);
+        IRInst* live = user->getFullType();
+        int params = 0;
+        for (auto child : root->getChildren())
+            if (child == g)
+                for (auto p : g->getParams())
+                    ++params;
+        std::cout << changed << (result->getParent() == root) << params
+                  << (marker->getParent() == root) << (live == result) << (live == spec)
+                  << bool(live->findDecoration<IRKeepAliveDecoration>());
+        if (auto s = as<IRSpecialize>(live))
+        {
+            std::cout << s->getArgCount();
+            for (UInt n = 0; n < s->getArgCount(); ++n)
+                for (int j = 0; j < 3; ++j)
+                    if (s->getArg(n) == args[j])
+                        std::cout << j;
+        }
+        std::cout << '\n';
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
         return exerciseTestTools(argc, argv);
     if (argc == 2 && std::strcmp(argv[1], "emitter-base") == 0)
         return exerciseEmitterBase();
+    if (argc == 2 && std::strcmp(argv[1], "ir-parameter-rewrites") == 0)
+        return exerciseParameterRewrites();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
