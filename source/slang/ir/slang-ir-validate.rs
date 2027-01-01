@@ -466,21 +466,6 @@ pub fn disable_ir_validation_scope() -> IrValidationScope {
     IrValidationScope::new(false)
 }
 
-fn visit_children_preorder(
-    module: &IrModule,
-    root: InstId,
-    mut visit: impl FnMut(InstId) -> Validation,
-) -> Validation {
-    let mut pending = vec![root];
-    while let Some(id) = pending.pop() {
-        visit(id)?;
-        let start = pending.len();
-        pending.extend(module.children(id)?);
-        pending[start..].reverse();
-    }
-    Ok(())
-}
-
 fn valid_atomic_destination(
     m: &IrModule,
     skip_func_params: bool,
@@ -565,7 +550,7 @@ pub fn validate_atomic_operations_from(
     skip_func_param_validation: bool,
     sink: &mut DiagnosticSink,
 ) -> Validation {
-    visit_children_preorder(module, root, |id| {
+    module.visit_children_preorder(root, |id| {
         let inst = module.require(id)?;
         if inst
             .op()
@@ -890,7 +875,7 @@ pub fn validate_and_remove_assume_address(
     sink: &mut DiagnosticSink,
 ) -> Validation {
     let mut addresses = Vec::new();
-    visit_children_preorder(m, m.root(), |id| {
+    m.visit_children_preorder(m.root(), |id| -> Validation {
         if m.require(id)?.op() == IrOp::AssumeAddress {
             addresses.push(id)
         }

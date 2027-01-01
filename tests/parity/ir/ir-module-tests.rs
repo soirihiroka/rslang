@@ -10512,3 +10512,161 @@ fn native_and_rust_match_stage_clones_and_late_capability_diagnostics()
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_indexed_regions_and_resource_construction()
+-> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink, ir::IrBuilder,
+        ir_autodiff_region::build_indexed_region_map,
+        ir_detect_uninitialized_resources::detect_uninitialized_resources,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let f = b.create_func()?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let sig = b.get_func_type(v, &[], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let blocks = (0..11)
+            .map(|_| b.emit_block())
+            .collect::<Result<Vec<_>, _>>()?;
+        let flag = b.get_bool_value(true)?;
+        for (index, &block) in blocks.iter().enumerate() {
+            b.set_insert_location(InsertLocation::AtEnd(block));
+            match index {
+                0 => b.emit_loop(blocks[1], blocks[8], blocks[6], &[])?,
+                1 => b.emit_if_else(flag, blocks[2], blocks[7], blocks[8])?,
+                2 => b.emit_loop(blocks[3], blocks[6], blocks[4], &[])?,
+                3 => b.emit_if_else(flag, blocks[4], blocks[5], blocks[6])?,
+                4 => b.emit_conditional_branch(flag, blocks[3], blocks[10])?,
+                10 => b.emit_branch(blocks[3], &[])?,
+                5 => b.emit_branch(blocks[6], &[])?,
+                6 => b.emit_branch(blocks[1], &[])?,
+                7 => b.emit_branch(blocks[8], &[])?,
+                _ => b.emit_return()?,
+            };
+        }
+        let graph = build_indexed_region_map(&m, f)?;
+        let index = |id| blocks.iter().position(|&b| b == id).unwrap();
+        for block in blocks.iter().copied() {
+            write!(output, "{}", u8::from(graph.has_mapping(block))).unwrap();
+            if graph.has_mapping(block) {
+                for region in graph.all_ancestor_regions(block) {
+                    write!(
+                        output,
+                        " {}{}{}{}",
+                        index(region.initializer_block(&m)?),
+                        index(region.condition_block(&m)?),
+                        index(region.update_block(&m)?),
+                        index(region.break_block(&m)?)
+                    )
+                    .unwrap();
+                }
+            }
+            writeln!(output).unwrap();
+        }
+    }
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"init.slang".to_vec()),
+        b"struct Output\nmake()\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    for mode in 0..10 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+        let args = [i, shape, zero, zero, zero, zero, zero, zero, zero].map(Some);
+        let texture = b.get_type(IrOp::TextureType, &args)?;
+        let count = b.get_default_int_value(3)?;
+        let array = b.get_type(IrOp::ArrayType, &[Some(texture), Some(count)])?;
+        let nested = b.create_struct_type()?;
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(nested), key, array)?;
+        let record = b.create_struct_type()?;
+        if mode != 8 {
+            b.set_inst_source_loc(record, loc(0))?;
+            let name = b.get_string_value(b"Output")?;
+            b.add_decoration(record, IrOp::NameHintDecoration, &[Some(name)])?;
+        }
+        let arg_type = match mode {
+            1 | 2 => nested,
+            3 => b.get_type(IrOp::SamplerStateType, &[])?,
+            4 => b.get_type(IrOp::HLSLStructuredBufferType, &[Some(i)])?,
+            5 => b.get_type(IrOp::GLSLImageType, &args)?,
+            _ => texture,
+        };
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(record), key, arg_type)?;
+        let result = if mode == 6 { texture } else { record };
+        let ctor = b.create_func()?;
+        let count = if mode == 9 {
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(record), key, array)?;
+            2
+        } else {
+            1
+        };
+        let sig = b.get_func_type(result, &[arg_type, array][..count], None)?;
+        b.set_full_type(ctor, sig)?;
+        if mode != 7 {
+            b.add_decoration(ctor, IrOp::ConstructorDecoration, &[])?;
+        }
+        let f = b.create_func()?;
+        let sig = b.get_func_type(result, &[], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let arg = match mode {
+            1 | 2 => {
+                let field = b.get_poison(array)?;
+                b.emit_make_struct(Some(nested), &[Some(field)][..usize::from(mode == 2)])?
+            }
+            5 | 8 => b.emit_load_from_uninitialized_memory(arg_type)?,
+            _ => b.get_poison(arg_type)?,
+        };
+        let values = [Some(arg), Some(b.get_poison(array)?)];
+        let call = b.emit_call(Some(result), ctor, &values[..count])?;
+        b.set_inst_source_loc(call, loc(14))?;
+        b.emit_return_value(Some(call))?;
+        detect_uninitialized_resources(&m, &mut sink)?;
+        assert_eq!(
+            sink.error_count(),
+            match mode {
+                0 | 1 | 5 | 6 | 8 => 1,
+                9 => 2,
+                _ => 0,
+            }
+        );
+        writeln!(output, "{}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-regions-resources")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

@@ -1733,6 +1733,22 @@ impl IrModule {
             .skip_while(|&child| self.inst(child).unwrap().is_decoration()))
     }
 
+    /// Visit the root and its descendants in child order, excluding decorations.
+    pub(crate) fn visit_children_preorder<E: From<IrError>>(
+        &self,
+        root: InstId,
+        mut visit: impl FnMut(InstId) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            visit(id)?;
+            let start = pending.len();
+            pending.extend(self.children(id)?);
+            pending[start..].reverse();
+        }
+        Ok(())
+    }
+
     pub fn find_decoration(&self, id: InstId, op: IrOp) -> Result<Option<InstId>, IrError> {
         Ok(self
             .decorations(id)?

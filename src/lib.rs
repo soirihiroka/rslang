@@ -228,6 +228,12 @@ pub mod ir_specialize_stage_switch;
 #[path = "../source/slang/ir-passes/slang-ir-late-require-capability.rs"]
 pub mod ir_late_require_capability;
 
+#[path = "../source/slang/ir-passes/slang-ir-autodiff-region.rs"]
+pub mod ir_autodiff_region;
+
+#[path = "../source/slang/ir-passes/slang-ir-detect-uninitialized-resources.rs"]
+pub mod ir_detect_uninitialized_resources;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

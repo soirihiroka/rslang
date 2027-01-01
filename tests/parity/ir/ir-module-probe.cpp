@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-autodiff-region.h"
+#include "slang/ir-passes/slang-ir-detect-uninitialized-resources.h"
 #include "slang/ir-passes/slang-ir-specialize-stage-switch.h"
 #include "slang/ir-passes/slang-ir-late-require-capability.h"
 #include "slang/slang-code-gen.h"
@@ -6216,6 +6218,136 @@ static int exerciseStageCaps()
     return 0;
 }
 
+static int exerciseRegionResources()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, b.getVoidType()));
+        b.setInsertInto(f);
+        IRBlock* blocks[11];
+        for (auto& block : blocks)
+            block = b.emitBlock();
+        auto at = [&](int i) { b.setInsertInto(blocks[i]); };
+        auto flag = b.getBoolValue(true);
+        at(0);
+        b.emitLoop(blocks[1], blocks[8], blocks[6]);
+        at(1);
+        b.emitIfElse(flag, blocks[2], blocks[7], blocks[8]);
+        at(2);
+        b.emitLoop(blocks[3], blocks[6], blocks[4]);
+        at(3);
+        b.emitIfElse(flag, blocks[4], blocks[5], blocks[6]);
+        at(4);
+        b.emitBranch(flag, blocks[3], blocks[10]);
+        at(5);
+        b.emitBranch(blocks[6]);
+        at(6);
+        b.emitBranch(blocks[1]);
+        at(7);
+        b.emitBranch(blocks[8]);
+        at(8);
+        b.emitReturn();
+        at(9);
+        b.emitReturn();
+        at(10);
+        b.emitBranch(blocks[3]);
+        auto graph = buildIndexedRegionMap(f);
+        auto index = [&](IRBlock* block)
+        {
+            for (int i = 0; i < 11; ++i)
+                if (blocks[i] == block)
+                    return i;
+            return -1;
+        };
+        for (auto block : blocks)
+        {
+            std::cout << graph->hasMapping(block);
+            if (graph->hasMapping(block))
+                for (auto region : graph->getAllAncestorRegions(block))
+                    std::cout << ' ' << index(region->getInitializerBlock())
+                              << index(region->getConditionBlock())
+                              << index(region->getUpdateBlock()) << index(region->getBreakBlock());
+            std::cout << '\n';
+        }
+    }
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("init.slang"),
+        String("struct Output\nmake()\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    for (int mode = 0; mode < 10; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        DiagnosticSink sink(&sources, nullptr);
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto shape = b.getType(kIROp_TextureShape2DType);
+        IRInst* args[] = {i, shape, zero, zero, zero, zero, zero, zero, zero};
+        auto texture = b.getType(kIROp_TextureType, 9, args);
+        IRInst* elements[] = {texture, b.getIntValue(3)};
+        auto array = b.getType(kIROp_ArrayType, 2, elements);
+        auto nested = b.createStructType();
+        b.createStructField(nested, b.createStructKey(), array);
+        auto record = b.createStructType();
+        if (mode != 8)
+        {
+            record->sourceLoc = view->getRange().begin;
+            b.addNameHintDecoration(record, toSlice("Output"));
+        }
+        IRType* argType = texture;
+        if (mode == 1 || mode == 2)
+            argType = nested;
+        if (mode == 3)
+            argType = b.getType(kIROp_SamplerStateType);
+        if (mode == 4)
+            argType = b.getType(kIROp_HLSLStructuredBufferType, i);
+        if (mode == 5)
+            argType = b.getType(kIROp_GLSLImageType, 9, args);
+        b.createStructField(record, b.createStructKey(), argType);
+        IRType* result = record;
+        if (mode == 6)
+            result = texture;
+        auto ctor = b.createFunc();
+        IRType* params[] = {argType, array};
+        int count = mode == 9 ? 2 : 1;
+        if (mode == 9)
+            b.createStructField(record, b.createStructKey(), array);
+        ctor->setFullType(b.getFuncType(count, params, result));
+        if (mode != 7)
+            b.addDecoration(ctor, kIROp_ConstructorDecoration);
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, result));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* arg = nullptr;
+        if (mode == 1 || mode == 2)
+        {
+            IRInst* field = b.getPoison(array);
+            arg = b.emitMakeStruct(nested, mode == 1 ? 0 : 1, &field);
+        }
+        else if (mode == 5 || mode == 8)
+            arg = b.emitLoadFromUninitializedMemory(argType);
+        else
+            arg = b.getPoison(argType);
+        IRInst* values[] = {arg, b.getPoison(array)};
+        auto call = b.emitCallInst(result, ctor, count, values);
+        call->sourceLoc = SourceLoc::fromRaw(view->getRange().begin.getRaw() + 14);
+        b.emitReturn(call);
+        detectUninitializedResources(m, &sink);
+        std::cout << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -6248,6 +6380,8 @@ int main(int argc, char** argv)
         return exerciseStoreLegalization();
     if (argc == 2 && std::strcmp(argv[1], "ir-stage-caps") == 0)
         return exerciseStageCaps();
+    if (argc == 2 && std::strcmp(argv[1], "ir-regions-resources") == 0)
+        return exerciseRegionResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
