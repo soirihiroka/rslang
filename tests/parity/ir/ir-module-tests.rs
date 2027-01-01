@@ -17662,3 +17662,378 @@ fn native_and_rust_match_undefined_handles() -> Result<(), crate::ir::IrDiagnost
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_address_spaces() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_specialize_address_space::*,
+        profile::Stage,
+        type_system_shared::{AccessQualifier, AddressSpace},
+    };
+    use std::io::Write as _;
+    struct Assigner(usize);
+    impl InitialAddressSpaceAssigner for Assigner {
+        fn try_assign_address_space(
+            &mut self,
+            m: &IrModule,
+            inst: InstId,
+        ) -> Result<Option<u64>, IrError> {
+            self.0 += 1;
+            let space = if m.require(inst)?.op() == IrOp::Var {
+                AddressSpace::GroupShared
+            } else {
+                AddressSpace::StorageBuffer
+            };
+            Ok(
+                m.match_id_through_attributed_type(m.data_type(inst)?, |op| {
+                    op.is_in(IrOp::FirstPtrTypeBase, IrOp::LastPtrTypeBase)
+                })?
+                .map(|_| space as u64),
+            )
+        }
+        fn get_address_space_from_var_type(
+            &mut self,
+            m: &IrModule,
+            ty: Option<InstId>,
+        ) -> Result<u64, IrError> {
+            NoOpInitialAddressSpaceAssigner.get_address_space_from_var_type(m, ty)
+        }
+        fn get_leaf_inst_address_space(
+            &mut self,
+            m: &IrModule,
+            inst: InstId,
+        ) -> Result<u64, IrError> {
+            if m.require(inst)?.op() == IrOp::GlobalParam {
+                self.get_address_space_from_var_type(m, m.data_type(inst)?)
+            } else {
+                Ok(AddressSpace::Generic as u64)
+            }
+        }
+    }
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"slots.slang".to_vec()),
+        b"var slot\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    for mode in 0..30 {
+        let mut custom = Assigner(0);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let zero = b.get_default_int_value(0)?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+        let layout = b.get_type(IrOp::DefaultBufferLayoutType, &[])?;
+        let storage = b.get_pointer_type(
+            IrOp::PtrType,
+            i,
+            AccessQualifier::ReadWrite,
+            AddressSpace::StorageBuffer,
+            Some(layout),
+        )?;
+        let user = b.get_pointer_type(
+            IrOp::PtrType,
+            i,
+            AccessQualifier::ReadWrite,
+            AddressSpace::UserPointer,
+            Some(layout),
+        )?;
+        let sb = b.create_global_param(Some(storage))?;
+        let up = b.create_global_param(Some(user))?;
+        let name = b.get_string_value(b"main")?;
+        let sig = b.get_func_type(if mode == 24 { ptr } else { i }, &[], None)?;
+        let source = b.emit_debug_source(b"slots.slang", b"var slot", false)?;
+        let scope = b.emit_debug_function(name, one, zero, source, sig, None)?;
+        let helper = if (14..=20).contains(&mode) || mode >= 28 {
+            let h = b.create_func()?;
+            let second = if mode == 28 {
+                let rate = b.get_type(IrOp::GroupSharedRate, &[])?;
+                b.get_rate_qualified_type(rate, ptr)?
+            } else {
+                i
+            };
+            let ty = b.get_func_type(if mode == 19 { storage } else { i }, &[ptr, second], None)?;
+            b.set_full_type(h, ty)?;
+            if mode != 18 {
+                b.set_insert_location(InsertLocation::AtEnd(h));
+                b.emit_block()?;
+                let p = b.emit_param(Some(ptr))?;
+                b.emit_param(Some(second))?;
+                let value = if mode == 19 {
+                    sb
+                } else {
+                    b.emit_load_as(Some(i), p)?
+                };
+                b.emit_return_value(Some(value))?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            Some(h)
+        } else {
+            None
+        };
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        if !matches!(mode, 8 | 20) {
+            let stage = b.get_default_int_value(i64::from(Stage::Compute.raw()))?;
+            b.add_decoration(
+                f,
+                IrOp::EntryPointDecoration,
+                &[stage, name, name].map(Some),
+            )?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let offset = |b: &mut IrBuilder<'_>, base, ty| {
+            b.emit_inst(IrOp::GetOffsetPtr, Some(ty), &[Some(base), Some(one)])
+        };
+        let mut initial = Vec::new();
+        if mode <= 13 {
+            let other = b.emit_var(user, None)?;
+            let slot = if matches!(mode, 6 | 7) {
+                b.emit_debug_var(user, source, one, zero, scope, None)?
+            } else {
+                b.emit_var(if mode == 9 { storage } else { user }, None)?
+            };
+            b.set_inst_source_loc(slot, loc)?;
+            b.add_name_hint_decoration(slot, b"slot")?;
+            if matches!(mode, 6 | 7) {
+                b.emit_debug_value(slot, sb)?;
+                if mode == 7 {
+                    b.emit_debug_value(slot, up)?;
+                }
+            } else if mode != 10 {
+                let value = if mode == 11 {
+                    offset(&mut b, sb, user)?
+                } else {
+                    sb
+                };
+                b.emit_store(slot, value)?;
+                if matches!(mode, 2 | 3 | 13) {
+                    b.emit_store(slot, up)?;
+                }
+                if mode == 4 {
+                    b.emit_store(slot, sb)?;
+                }
+            }
+            let mut read = b.emit_load(slot)?;
+            if matches!(mode, 5 | 9 | 12 | 13) {
+                if mode == 12 {
+                    read = offset(&mut b, read, user)?;
+                }
+                b.emit_store(other, read)?;
+                if mode == 13 {
+                    b.emit_store(other, sb)?;
+                }
+                read = b.emit_load(other)?;
+            }
+            let projected = offset(&mut b, read, user)?;
+            let value = b.emit_load_as(Some(i), projected)?;
+            b.emit_return_value(Some(value))?;
+        } else if let Some(h) = helper {
+            let first = if matches!(mode, 14 | 19) {
+                b.emit_var(i, Some(AddressSpace::StorageBuffer))?
+            } else if mode == 29 {
+                b.get_poison(ptr)?
+            } else {
+                sb
+            };
+            let mut call = |a, second| {
+                b.emit_call(
+                    Some(if mode == 19 { ptr } else { i }),
+                    h,
+                    &[a, second].map(Some),
+                )
+            };
+            let mut result = call(first, if mode == 28 { up } else { one })?;
+            if mode == 28 {
+                result = call(first, sb)?;
+            }
+            if mode == 29 {
+                result = call(first, one)?;
+            }
+            if matches!(mode, 15 | 16) {
+                result = call(if mode == 16 { up } else { sb }, one)?;
+            }
+            if mode == 19 {
+                result = b.emit_load_as(Some(i), result)?;
+            }
+            b.emit_return_value(Some(result))?;
+        } else if mode <= 23 || mode == 27 {
+            let base = if mode == 23 {
+                b.emit_var(i, Some(AddressSpace::StorageBuffer))?
+            } else {
+                sb
+            };
+            let target = b.emit_block()?;
+            b.emit_param(Some(i))?;
+            let p = b.emit_param(Some(ptr))?;
+            let projected = offset(&mut b, p, ptr)?;
+            let value = b.emit_load_as(Some(i), projected)?;
+            b.emit_return_value(Some(value))?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            let args = [one, base].map(Some);
+            if mode == 22 {
+                b.emit_loop(target, target, target, &args)?;
+            } else {
+                b.emit_branch(target, &args)?;
+            }
+            if matches!(mode, 21 | 22) {
+                initial.push(base);
+            }
+        } else if mode == 24 {
+            let result = b.emit_var(i, Some(AddressSpace::UserPointer))?;
+            b.emit_return_value(Some(result))?;
+        } else {
+            let projected = if mode == 25 {
+                let base = b.emit_var(i, None)?;
+                let cast = b.emit_inst(IrOp::BitCast, Some(ptr), &[Some(base)])?;
+                offset(&mut b, cast, ptr)?
+            } else {
+                initial.push(sb);
+                let mut value = sb;
+                for _ in 0..3 {
+                    value = offset(&mut b, value, ptr)?;
+                }
+                value
+            };
+            let result = b.emit_load_as(Some(i), projected)?;
+            b.emit_return_value(Some(result))?;
+        }
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        if initial.is_empty() {
+            let assigner: &mut dyn InitialAddressSpaceAssigner =
+                if matches!(mode, 15 | 16 | 18 | 20 | 25 | 27..=29) {
+                    &mut custom
+                } else {
+                    &mut NoOpInitialAddressSpaceAssigner
+                };
+            specialize_address_space(
+                &mut m,
+                assigner,
+                (!matches!(mode, 1 | 3)).then_some(&mut sink),
+            )?;
+        } else {
+            propagate_address_space_from_insts(&mut m, initial)?;
+        }
+        writeln!(output, "case {mode} {} {}", sink.error_count(), custom.0).unwrap();
+        output.extend_from_slice(sink.output());
+        for id in m.children(root)? {
+            if m.require(id)?.op() == IrOp::Func {
+                show_function(&m, id, &sources, &mut output);
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-address-spaces")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn address_space_result_change_revisits_the_caller() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        ir::IrBuilder, ir_specialize_address_space::*, profile::Stage,
+        type_system_shared::AddressSpace,
+    };
+    // A changed result adds the caller to the pinned pass's persistent work set.
+    // Run this graph in Rust alone because the C++ loop never empties that set.
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+    let h = b.create_func()?;
+    let sig = b.get_func_type(ptr, &[ptr], None)?;
+    b.set_full_type(h, sig)?;
+    b.set_insert_location(InsertLocation::AtEnd(h));
+    b.emit_block()?;
+    let p = b.emit_param(Some(ptr))?;
+    b.emit_return_value(Some(p))?;
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let f = b.create_func()?;
+    let sig = b.get_func_type(ptr, &[], None)?;
+    b.set_full_type(f, sig)?;
+    let name = b.get_string_value(b"main")?;
+    let stage = b.get_default_int_value(i64::from(Stage::Compute.raw()))?;
+    b.add_decoration(
+        f,
+        IrOp::EntryPointDecoration,
+        &[stage, name, name].map(Some),
+    )?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    b.emit_block()?;
+    let value = b.emit_var(i, Some(AddressSpace::StorageBuffer))?;
+    let call = b.emit_call(Some(ptr), h, &[Some(value)])?;
+    b.emit_return_value(Some(call))?;
+    specialize_address_space(&mut m, &mut NoOpInitialAddressSpaceAssigner, None)?;
+    let callee = m.require(call)?.required_operand(0)?;
+    assert_ne!(callee, h);
+    let result = m.data_type(call)?.unwrap();
+    assert_eq!(
+        m.pointer_type_qualifiers(result)?.1,
+        AddressSpace::StorageBuffer as u64
+    );
+    assert_eq!(m.function_result_type(callee)?, Some(result));
+    assert_eq!(m.function_result_type(f)?, Some(result));
+    Ok(())
+}
+
+#[test]
+fn address_space_generic_recursion_finishes_the_caller() -> Result<(), crate::ir::IrDiagnosticError>
+{
+    use crate::{
+        ir::IrBuilder, ir_specialize_address_space::*, profile::Stage,
+        type_system_shared::AddressSpace,
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+    let sig = b.get_func_type(i, &[], None)?;
+    let f = b.create_func()?;
+    b.set_full_type(f, sig)?;
+    let name = b.get_string_value(b"recursive")?;
+    let stage = b.get_default_int_value(i64::from(Stage::Compute.raw()))?;
+    b.add_decoration(
+        f,
+        IrOp::EntryPointDecoration,
+        &[stage, name, name].map(Some),
+    )?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    b.emit_block()?;
+    let call = b.emit_call(Some(i), f, &[])?;
+    let var = b.emit_var(i, Some(AddressSpace::UserPointer))?;
+    let offset = b.emit_inst(IrOp::GetOffsetPtr, Some(ptr), &[Some(var), Some(call)])?;
+    let result = b.emit_load(offset)?;
+    b.emit_return_value(Some(result))?;
+    specialize_address_space(&mut m, &mut NoOpInitialAddressSpaceAssigner, None)?;
+    assert_eq!(m.require(call)?.required_operand(0)?, f);
+    assert_eq!(
+        m.pointer_type_qualifiers(m.data_type(offset)?.unwrap())?.1,
+        AddressSpace::UserPointer as u64
+    );
+    Ok(())
+}

@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-specialize-address-space.h"
 #include "slang/ir-passes/slang-ir-eliminate-undefined-opaque-handles.h"
 #include "slang/ir-passes/slang-ir-specialize-function-call.h"
 #include "slang/ir-passes/slang-ir-defunctionalization.h"
@@ -11708,6 +11709,205 @@ static int exerciseUndefinedHandles()
     return 0;
 }
 
+static int exerciseAddressSpaces()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("slots.slang"),
+        String("var slot\n"));
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    struct Assigner : NoOpInitialAddressSpaceAssigner
+    {
+        int visits = 0;
+        bool tryAssignAddressSpace(IRInst* inst, AddressSpace& result) override
+        {
+            visits++;
+            result = inst->getOp() == kIROp_Var ? AddressSpace::GroupShared
+                                                : AddressSpace::StorageBuffer;
+            return as<IRPtrTypeBase>(inst->getDataType()) != nullptr;
+        }
+        AddressSpace getLeafInstAddressSpace(IRInst* inst) override
+        {
+            return as<IRGlobalParam>(inst) ? getAddressSpaceFromVarType(inst->getDataType())
+                                           : AddressSpace::Generic;
+        }
+    } custom;
+    NoOpInitialAddressSpaceAssigner plain;
+    for (int mode = 0; mode < 30; mode++)
+    {
+        custom.visits = 0;
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        IRType* i = b.getIntType();
+        auto one = b.getIntValue(1);
+        auto zero = b.getIntValue(0);
+        auto ptr = b.getType(kIROp_PtrType, i);
+        IRType* storage = b.getPtrType(i, AddressSpace::StorageBuffer);
+        IRType* user = b.getPtrType(i, AddressSpace::UserPointer);
+        auto sb = b.createGlobalParam(storage);
+        auto up = b.createGlobalParam(user);
+        auto name = b.getStringValue(toSlice("main"));
+        auto sig = b.getFuncType(0, nullptr, mode == 24 ? ptr : i);
+        auto source = b.emitDebugSource(toSlice("slots.slang"), toSlice("var slot"), false);
+        auto scope = b.emitDebugFunction(name, one, zero, source, sig);
+        IRFunc* helper = nullptr;
+        if ((mode >= 14 && mode <= 20) || mode >= 28)
+        {
+            helper = b.createFunc();
+            IRType* second = i;
+            if (mode == 28)
+                second = b.getRateQualifiedType(b.getGroupSharedRate(), ptr);
+            IRType* args[] = {ptr, second};
+            helper->setFullType(b.getFuncType(2, args, mode == 19 ? storage : i));
+            if (mode != 18)
+            {
+                b.setInsertInto(helper);
+                b.emitBlock();
+                auto p = b.emitParam(ptr);
+                b.emitParam(second);
+                if (mode == 19)
+                    b.emitReturn(sb);
+                else
+                    b.emitReturn(b.emitLoad(i, p));
+            }
+            b.setInsertInto(m->getModuleInst());
+        }
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        if (mode != 8 && mode != 20)
+            b.addDecoration(
+                f,
+                kIROp_EntryPointDecoration,
+                b.getIntValue((IRIntegerValue)Stage::Compute),
+                name,
+                name);
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        auto offset = [&](IRInst* base, IRType* ty) -> IRInst*
+        {
+            IRInst* args[] = {base, one};
+            return b.emitIntrinsicInst(ty, kIROp_GetOffsetPtr, 2, args);
+        };
+        List<IRInst*> initial;
+        IRInst* result = zero;
+        if (mode <= 13)
+        {
+            auto other = b.emitVar(user);
+            IRInst* slot;
+            if (mode == 6 || mode == 7)
+                slot = b.emitDebugVar(user, source, one, zero, scope);
+            else
+                slot = b.emitVar(mode == 9 ? storage : user);
+            slot->sourceLoc = loc;
+            b.addNameHintDecoration(slot, toSlice("slot"));
+            if (mode == 6 || mode == 7)
+            {
+                b.emitDebugValue(slot, sb);
+                if (mode == 7)
+                    b.emitDebugValue(slot, up);
+            }
+            else if (mode != 10)
+            {
+                b.emitStore(slot, mode == 11 ? offset(sb, user) : static_cast<IRInst*>(sb));
+                if (mode == 2 || mode == 3 || mode == 13)
+                    b.emitStore(slot, up);
+                if (mode == 4)
+                    b.emitStore(slot, sb);
+            }
+            IRInst* read = b.emitLoad(slot);
+            if (mode == 5 || mode == 9 || mode == 12 || mode == 13)
+            {
+                if (mode == 12)
+                    read = offset(read, user);
+                b.emitStore(other, read);
+                if (mode == 13)
+                    b.emitStore(other, sb);
+                read = b.emitLoad(other);
+            }
+            result = b.emitLoad(i, offset(read, user));
+        }
+        else if (helper)
+        {
+            IRInst* first = sb;
+            if (mode == 14 || mode == 19)
+                first = b.emitVar(i, AddressSpace::StorageBuffer);
+            if (mode == 29)
+                first = b.getPoison(ptr);
+            auto call = [&](IRInst* a, IRInst* second)
+            {
+                IRInst* args[] = {a, second};
+                return b.emitCallInst(mode == 19 ? ptr : i, helper, 2, args);
+            };
+            result = call(first, mode == 28 ? static_cast<IRInst*>(up) : one);
+            if (mode == 28)
+                result = call(first, sb);
+            if (mode == 29)
+                result = call(first, one);
+            if (mode == 15 || mode == 16)
+                result = call(mode == 16 ? up : sb, one);
+            if (mode == 19)
+                result = b.emitLoad(i, result);
+        }
+        else if (mode <= 23 || mode == 27)
+        {
+            IRInst* base = sb;
+            if (mode == 23)
+                base = b.emitVar(i, AddressSpace::StorageBuffer);
+            auto target = b.emitBlock();
+            b.emitParam(i);
+            auto p = b.emitParam(ptr);
+            result = b.emitLoad(i, offset(p, ptr));
+            b.emitReturn(result);
+            b.setInsertInto(entry);
+            IRInst* args[] = {one, base};
+            if (mode == 22)
+                b.emitLoop(target, target, target, 2, args);
+            else
+                b.emitBranch(target, 2, args);
+            if (mode == 21 || mode == 22)
+                initial.add(base);
+            result = nullptr;
+        }
+        else if (mode == 24)
+            result = b.emitVar(i, AddressSpace::UserPointer);
+        else if (mode == 25)
+        {
+            IRInst* base = b.emitVar(i);
+            auto cast = b.emitIntrinsicInst(ptr, kIROp_BitCast, 1, &base);
+            result = b.emitLoad(i, offset(cast, ptr));
+        }
+        else
+        {
+            initial.add(sb);
+            result = b.emitLoad(i, offset(offset(offset(sb, ptr), ptr), ptr));
+        }
+        if (result)
+            b.emitReturn(result);
+        DiagnosticSink sink(&sources, nullptr);
+        if (initial.getCount())
+            propagateAddressSpaceFromInsts(_Move(initial));
+        else
+        {
+            bool assign =
+                mode == 15 || mode == 16 || mode == 18 || mode == 20 || mode == 25 || mode >= 27;
+            specializeAddressSpace(
+                m,
+                assign ? &custom : &plain,
+                mode == 1 || mode == 3 ? nullptr : &sink);
+        }
+        std::cout << "case " << mode << " " << sink.getErrorCount() << " " << custom.visits << "\n";
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        for (auto inst : m->getGlobalInsts())
+            if (auto func = as<IRFunc>(inst))
+                showFunction(func, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -11816,6 +12016,8 @@ int main(int argc, char** argv)
         return exerciseCallSpecialization();
     if (argc == 2 && std::strcmp(argv[1], "ir-undefined-handles") == 0)
         return exerciseUndefinedHandles();
+    if (argc == 2 && std::strcmp(argv[1], "ir-address-spaces") == 0)
+        return exerciseAddressSpaces();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
