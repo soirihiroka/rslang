@@ -270,6 +270,9 @@ pub mod ir_cleanup_void;
 #[path = "../source/slang/ir-passes/slang-ir-propagate-func-properties.rs"]
 pub mod ir_propagate_func_properties;
 
+#[path = "../source/slang/ir-passes/slang-ir-legalize-binary-operator.rs"]
+pub mod ir_legalize_binary_operator;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

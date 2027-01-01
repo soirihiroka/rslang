@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-legalize-binary-operator.h"
 #include "slang/ir-passes/slang-ir-propagate-func-properties.h"
 #include "slang/ir-passes/slang-ir-cleanup-void.h"
 #include "slang/ir-passes/slang-ir-lower-optional-type.h"
@@ -7464,6 +7465,106 @@ static int exerciseFuncProperties()
     return 0;
 }
 
+static int exerciseBinaryOps()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("binary.slang"),
+        String("matrix\nx / y\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = SourceLoc::fromRaw(view->getRange().begin.getRaw() + 9);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (auto format :
+         {CodeGenTarget::Metal, CodeGenTarget::WGSL, CodeGenTarget::WGSLSPIRVAssembly})
+    {
+        DiagnosticSink sink(&sources, nullptr);
+        TargetRequest req(linkage, format);
+        TargetProgram target(program, &req);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto u = b.getUIntType();
+        auto fp = b.getFloatType();
+        auto boolean = b.getBoolType();
+        auto wide = b.getType(kIROp_IntPtrType);
+        auto narrow = b.getType(kIROp_Int16Type);
+        auto two = b.getIntValue(2);
+        auto three = b.getIntValue(3);
+        auto layout = b.getIntValue(1);
+        auto vi = b.getVectorType(i, 3);
+        auto vu = b.getVectorType(u, 3);
+        auto vb = b.getVectorType(boolean, 3);
+        auto attributed = b.getAttributedType(vi, 0, nullptr);
+        auto matrix = [&](IRType* element)
+        {
+            IRInst* args[] = {element, two, three, layout};
+            return b.getType(kIROp_MatrixType, 4, args);
+        };
+        auto mi = matrix(i);
+        auto mf = matrix(fp);
+        auto mb = matrix(boolean);
+        auto arr = b.getArrayTypeBase(kIROp_ArrayType, vb, two);
+        auto exercise = [&](IROp op, IRType* result, IRType* left, IRType* right)
+        {
+            b.setInsertInto(m->getModuleInst());
+            IRType* params[] = {left, right};
+            auto sig = b.getFuncType(2, params, result);
+            auto f = b.createFunc();
+            f->setFullType(sig);
+            b.setInsertInto(f);
+            b.emitBlock();
+            IRInst* args[] = {b.emitParam(left), b.emitParam(right)};
+            auto inst = b.emitIntrinsicInst(result, op, 2, args);
+            inst->sourceLoc = loc;
+            if (op == kIROp_Div)
+                b.addDecoration(inst, kIROp_PreciseDecoration);
+            b.emitReturn(inst);
+            if (op != kIROp_And && op != kIROp_Or)
+                legalizeBinaryOp(inst, &sink, &target);
+            else if (format == CodeGenTarget::Metal)
+                legalizeLogicalAndOr(f, &target);
+        };
+        exercise(kIROp_Lsh, i, i, i);
+        exercise(kIROp_Rsh, vi, vi, i);
+        exercise(kIROp_Lsh, vi, i, vi);
+        exercise(kIROp_Lsh, mi, mi, i);
+        exercise(kIROp_Rsh, mi, mi, mi);
+        exercise(kIROp_Rsh, vi, vi, vu);
+        exercise(kIROp_Add, vi, vi, i);
+        exercise(kIROp_Add, vi, attributed, i);
+        exercise(kIROp_Rsh, vi, vi, attributed);
+        exercise(kIROp_Mul, mf, fp, mf);
+        exercise(kIROp_Add, u, i, u);
+        exercise(kIROp_Sub, u, u, i);
+        exercise(kIROp_Mul, i, i, i);
+        exercise(kIROp_Div, mf, mf, fp);
+        exercise(kIROp_Div, mf, mf, mf);
+        exercise(kIROp_Div, mf, fp, mf);
+        exercise(kIROp_Rsh, wide, wide, wide);
+        exercise(kIROp_And, vi, vi, vi);
+        exercise(kIROp_Or, vb, vi, vb);
+        exercise(kIROp_Or, vi, vb, vi);
+        exercise(kIROp_And, boolean, boolean, boolean);
+        exercise(kIROp_Or, mb, mb, mb);
+        exercise(kIROp_And, arr, arr, arr);
+        exercise(kIROp_Or, arr, arr, arr);
+        exercise(kIROp_Rsh, i, i, u);
+        exercise(kIROp_Add, u, narrow, u);
+        exercise(kIROp_Lsh, mi, i, mi);
+        if (format != CodeGenTarget::Metal)
+            legalizeLogicalAndOr(m, &target);
+        std::cout << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -7520,6 +7621,8 @@ int main(int argc, char** argv)
         return exerciseVoidCleanup();
     if (argc == 2 && std::strcmp(argv[1], "ir-function-properties") == 0)
         return exerciseFuncProperties();
+    if (argc == 2 && std::strcmp(argv[1], "ir-binary-ops") == 0)
+        return exerciseBinaryOps();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

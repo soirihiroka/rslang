@@ -12243,3 +12243,123 @@ fn native_and_rust_match_function_property_propagation() -> Result<(), crate::ir
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_binary_legalization() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_layout::LayoutTarget,
+        ir_legalize_binary_operator::{
+            legalize_binary_op, legalize_logical_and_or, legalize_logical_and_or_inst,
+        },
+        type_text_util::compile_target as target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"binary.slang".to_vec()),
+        b"matrix\nx / y\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(9).unwrap();
+    for format in [target::METAL, target::WGSL, target::WGSL_SPIRV_ASM] {
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let target = LayoutTarget::new(format, &CompilerOptionSet::default());
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let fp = b.get_type(IrOp::FloatType, &[])?;
+        let boolean = b.get_type(IrOp::BoolType, &[])?;
+        let wide = b.get_type(IrOp::IntPtrType, &[])?;
+        let narrow = b.get_type(IrOp::Int16Type, &[])?;
+        let two = b.get_default_int_value(2)?;
+        let three = b.get_default_int_value(3)?;
+        let layout = b.get_default_int_value(1)?;
+        let vi = b.get_vector_type(i, 3)?;
+        let vu = b.get_vector_type(u, 3)?;
+        let vb = b.get_vector_type(boolean, 3)?;
+        let attributed = b.get_attributed_type(vi, &[])?;
+        let mut matrix =
+            |element| b.get_type(IrOp::MatrixType, &[element, two, three, layout].map(Some));
+        let mi = matrix(i)?;
+        let mf = matrix(fp)?;
+        let mb = matrix(boolean)?;
+        let arr = b.get_array_type_base(IrOp::ArrayType, vb, Some(two), None)?;
+        for (op, result, left, right) in [
+            (IrOp::Lsh, i, i, i),
+            (IrOp::Rsh, vi, vi, i),
+            (IrOp::Lsh, vi, i, vi),
+            (IrOp::Lsh, mi, mi, i),
+            (IrOp::Rsh, mi, mi, mi),
+            (IrOp::Rsh, vi, vi, vu),
+            (IrOp::Add, vi, vi, i),
+            (IrOp::Add, vi, attributed, i),
+            (IrOp::Rsh, vi, vi, attributed),
+            (IrOp::Mul, mf, fp, mf),
+            (IrOp::Add, u, i, u),
+            (IrOp::Sub, u, u, i),
+            (IrOp::Mul, i, i, i),
+            (IrOp::Div, mf, mf, fp),
+            (IrOp::Div, mf, mf, mf),
+            (IrOp::Div, mf, fp, mf),
+            (IrOp::Rsh, wide, wide, wide),
+            (IrOp::And, vi, vi, vi),
+            (IrOp::Or, vb, vi, vb),
+            (IrOp::Or, vi, vb, vi),
+            (IrOp::And, boolean, boolean, boolean),
+            (IrOp::Or, mb, mb, mb),
+            (IrOp::And, arr, arr, arr),
+            (IrOp::Or, arr, arr, arr),
+            (IrOp::Rsh, i, i, u),
+            (IrOp::Add, u, narrow, u),
+            (IrOp::Lsh, mi, i, mi),
+        ] {
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let sig = b.get_func_type(result, &[left, right], None)?;
+            let f = b.create_func()?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let args = [b.emit_param(Some(left))?, b.emit_param(Some(right))?].map(Some);
+            let inst = b.emit_inst(op, Some(result), &args)?;
+            b.set_inst_source_loc(inst, loc)?;
+            if op == IrOp::Div {
+                b.add_decoration(inst, IrOp::PreciseDecoration, &[])?;
+            }
+            b.emit_return_value(Some(inst))?;
+            if !matches!(op, IrOp::And | IrOp::Or) {
+                legalize_binary_op(b.module_mut(), inst, &mut sink, target)?;
+            } else if format == target::METAL {
+                legalize_logical_and_or_inst(b.module_mut(), f)?;
+            }
+        }
+        if format != target::METAL {
+            legalize_logical_and_or(&mut m)?;
+        }
+        writeln!(output, "{}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-binary-ops")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
