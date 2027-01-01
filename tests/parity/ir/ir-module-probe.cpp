@@ -9071,7 +9071,7 @@ static int exerciseSimplifyCfg()
         auto c = b.emitBlock();
         auto end = b.emitBlock();
         auto options = CFGSimplificationOptions::getDefault();
-        int trivial = -1;
+        IRLoop* candidate = nullptr;
         if (mode <= 4 || mode == 23)
         {
             b.setInsertInto(start);
@@ -9169,7 +9169,7 @@ static int exerciseSimplifyCfg()
                 b.emitReturn(input);
             if (mode == 11)
                 options = CFGSimplificationOptions::getFast();
-            trivial = int(isTrivialSingleIterationLoop(nullptr, f, loop));
+            candidate = loop;
         }
         else if (mode >= 21)
         {
@@ -9191,7 +9191,7 @@ static int exerciseSimplifyCfg()
             b.setInsertInto(end);
             b.emitReturn(input);
             options.removeSideEffectFreeLoops = false;
-            trivial = int(isTrivialSingleIterationLoop(nullptr, f, mode == 21 ? inner : outer));
+            candidate = mode == 21 ? inner : outer;
         }
         else
         {
@@ -9206,7 +9206,10 @@ static int exerciseSimplifyCfg()
             b.setInsertInto(end);
             b.emitReturn(value);
         }
-        m->findOrCreateDominatorTree(f);
+        // Retain the tree in the module. With a null argument the pinned helper
+        // assigns a temporary RefPtr to a raw pointer before traversing it.
+        auto tree = m->findOrCreateDominatorTree(f);
+        int trivial = candidate ? int(isTrivialSingleIterationLoop(tree, f, candidate)) : -1;
         bool changed = mode == 20 ? simplifyCFG(generic, options)
                        : mode % 2 ? simplifyCFG(m, options)
                                   : simplifyCFG(f, options);

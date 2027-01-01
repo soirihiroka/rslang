@@ -14445,7 +14445,7 @@ fn native_and_rust_match_cfg_simplification() -> Result<(), crate::ir::IrError> 
         let c = b.emit_block()?;
         let end = b.emit_block()?;
         let mut options = CfgSimplificationOptions::default();
-        let mut trivial = -1;
+        let mut candidate = None;
         if mode <= 4 || mode == 23 {
             b.set_insert_location(InsertLocation::AtEnd(start));
             b.emit_if_else((mode != 23).then_some(cond), a, c, end)?;
@@ -14544,12 +14544,7 @@ fn native_and_rust_match_cfg_simplification() -> Result<(), crate::ir::IrError> 
             if mode == 11 {
                 options = CfgSimplificationOptions::fast();
             }
-            trivial = i32::from(is_trivial_single_iteration_loop(
-                b.module(),
-                None,
-                f,
-                loop_inst,
-            )?);
+            candidate = Some(loop_inst);
         } else if mode >= 21 {
             let resume = b.emit_block()?;
             b.set_insert_location(InsertLocation::AtEnd(start));
@@ -14571,12 +14566,7 @@ fn native_and_rust_match_cfg_simplification() -> Result<(), crate::ir::IrError> 
             b.set_insert_location(InsertLocation::AtEnd(end));
             b.emit_return_value(Some(input))?;
             options.remove_side_effect_free_loops = false;
-            trivial = i32::from(is_trivial_single_iteration_loop(
-                b.module(),
-                None,
-                f,
-                if mode == 21 { inner } else { outer },
-            )?);
+            candidate = Some(if mode == 21 { inner } else { outer });
         } else {
             b.set_insert_location(InsertLocation::AtEnd(start));
             b.emit_branch(a, &[Some(input)])?;
@@ -14588,7 +14578,14 @@ fn native_and_rust_match_cfg_simplification() -> Result<(), crate::ir::IrError> 
             b.set_insert_location(InsertLocation::AtEnd(end));
             b.emit_return_value(Some(value))?;
         }
-        m.find_or_create_dominator_tree(f)?;
+        let tree = m.find_or_create_dominator_tree(f)?;
+        let trivial = if let Some(id) = candidate {
+            let result = is_trivial_single_iteration_loop(&m, tree.as_deref(), f, id)?;
+            assert_eq!(result, is_trivial_single_iteration_loop(&m, None, f, id)?);
+            i32::from(result)
+        } else {
+            -1
+        };
         let changed = if mode == 20 {
             simplify_cfg_in_func(&mut m, generic.unwrap(), options)?
         } else if mode % 2 != 0 {
