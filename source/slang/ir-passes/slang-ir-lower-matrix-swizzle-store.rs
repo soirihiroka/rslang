@@ -13,14 +13,14 @@ fn lower(b: &mut IrBuilder<'_>, id: InstId) -> Result<(), IrError> {
     let dest = inst.required_operand(0)?;
     let source = inst.required_operand(1)?;
     let mut rows: [Vec<(u64, u64)>; 4] = Default::default();
-    let mut indices = inst.operands().skip(2);
-    let mut index = 0;
-    while let (Some(row), Some(col)) = (indices.next(), indices.next()) {
+    let count = (inst.operand_count() - 2) / 2;
+    for index in 0..count {
+        let row = inst.operand(2 + 2 * index);
+        let col = inst.operand(3 + 2 * index);
         let r = m.int_literal_value(row)?.ok_or(IrError::InvalidOperand)? as usize;
         let c = m.int_literal_value(col)?.ok_or(IrError::InvalidOperand)? as u32;
         assert!(r < 4 && rows[r].len() < 4);
-        rows[r].push((index, u64::from(c)));
-        index += 1;
+        rows[r].push((u64::from(index), u64::from(c)));
     }
     let element = m
         .match_through_attributed_type(m.data_type(source)?, |op| op.main_op() == IrOp::VectorType)?
