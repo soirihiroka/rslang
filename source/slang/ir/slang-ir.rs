@@ -8037,7 +8037,7 @@ impl IrBuilder<'_> {
     pub fn emit_rw_structured_buffer_get_element_ptr(
         &mut self,
         buffer: InstId,
-        index: InstId,
+        index: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
         self.transact(|builder| {
             let ty = builder
@@ -8048,12 +8048,12 @@ impl IrBuilder<'_> {
                 .module
                 .structured_buffer_type(Some(ty))?
                 .ok_or(IrError::InvalidPayload)?;
-            let elem = builder.module.require(ty)?.required_operand(0)?;
-            let pointer = builder.get_type(IrOp::PtrType, &[Some(elem)])?;
+            let elem = builder.module.require(ty)?.checked_operand(0)?;
+            let pointer = builder.get_type(IrOp::PtrType, &[elem])?;
             builder.emit_inst(
                 IrOp::RWStructuredBufferGetElementPtr,
                 Some(pointer),
-                &[Some(buffer), Some(index)],
+                &[Some(buffer), index.into()],
             )
         })
     }
@@ -8062,7 +8062,7 @@ impl IrBuilder<'_> {
         &mut self,
         ty: InstId,
         buffer: InstId,
-        index: InstId,
+        index: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
         let buffer_type = self.module.data_type(buffer)?;
         self.module
@@ -8071,7 +8071,7 @@ impl IrBuilder<'_> {
         self.emit_inst(
             IrOp::RWStructuredBufferGetElementPtr,
             Some(ty),
-            &[Some(buffer), Some(index)],
+            &[Some(buffer), index.into()],
         )
     }
 

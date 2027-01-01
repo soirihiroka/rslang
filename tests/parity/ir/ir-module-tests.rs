@@ -9995,3 +9995,159 @@ fn native_and_rust_match_vector_and_empty_array_legalization() -> Result<(), cra
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ssbo_and_cooperative_vectors() -> Result<(), crate::ir::IrDiagnosticError>
+{
+    use crate::{
+        diagnostic_sink::DiagnosticSink, ir::IrBuilder,
+        ir_lower_coopvec::lower_cooperative_vectors, ir_lower_glsl_ssbo_types::*,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"storage.slang".to_vec()),
+        b"buffer\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let mut output = Vec::new();
+    for pointers in [false, true] {
+        for mode in 0..6 {
+            let mut m = IrModule::new();
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let array = b.get_type(IrOp::UnsizedArrayType, &[(mode != 5).then_some(i)])?;
+            let record = b.create_struct_type()?;
+            let key = b.create_struct_key()?;
+            if mode == 2 {
+                let prefix = b.create_struct_key()?;
+                b.create_struct_field(Some(record), prefix, i)?;
+            }
+            if mode != 3 {
+                b.create_struct_field(Some(record), key, if mode == 1 { i } else { array })?;
+            }
+            let layout = b.get_type(IrOp::ScalarBufferLayoutType, &[])?;
+            let args = [Some(record), Some(layout)];
+            let ty = b.get_type(
+                IrOp::GLSLShaderStorageBufferType,
+                &args[..if mode == 4 { 1 } else { 2 }],
+            )?;
+            b.set_inst_source_loc(ty, view.read().unwrap().range().loc_at(0).unwrap())?;
+            let global = b.create_global_param(Some(ty))?;
+            let f = b.create_func()?;
+            let sig = b.get_func_type(i, &[], None)?;
+            b.set_full_type(f, sig)?;
+            let identity = b.add_decoration(f, IrOp::DependsOnDecoration, &[Some(global)])?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let ip = b.get_type(IrOp::PtrType, &[Some(i)])?;
+            let zero = b.get_default_int_value(0)?;
+            let value = if mode == 1 {
+                let ptr = b.emit_inst(IrOp::FieldAddress, Some(ip), &[Some(global), Some(key)])?;
+                b.emit_load(ptr)?
+            } else if mode != 3 {
+                let ap = b.get_type(IrOp::PtrType, &[Some(array)])?;
+                let field =
+                    b.emit_inst(IrOp::FieldAddress, Some(ap), &[Some(global), Some(key)])?;
+                let three = b.get_default_int_value(3)?;
+                let ptr =
+                    b.emit_inst(IrOp::GetElementPtr, Some(ip), &[Some(field), Some(three)])?;
+                let other = b.emit_inst(IrOp::GetElementPtr, Some(ip), &[Some(field), None])?;
+                let x = b.emit_load(ptr)?;
+                let y = b.emit_load(other)?;
+                b.emit_add(i, x, y)?
+            } else {
+                zero
+            };
+            b.emit_return_value(Some(value))?;
+            if pointers {
+                lower_glsl_shader_storage_buffer_objects_to_pointers(&mut m, &mut sink)?;
+            } else {
+                lower_glsl_shader_storage_buffer_objects_to_structured_buffers(&mut m, &mut sink)?;
+            }
+            if mode == 5 {
+                let load = m.require(value)?.required_operand(0)?;
+                let address = m.require(load)?.required_operand(0)?;
+                let ptr = m.require(address)?.full_type().unwrap();
+                write!(output, "{} ", u8::from(m.require(ptr)?.operand(0).is_none())).unwrap();
+            }
+            let lowered = m.require(m.require(global)?.full_type().unwrap())?;
+            writeln!(
+                output,
+                "{} {} {} {}{}{}",
+                sink.error_count(),
+                lowered.op().raw(),
+                lowered.operand_count(),
+                u8::from(lowered.operand(0) == Some(record)),
+                u8::from(lowered.operand_count() > 1 && lowered.operand(1) == Some(layout)),
+                u8::from(m.require(identity)?.operand(0) == Some(global))
+            )
+            .unwrap();
+            output.extend_from_slice(sink.output());
+            show_function(&m, f, &sources, &mut output);
+        }
+    }
+    for lanes in [0, 2] {
+        let mut m = IrModule::new();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let n = b.get_default_int_value(lanes)?;
+        let cv = b.get_type(IrOp::CoopVectorType, &[Some(i), Some(n)])?;
+        let float = b.get_type(IrOp::FloatType, &[])?;
+        let floats = b.get_type(IrOp::CoopVectorType, &[Some(float), Some(n)])?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(cv, &[cv, cv, i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let a = b.emit_param(Some(cv))?;
+        let c = b.emit_param(Some(cv))?;
+        let scale = b.emit_param(Some(i))?;
+        let made = b.emit_inst(
+            IrOp::MakeCoopVector,
+            Some(cv),
+            &[Some(scale); 2][..lanes as usize],
+        )?;
+        let sum = b.emit_add(cv, a, c)?;
+        let mul = b.emit_mul(cv, sum, scale)?;
+        b.emit_inst(IrOp::CastIntToFloat, Some(floats), &[Some(mul)])?;
+        b.emit_inst(IrOp::Neg, Some(cv), &[Some(made)])?;
+        b.emit_return_value(Some(mul))?;
+        lower_cooperative_vectors(&mut m, &mut sink)?;
+        let result = m.function_result_type(f)?.unwrap();
+        let hint = m
+            .find_decoration(result, IrOp::NameHintDecoration)?
+            .unwrap();
+        writeln!(
+            output,
+            "{}{}{}",
+            u8::from(Some(result) == m.require(a)?.full_type()),
+            u8::from(m.require(result)?.op() == IrOp::ArrayType),
+            u8::from(m.string_value(m.require(hint)?.required_operand(0)?)? == b"CoopVec")
+        )
+        .unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-buffer-coop")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

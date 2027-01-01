@@ -210,6 +210,12 @@ pub mod ir_legalize_vector_types;
 #[path = "../source/slang/ir-passes/slang-ir-legalize-empty-array.rs"]
 pub mod ir_legalize_empty_array;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-glsl-ssbo-types.rs"]
+pub mod ir_lower_glsl_ssbo_types;
+
+#[path = "../source/slang/ir-passes/slang-ir-lower-coopvec.rs"]
+pub mod ir_lower_coopvec;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-glsl-ssbo-types.h"
+#include "slang/ir-passes/slang-ir-lower-coopvec.h"
 #include "slang/ir-passes/slang-ir-legalize-vector-types.h"
 #include "slang/ir-passes/slang-ir-legalize-empty-array.h"
 #include "slang/ir-passes/slang-ir-legalize-composite-select.h"
@@ -5816,6 +5818,120 @@ static int exerciseShapeLegalization()
     return 0;
 }
 
+static int exerciseBufferAndCoop()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("storage.slang"),
+        String("buffer\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    for (bool pointers : {false, true})
+        for (int mode = 0; mode < 6; ++mode)
+        {
+            auto m = IRModule::create(session);
+            DiagnosticSink sink(&sources, nullptr);
+            IRBuilder b(m);
+            b.setInsertInto(m->getModuleInst());
+            auto i = b.getIntType();
+            IRInst* element[] = {mode == 5 ? nullptr : i};
+            auto array = b.getType(kIROp_UnsizedArrayType, 1, element);
+            auto record = b.createStructType();
+            auto key = b.createStructKey();
+            if (mode == 2)
+                b.createStructField(record, b.createStructKey(), i);
+            if (mode != 3)
+                b.createStructField(record, key, mode == 1 ? i : array);
+            auto layout = b.getScalarBufferLayoutType();
+            IRInst* operands[] = {record, layout};
+            auto ty = b.getType(kIROp_GLSLShaderStorageBufferType, mode == 4 ? 1 : 2, operands);
+            ty->sourceLoc = view->getRange().begin;
+            auto global = b.createGlobalParam(ty);
+            auto f = b.createFunc();
+            f->setFullType(b.getFuncType(0, nullptr, i));
+            auto identity = b.addDecoration(f, kIROp_DependsOnDecoration, global);
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto emit = [&](IRType* result, IROp op, std::initializer_list<IRInst*> args)
+            { return b.emitIntrinsicInst(result, op, args.size(), args.begin()); };
+            auto ip = b.getPtrType(i);
+            auto zero = b.getIntValue(0);
+            IRInst* val = zero;
+            if (mode == 1)
+            {
+                auto ptr = emit(ip, kIROp_FieldAddress, {global, key});
+                val = b.emitLoad(ptr);
+            }
+            else if (mode != 3)
+            {
+                auto field = emit(b.getPtrType(array), kIROp_FieldAddress, {global, key});
+                auto ptr = emit(ip, kIROp_GetElementPtr, {field, b.getIntValue(3)});
+                auto other = emit(ip, kIROp_GetElementPtr, {field, nullptr});
+                auto x = b.emitLoad(ptr);
+                auto y = b.emitLoad(other);
+                val = b.emitAdd(i, x, y);
+            }
+            b.emitReturn(val);
+            if (pointers)
+                lowerGLSLShaderStorageBufferObjectsToPointers(m, &sink);
+            else
+                lowerGLSLShaderStorageBufferObjectsToStructuredBuffers(m, &sink);
+            if (mode == 5)
+            {
+                auto address = val->getOperand(0)->getOperand(0);
+                std::cout << (address->getFullType()->getOperand(0) == nullptr) << ' ';
+            }
+            auto newType = global->getFullType();
+            std::cout << sink.getErrorCount() << ' ' << int(newType->getOp()) << ' '
+                      << newType->getOperandCount() << ' ' << (newType->getOperand(0) == record)
+                      << (newType->getOperandCount() > 1 && newType->getOperand(1) == layout)
+                      << (identity->getOperand(0) == global) << '\n';
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            showFunction(f, sources);
+        }
+    for (int lanes : {0, 2})
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto n = b.getIntValue(lanes);
+        IRInst* shape[] = {i, n};
+        auto cv = b.getType(kIROp_CoopVectorType, 2, shape);
+        shape[0] = b.getFloatType();
+        auto floats = b.getType(kIROp_CoopVectorType, 2, shape);
+        auto f = b.createFunc();
+        IRType* params[] = {cv, cv, i};
+        f->setFullType(b.getFuncType(3, params, cv));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* a = b.emitParam(cv);
+        IRInst* c = b.emitParam(cv);
+        IRInst* scale = b.emitParam(i);
+        IRInst* values[] = {scale, scale};
+        auto made = b.emitIntrinsicInst(cv, kIROp_MakeCoopVector, lanes, values);
+        IRInst* args[] = {a, c};
+        auto sum = b.emitIntrinsicInst(cv, kIROp_Add, 2, args);
+        args[0] = sum;
+        args[1] = scale;
+        auto mul = b.emitIntrinsicInst(cv, kIROp_Mul, 2, args);
+        b.emitIntrinsicInst(floats, kIROp_CastIntToFloat, 1, &mul);
+        b.emitIntrinsicInst(cv, kIROp_Neg, 1, &made);
+        b.emitReturn(mul);
+        lowerCooperativeVectors(m, &sink);
+        auto result = f->getResultType();
+        std::cout << (result == a->getFullType()) << (result->getOp() == kIROp_ArrayType)
+                  << (result->findDecoration<IRNameHintDecoration>()->getName() ==
+                      toSlice("CoopVec"))
+                  << '\n';
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5842,6 +5958,8 @@ int main(int argc, char** argv)
         return exerciseCompositeSelect();
     if (argc == 2 && std::strcmp(argv[1], "ir-shape-legalization") == 0)
         return exerciseShapeLegalization();
+    if (argc == 2 && std::strcmp(argv[1], "ir-buffer-coop") == 0)
+        return exerciseBufferAndCoop();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
