@@ -174,6 +174,18 @@ pub mod ir_check_specialize_generic_with_existential;
 #[path = "../source/slang/ir-passes/slang-ir-entry-point-pass.rs"]
 pub mod ir_entry_point_pass;
 
+#[path = "../source/slang/ir-passes/slang-ir-entry-point-raw-ptr-params.rs"]
+pub mod ir_entry_point_raw_ptr_params;
+
+#[path = "../source/slang/ir-passes/slang-ir-legalize-mesh-outputs.rs"]
+pub mod ir_legalize_mesh_outputs;
+
+#[path = "../source/slang/ir-passes/slang-ir-mesh-output-reads.rs"]
+pub mod ir_mesh_output_reads;
+
+#[path = "../source/slang/ir-passes/slang-ir-resolve-varying-input-ref.rs"]
+pub mod ir_resolve_varying_input_ref;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 

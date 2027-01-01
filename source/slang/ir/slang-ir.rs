@@ -7130,13 +7130,16 @@ impl IrBuilder<'_> {
 
     pub fn emit_element_address_as(
         &mut self,
-        ty: InstId,
+        ty: impl Into<Option<InstId>>,
         base: InstId,
-        index: InstId,
+        index: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
         self.transact(|builder| {
-            let ty = builder.maybe_propagate_address_space(base, ty)?;
-            builder.emit_inst(IrOp::GetElementPtr, Some(ty), &[Some(base), Some(index)])
+            let ty = ty
+                .into()
+                .map(|ty| builder.maybe_propagate_address_space(base, ty))
+                .transpose()?;
+            builder.emit_inst(IrOp::GetElementPtr, ty, &[Some(base), index.into()])
         })
     }
 
@@ -7151,7 +7154,12 @@ impl IrBuilder<'_> {
         })
     }
 
-    pub fn emit_element_address(&mut self, base: InstId, index: InstId) -> Result<InstId, IrError> {
+    pub fn emit_element_address(
+        &mut self,
+        base: InstId,
+        index: impl Into<Option<InstId>>,
+    ) -> Result<InstId, IrError> {
+        let index = index.into();
         self.transact(|builder| {
             let default_layout = builder.get_type(IrOp::DefaultBufferLayoutType, &[])?;
             let base_type = builder
@@ -7206,7 +7214,7 @@ impl IrBuilder<'_> {
                         .ok_or(IrError::InvalidPayload)?;
                     builder
                         .module
-                        .aggregate_type_at_index(tuple, index)?
+                        .aggregate_type_at_index(tuple, index.ok_or(IrError::InvalidOperand)?)?
                         .ok_or(IrError::InvalidOperand)?
                 }
             };
@@ -7217,7 +7225,7 @@ impl IrBuilder<'_> {
                 address,
                 layout,
             )?;
-            builder.emit_inst(IrOp::GetElementPtr, Some(ty), &[Some(base), Some(index)])
+            builder.emit_inst(IrOp::GetElementPtr, Some(ty), &[Some(base), index])
         })
     }
 
@@ -7255,22 +7263,36 @@ impl IrBuilder<'_> {
 
     pub fn emit_element_address_chain(
         &mut self,
-        mut base: InstId,
+        base: InstId,
         accesses: &[InstId],
         types: Option<&[InstId]>,
+    ) -> Result<InstId, IrError> {
+        self.emit_element_address_chain_impl(base, accesses, types)
+    }
+
+    pub(crate) fn emit_element_address_chain_impl<T: Copy + Into<Option<InstId>>>(
+        &mut self,
+        mut base: InstId,
+        accesses: &[T],
+        types: Option<&[T]>,
     ) -> Result<InstId, IrError> {
         if types.is_some_and(|types| types.len() < accesses.len()) {
             return Err(IrError::InvalidOperand);
         }
         self.transact(|builder| {
             for (index, &access) in accesses.iter().enumerate() {
+                let access = access.into();
                 let key = builder
                     .module
-                    .match_id_through_attributed_type(Some(access), |op| {
+                    .match_id_through_attributed_type(access, |op| {
                         op.main_op() == IrOp::StructKey
                     })?;
-                base = match (types.map(|types| types[index]), key) {
-                    (Some(ty), Some(key)) => builder.emit_field_address_as(ty, base, key)?,
+                base = match (types.map(|types| types[index].into()), key) {
+                    (Some(ty), Some(key)) => builder.emit_field_address_as(
+                        ty.ok_or(IrError::InvalidOperand)?,
+                        base,
+                        key,
+                    )?,
                     (Some(ty), None) => builder.emit_element_address_as(ty, base, access)?,
                     (None, Some(key)) => builder.emit_field_address(base, key)?,
                     (None, None) => builder.emit_element_address(base, access)?,

@@ -13,10 +13,14 @@
 #include "slang/ir-passes/slang-ir-dce.h"
 #include "slang/ir-passes/slang-ir-dominators.h"
 #include "slang/ir-passes/slang-ir-entry-point-pass.h"
+#include "slang/ir-passes/slang-ir-entry-point-raw-ptr-params.h"
+#include "slang/ir-passes/slang-ir-legalize-mesh-outputs.h"
 #include "slang/ir-passes/slang-ir-legalize-uniform-buffer-load.h"
+#include "slang/ir-passes/slang-ir-mesh-output-reads.h"
 #include "slang/ir-passes/slang-ir-missing-return.h"
 #include "slang/ir-passes/slang-ir-operator-shift-overflow.h"
 #include "slang/ir-passes/slang-ir-reachability.h"
+#include "slang/ir-passes/slang-ir-resolve-varying-input-ref.h"
 #include "slang/ir-passes/slang-ir-specialize-matrix-layout.h"
 #include "slang/ir-passes/slang-ir-strip-debug-info.h"
 #include "slang/ir-passes/slang-ir-strip-default-construct.h"
@@ -3835,8 +3839,182 @@ static int exerciseParams()
     return 0;
 }
 
+static int exerciseOutputs()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto module = IRModule::create(session);
+    auto* root = module->getModuleInst();
+    IRBuilder b(module);
+    b.setInsertInto(root);
+    auto* i = b.getIntType();
+    auto* v = b.getVoidType();
+    auto* one = b.getIntValue(i, 1);
+    auto* count = b.getIntValue(i, 4);
+    auto* ptr = b.getPtrType(i);
+    auto* buffer = b.getType(kIROp_ConstantBufferType, i);
+    auto* array = b.getArrayTypeBase(kIROp_ArrayType, i, count);
+    auto* arrayPtr = b.getPtrType(array);
+    auto* record = b.createStructType();
+    auto* key = b.createStructKey();
+    b.createStructField(record, key, array);
+    auto* recordPtr = b.getPtrType(record);
+    auto* global = b.createGlobalParam(recordPtr);
+    auto* entry = b.createFunc();
+    auto* decl = b.createFunc();
+    auto* clone = b.createFunc();
+    auto* rate = b.getGroupSharedRate();
+    auto* rated = b.getRateQualifiedType(rate, ptr);
+    IRType* params[] = {ptr, i, buffer, rated};
+    auto* original = b.getFuncType(4, params, v);
+    for (auto* fn : {entry, decl})
+    {
+        fn->setFullType(original);
+        b.addDecoration(
+            fn,
+            kIROp_EntryPointDecoration,
+            one,
+            b.getStringValue(toSlice("entry")),
+            b.getStringValue(toSlice("outputs")));
+    }
+    b.setInsertInto(entry);
+    auto* first = b.emitBlock();
+    auto* address = b.emitParam(ptr);
+    auto* value = b.emitParam(i);
+    auto* cb = b.emitParam(buffer);
+    auto* unused = b.emitParam(rated);
+    auto* store = b.emitStore(address, value);
+    auto* cbLoad = b.emitLoad(i, cb);
+    auto* ptrLoad = b.emitLoad(i, address);
+    b.emitReturn();
+    convertEntryPointPtrParamsToRawPtrs(module);
+    auto* cast = store->getOperand(0);
+    auto* cbCast = cbLoad->getOperand(0);
+    auto* lastCast = cbCast->getNextInst();
+    auto* raw = b.getRawPointerType();
+    auto* ratedRaw = b.getRateQualifiedType(rate, raw);
+    IRType* changed[] = {raw, i, raw, ratedRaw};
+    std::cout << "cast\t" << (entry->getDataType() == b.getFuncType(4, changed, v))
+              << (unused->getFullType() == ratedRaw) << (unused->getRate() == rate)
+              << (decl->getDataType() == original) << (first->getFirstOrdinaryInst() == cast)
+              << (cast->getOp() == kIROp_BitCast) << (cast->getOperand(0) == address)
+              << (cast->getDataType() == ptr) << (ptrLoad->getOperand(0) == cast)
+              << (cast->getNextInst() == cbCast) << (cbCast->getOperand(0) == cb)
+              << (cbCast->getDataType() == buffer) << (lastCast->getOperand(0) == unused)
+              << (lastCast->getNextInst() == store) << '\n';
+    b.setInsertInto(clone);
+    b.emitBlock();
+    auto* input = b.emitParam(recordPtr);
+    auto* local = b.emitVar(record);
+    auto* duplicate = b.emitVar(record);
+    auto* unknown = b.emitVar(record);
+    auto* init = b.emitLoad(record, global);
+    b.emitStore(local, init);
+    b.emitStore(duplicate, init);
+    b.emitStore(duplicate, init);
+    auto project = [&](IRInst* base)
+    { return b.emitElementAddress(ptr, b.emitFieldAddress(arrayPtr, base, key), one); };
+    auto resolve = [&](IRInst* base)
+    {
+        IRInst* args[] = {base};
+        auto* ref = b.emitIntrinsicInst(ptr, kIROp_ResolveVaryingInputRef, 1, args);
+        return b.emitLoad(i, ref);
+    };
+    auto* paramAddr = project(input);
+    auto* direct = resolve(paramAddr);
+    auto* projected = resolve(project(local));
+    auto* ambiguous = resolve(project(duplicate));
+    auto* unresolved = resolve(project(unknown));
+    auto* globalAddr = project(global);
+    auto* directGlobal = resolve(globalAddr);
+    IRInst* innerArgs[] = {local};
+    auto* inner = b.emitIntrinsicInst(recordPtr, kIROp_ResolveVaryingInputRef, 1, innerArgs);
+    auto* nested = resolve(inner);
+    auto* nullable = resolve(b.emitElementAddress(nullptr, local, nullptr));
+    b.emitReturn();
+    resolveVaryingInputRef(module);
+    auto* hoisted = nested->getOperand(0);
+    auto* replayed = nullable->getOperand(0);
+    auto* gep = projected->getOperand(0);
+    auto* field = gep->getOperand(0);
+    std::cout << "varying\t" << (input->getDataType() == recordPtr)
+              << (direct->getOperand(0) == paramAddr) << (directGlobal->getOperand(0) == globalAddr)
+              << (gep->getOp() == kIROp_GetElementPtr) << (gep->getOperand(1) == one)
+              << (gep->getDataType() == ptr) << (field->getOp() == kIROp_FieldAddress)
+              << (field->getDataType() == arrayPtr) << (field->getOperand(0) == global)
+              << (field->getOperand(1) == key) << (hoisted->getOp() == kIROp_ResolveVaryingInputRef)
+              << (hoisted->getParent() == root) << (hoisted->getOperand(0) == global)
+              << (replayed->getOp() == kIROp_GetElementPtr) << (replayed->getOperand(0) == global)
+              << (replayed->getOperand(1) == nullptr) << (replayed->getFullType() == nullptr)
+              << (ambiguous->getOperand(0)->getOp() == kIROp_ResolveVaryingInputRef)
+              << (unresolved->getOperand(0)->getOp() == kIROp_ResolveVaryingInputRef) << '\n';
+
+    b.setInsertInto(root);
+    auto* mesh = b.createFunc();
+    IRInst* shape[] = {i, count};
+    IRType* outputs[] = {
+        b.getType(kIROp_VerticesType, 2, shape),
+        b.getType(kIROp_IndicesType, 2, shape),
+        b.getType(kIROp_PrimitivesType, 2, shape)};
+    auto* nonParam = b.createGlobalParam(outputs[0]);
+    auto* out = b.getType(kIROp_OutParamType, i);
+    IRType* modes[] = {out, ptr, ptr};
+    auto* consumer = b.createFunc();
+    consumer->setFullType(b.getFuncType(3, modes, v));
+    b.setInsertInto(mesh);
+    b.emitBlock();
+    IRParam* outputParams[] = {
+        b.emitParam(outputs[0]),
+        b.emitParam(outputs[1]),
+        b.emitParam(outputs[2])};
+    auto* ordinary = b.emitParam(ptr);
+    IRInst* args[] = {outputParams[0], one};
+    auto* ref = b.emitIntrinsicInst(recordPtr, kIROp_MeshOutputRef, 2, args);
+    auto* path = project(ref);
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("mesh.slang"),
+        String("a\nb\nc\nd\n"));
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int n) { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + 2 * n); };
+    b.emitLoad(record, ref)->sourceLoc = loc(0);
+    b.emitLoad(i, path)->sourceLoc = loc(1);
+    b.emitLoad(i, ordinary);
+    IRInst* read[] = {ordinary, path, path};
+    IRInst* write[] = {path, ordinary, ordinary, path};
+    b.emitCallInst(v, consumer, 3, read)->sourceLoc = loc(2);
+    b.emitCallInst(v, consumer, 4, write)->sourceLoc = loc(3);
+    b.emitCallInst(v, clone, 3, read);
+    b.emitReturn();
+    DiagnosticSink sink(&sources, nullptr);
+    checkForMeshOutputReads(module, &sink);
+    auto text = sink.outputBuffer.getUnownedSlice();
+    std::cout << "reads\t" << sink.getErrorCount() << '\n';
+    std::cout.write(text.begin(), std::streamsize(text.getLength()));
+    legalizeMeshOutputTypes(module);
+    IROp expected[] = {
+        kIROp_VerticesDecoration,
+        kIROp_IndicesDecoration,
+        kIROp_PrimitivesDecoration};
+    std::cout << "mesh\t";
+    for (int n = 0; n < 3; ++n)
+    {
+        auto* p = outputParams[n];
+        auto* d = p->getFirstDecoration();
+        std::cout << (p->getDataType() == array)
+                  << (d && d->getOp() == expected[n] && d->getOperand(0) == count)
+                  << (outputs[n]->firstUse == nullptr);
+    }
+    std::cout << (nonParam->getDataType() == array) << (nonParam->getFirstDecoration() == nullptr)
+              << '\n';
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-outputs") == 0)
+        return exerciseOutputs();
     if (argc == 2 && std::strcmp(argv[1], "ir-params") == 0)
         return exerciseParams();
     if (argc == 2 && std::strcmp(argv[1], "ir-size") == 0)

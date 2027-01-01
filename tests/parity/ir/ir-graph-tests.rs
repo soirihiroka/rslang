@@ -3834,3 +3834,48 @@ fn atomic_layout_retains_offsets_before_a_missing_field_slot() {
     );
     assert_eq!(get_natural_offset(&mut m, None, first), Ok(0));
 }
+
+#[test]
+fn varying_resolution_rolls_back_earlier_replacements_on_missing_reference_operand() {
+    use crate::ir_resolve_varying_input_ref::resolve_varying_input_ref_in_func;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let f = create(&mut m, root, IrOp::Func, None, &[]);
+    let block = create(&mut m, f, IrOp::Block, None, &[]);
+    let param = create(&mut m, block, IrOp::Param, None, &[]);
+    let reference = create(&mut m, block, IrOp::ResolveVaryingInputRef, None, &[param]);
+    let load = create(&mut m, block, IrOp::Load, None, &[reference]);
+    create(&mut m, block, IrOp::ResolveVaryingInputRef, None, &[]);
+    assert_eq!(
+        resolve_varying_input_ref_in_func(&mut m, f),
+        Err(IrError::InvalidOperand)
+    );
+    assert_eq!(m.require(load).unwrap().operand(0), Some(reference));
+    assert_eq!(m.require(reference).unwrap().parent(), Some(block));
+    assert_eq!(m.uses(reference).unwrap().count(), 1);
+}
+
+#[test]
+fn raw_entry_pointer_conversion_restores_signature_and_uses_when_fixup_fails() {
+    use crate::ir_entry_point_raw_ptr_params::convert_entry_point_ptr_params_to_raw_ptrs;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let i = create(&mut m, root, IrOp::IntType, None, &[]);
+    let ptr = create(&mut m, root, IrOp::PtrType, None, &[i]);
+    let f = create(&mut m, root, IrOp::Func, None, &[]);
+    create(&mut m, f, IrOp::EntryPointDecoration, None, &[]);
+    let block = create(&mut m, f, IrOp::Block, None, &[]);
+    let param = create(&mut m, block, IrOp::Param, Some(ptr), &[]);
+    let load = create(&mut m, block, IrOp::Load, Some(i), &[param]);
+    let before = m.children(root).unwrap().collect::<Vec<_>>();
+    assert_eq!(
+        convert_entry_point_ptr_params_to_raw_ptrs(&mut m),
+        Err(IrError::InvalidOperand)
+    );
+    assert!(m.children(root).unwrap().eq(before));
+    assert!(m.children(block).unwrap().eq([param, load]));
+    assert_eq!(m.require(f).unwrap().full_type(), None);
+    assert_eq!(m.require(param).unwrap().full_type(), Some(ptr));
+    assert_eq!(m.require(load).unwrap().operand(0), Some(param));
+    assert_eq!(m.uses(param).unwrap().count(), 1);
+}

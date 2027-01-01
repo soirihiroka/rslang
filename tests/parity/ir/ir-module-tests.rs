@@ -7317,3 +7317,242 @@ fn native_and_rust_match_parameter_checks_entry_points_and_existential_marks() {
     writeln!(output, "mutate\t{}", mutate.visits).unwrap();
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_entry_casts_varying_resolution_and_mesh_outputs() {
+    use crate::{
+        diagnostic_sink::DiagnosticSink, ir::IrBuilder,
+        ir_entry_point_raw_ptr_params::convert_entry_point_ptr_params_to_raw_ptrs,
+        ir_legalize_mesh_outputs::legalize_mesh_output_types,
+        ir_mesh_output_reads::check_for_mesh_output_reads,
+        ir_resolve_varying_input_ref::resolve_varying_input_ref,
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-outputs")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut output = String::new();
+    fn row(output: &mut String, label: &str, items: &[bool]) {
+        write!(output, "{label}\t").unwrap();
+        for &item in items {
+            write!(output, "{}", u8::from(item)).unwrap();
+        }
+        output.push('\n');
+        assert!(items.iter().all(|&x| x), "{output}");
+    }
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[]).unwrap();
+    let v = b.get_type(IrOp::VoidType, &[]).unwrap();
+    let one = b.get_int_value(i, 1).unwrap();
+    let count = b.get_int_value(i, 4).unwrap();
+    let ptr = b.get_type(IrOp::PtrType, &[Some(i)]).unwrap();
+    let buffer = b.get_type(IrOp::ConstantBufferType, &[Some(i)]).unwrap();
+    let array = b
+        .get_array_type_base(IrOp::ArrayType, i, Some(count), None)
+        .unwrap();
+    let array_ptr = b.get_type(IrOp::PtrType, &[Some(array)]).unwrap();
+    let record = b.create_struct_type().unwrap();
+    let key = b.create_struct_key().unwrap();
+    b.create_struct_field(Some(record), key, array).unwrap();
+    let record_ptr = b.get_type(IrOp::PtrType, &[Some(record)]).unwrap();
+    let global = b.create_global_param(Some(record_ptr)).unwrap();
+    let [entry, decl, clone] = std::array::from_fn(|_| b.create_func().unwrap());
+    let rate = b.get_type(IrOp::GroupSharedRate, &[]).unwrap();
+    let rated = b.get_rate_qualified_type(rate, ptr).unwrap();
+    let original = b.get_func_type(v, &[ptr, i, buffer, rated], None).unwrap();
+    let name = b.get_string_value(b"entry").unwrap();
+    let file = b.get_string_value(b"outputs").unwrap();
+    for func in [entry, decl] {
+        b.set_data_type(func, original).unwrap();
+        b.add_decoration(
+            func,
+            IrOp::EntryPointDecoration,
+            &[one, name, file].map(Some),
+        )
+        .unwrap();
+    }
+    b.set_insert_location(InsertLocation::AtEnd(entry));
+    let first = b.emit_block().unwrap();
+    let [address, value, cb, unused] =
+        [ptr, i, buffer, rated].map(|ty| b.emit_param(Some(ty)).unwrap());
+    let store = b.emit_store(address, value).unwrap();
+    let cb_load = b.emit_load_as(Some(i), cb).unwrap();
+    let ptr_load = b.emit_load_as(Some(i), address).unwrap();
+    b.emit_return().unwrap();
+    convert_entry_point_ptr_params_to_raw_ptrs(b.module_mut()).unwrap();
+    let raw = b.get_type(IrOp::RawPointerType, &[]).unwrap();
+    let rated_raw = b.get_rate_qualified_type(rate, raw).unwrap();
+    let changed = b.get_func_type(v, &[raw, i, raw, rated_raw], None).unwrap();
+    let inst = |id| b.module().require(id).unwrap();
+    let cast = inst(store).required_operand(0).unwrap();
+    let cb_cast = inst(cb_load).required_operand(0).unwrap();
+    let last_cast = inst(cb_cast).next().unwrap();
+    row(
+        &mut output,
+        "cast",
+        &[
+            inst(entry).full_type() == Some(changed),
+            inst(unused).full_type() == Some(rated_raw),
+            b.module().rate(unused).unwrap() == Some(rate),
+            inst(decl).full_type() == Some(original),
+            b.module().first_ordinary_inst(first).unwrap() == Some(cast),
+            inst(cast).op() == IrOp::BitCast,
+            inst(cast).operand(0) == Some(address),
+            inst(cast).full_type() == Some(ptr),
+            inst(ptr_load).operand(0) == Some(cast),
+            inst(cast).next() == Some(cb_cast),
+            inst(cb_cast).operand(0) == Some(cb),
+            inst(cb_cast).full_type() == Some(buffer),
+            inst(last_cast).operand(0) == Some(unused),
+            inst(last_cast).next() == Some(store),
+        ],
+    );
+    b.set_insert_location(InsertLocation::AtEnd(clone));
+    b.emit_block().unwrap();
+    let input = b.emit_param(Some(record_ptr)).unwrap();
+    let [local, duplicate, unknown] = std::array::from_fn(|_| b.emit_var(record, None).unwrap());
+    let init = b.emit_load_as(Some(record), global).unwrap();
+    for slot in [local, duplicate, duplicate] {
+        b.emit_store(slot, init).unwrap();
+    }
+    let project = |b: &mut IrBuilder<'_>, base| {
+        let field = b.emit_field_address_as(array_ptr, base, key).unwrap();
+        b.emit_element_address_as(ptr, field, one).unwrap()
+    };
+    let resolve = |b: &mut IrBuilder<'_>, base| {
+        let reference = b
+            .emit_inst(IrOp::ResolveVaryingInputRef, Some(ptr), &[Some(base)])
+            .unwrap();
+        b.emit_load_as(Some(i), reference).unwrap()
+    };
+    let param_addr = project(&mut b, input);
+    let direct = resolve(&mut b, param_addr);
+    let [projected, ambiguous, unresolved] = [local, duplicate, unknown].map(|base| {
+        let addr = project(&mut b, base);
+        resolve(&mut b, addr)
+    });
+    let global_addr = project(&mut b, global);
+    let direct_global = resolve(&mut b, global_addr);
+    let inner = b
+        .emit_inst(
+            IrOp::ResolveVaryingInputRef,
+            Some(record_ptr),
+            &[Some(local)],
+        )
+        .unwrap();
+    let nested = resolve(&mut b, inner);
+    let nullable_addr = b.emit_element_address_as(None, local, None).unwrap();
+    let nullable = resolve(&mut b, nullable_addr);
+    b.emit_return().unwrap();
+    resolve_varying_input_ref(b.module_mut()).unwrap();
+    let inst = |id| b.module().require(id).unwrap();
+    let hoisted = inst(nested).required_operand(0).unwrap();
+    let replayed = inst(nullable).required_operand(0).unwrap();
+    let gep = inst(projected).required_operand(0).unwrap();
+    let field = inst(gep).required_operand(0).unwrap();
+    row(
+        &mut output,
+        "varying",
+        &[
+            inst(input).full_type() == Some(record_ptr),
+            inst(direct).operand(0) == Some(param_addr),
+            inst(direct_global).operand(0) == Some(global_addr),
+            inst(gep).op() == IrOp::GetElementPtr,
+            inst(gep).operand(1) == Some(one),
+            inst(gep).full_type() == Some(ptr),
+            inst(field).op() == IrOp::FieldAddress,
+            inst(field).full_type() == Some(array_ptr),
+            inst(field).operand(0) == Some(global),
+            inst(field).operand(1) == Some(key),
+            inst(hoisted).op() == IrOp::ResolveVaryingInputRef,
+            inst(hoisted).parent() == Some(root),
+            inst(hoisted).operand(0) == Some(global),
+            inst(replayed).op() == IrOp::GetElementPtr,
+            inst(replayed).operand(0) == Some(global),
+            inst(replayed).operand(1).is_none(),
+            inst(replayed).full_type().is_none(),
+            inst(inst(ambiguous).required_operand(0).unwrap()).op() == IrOp::ResolveVaryingInputRef,
+            inst(inst(unresolved).required_operand(0).unwrap()).op()
+                == IrOp::ResolveVaryingInputRef,
+        ],
+    );
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let mesh = b.create_func().unwrap();
+    let outputs = [IrOp::VerticesType, IrOp::IndicesType, IrOp::PrimitivesType]
+        .map(|op| b.get_type(op, &[i, count].map(Some)).unwrap());
+    let non_param = b.create_global_param(Some(outputs[0])).unwrap();
+    let out = b.get_type(IrOp::OutParamType, &[Some(i)]).unwrap();
+    let consumer = b.create_func().unwrap();
+    let sig = b.get_func_type(v, &[out, ptr, ptr], None).unwrap();
+    b.set_data_type(consumer, sig).unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(mesh));
+    b.emit_block().unwrap();
+    let params = outputs.map(|ty| b.emit_param(Some(ty)).unwrap());
+    let ordinary = b.emit_param(Some(ptr)).unwrap();
+    let reference = b
+        .emit_inst(
+            IrOp::MeshOutputRef,
+            Some(record_ptr),
+            &[params[0], one].map(Some),
+        )
+        .unwrap();
+    let path = project(&mut b, reference);
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"mesh.slang".to_vec()),
+        b"a\nb\nc\nd\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let first = b.emit_load_as(Some(record), reference).unwrap();
+    let second = b.emit_load_as(Some(i), path).unwrap();
+    b.emit_load_as(Some(i), ordinary).unwrap();
+    let read = [ordinary, path, path].map(Some);
+    let write = [path, ordinary, ordinary, path].map(Some);
+    let bad = b.emit_call(Some(v), consumer, &read).unwrap();
+    let good = b.emit_call(Some(v), consumer, &write).unwrap();
+    b.emit_call(Some(v), clone, &read).unwrap();
+    b.emit_return().unwrap();
+    for (n, id) in [first, second, bad, good].into_iter().enumerate() {
+        let loc = view.read().unwrap().range().loc_at(2 * n as u32).unwrap();
+        m.set_source_loc(id, loc).unwrap();
+    }
+    let mut sink = DiagnosticSink::new(Some(sources), None);
+    check_for_mesh_output_reads(&m, &mut sink).unwrap();
+    assert_eq!(sink.error_count(), 3);
+    writeln!(output, "reads\t{}", sink.error_count()).unwrap();
+    output.push_str(std::str::from_utf8(sink.output()).unwrap());
+    legalize_mesh_output_types(&mut m).unwrap();
+    let expected = [
+        IrOp::VerticesDecoration,
+        IrOp::IndicesDecoration,
+        IrOp::PrimitivesDecoration,
+    ];
+    let mut checks = Vec::new();
+    for n in 0..3 {
+        let param = params[n];
+        let decoration = m.decorations(param).unwrap().next().unwrap();
+        let d = m.require(decoration).unwrap();
+        checks.extend([
+            m.data_type(param).unwrap() == Some(array),
+            d.op() == expected[n] && d.operand(0) == Some(count),
+            m.require(outputs[n]).unwrap().first_use().is_none(),
+        ]);
+    }
+    checks.extend([
+        m.data_type(non_param).unwrap() == Some(array),
+        m.decorations(non_param).unwrap().next().is_none(),
+    ]);
+    row(&mut output, "mesh", &checks);
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
