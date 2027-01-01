@@ -6,13 +6,10 @@
 
 use crate::{
     include_system::{FAIL, OK, SlangResult},
+    process_util::Process,
     slang_string::{SlangString, StringBuilder, StringSlice, UnownedStringSlice},
     stream::{BufferedReadStream, Stream},
     string_util::{lines, parse_int, split},
-};
-use std::{
-    thread,
-    time::{Duration, Instant},
 };
 
 const END: &[u8] = b"\r\n\r\n";
@@ -66,7 +63,7 @@ impl HttpHeader {
             if stream.is_end() {
                 return Err(FAIL);
             }
-            thread::yield_now();
+            Process::sleep_current_thread(0);
         }
     }
     pub fn read(&mut self, stream: &mut BufferedReadStream<'_>) -> SlangResult {
@@ -276,8 +273,10 @@ impl<'a> HttpPacketConnection<'a> {
     }
     pub fn wait_for_result(&mut self, timeout_ms: isize) -> SlangResult {
         self.result = OK;
-        let timeout = u64::try_from(timeout_ms).ok().map(Duration::from_millis);
-        let start = Instant::now();
+        let timeout = u64::try_from(timeout_ms).ok().map(|ms| {
+            let ticks = ms.wrapping_mul(Process::clock_frequency() / 1000) as i64;
+            (Process::clock_tick(), ticks)
+        });
         let mut idle = 0u32;
         while matches!(self.state, ReadState::Header | ReadState::Content) {
             let before = self.reader.buffered().len();
@@ -285,14 +284,18 @@ impl<'a> HttpPacketConnection<'a> {
             if result < 0 {
                 return result;
             }
-            if self.has_content() || timeout.is_some_and(|limit| start.elapsed() >= limit) {
+            if self.has_content()
+                || timeout.is_some_and(|(start, limit)| {
+                    limit >= 0 && Process::clock_tick().wrapping_sub(start) as i64 >= limit
+                })
+            {
                 break;
             }
             if before == self.reader.buffered().len() {
                 if idle < 4 {
-                    thread::yield_now();
+                    Process::sleep_current_thread(0);
                 } else {
-                    thread::sleep(Duration::from_millis(1 << (idle - 4)));
+                    Process::sleep_current_thread(1 << (idle - 4));
                 }
                 idle = (idle + 1).min(9);
             } else {

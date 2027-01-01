@@ -45,7 +45,7 @@ public:
     }
 };
 
-inline int runUpstreamUnitTests()
+inline int runUpstreamUnitTests(const char* executableDirectory = nullptr)
 {
     auto* module = slangUnitTestGetModule();
     if (!module->getTestCount())
@@ -53,6 +53,7 @@ inline int runUpstreamUnitTests()
 
     ProbeTestReporter reporter;
     UnitTestContext context{};
+    context.executableDirectory = executableDirectory;
     module->setTestReporter(&reporter);
     for (SlangInt i = 0; i < module->getTestCount(); ++i)
     {

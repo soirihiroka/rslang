@@ -18,6 +18,7 @@ void writeDiagnosticCases();
 void writeSignalCases();
 void writeStrings();
 void writeHttp();
+void writeProcessCases(const char* path);
 void writeIncludeCases();
 void writeJsonCases();
 void writeNameConventionCases();
@@ -222,8 +223,13 @@ int main(int argc, char** argv)
         printPlatformCases(argv[0], argv[2], argv[3]);
         return 0;
     }
-    if (argc == 2 && std::string_view(argv[1]) == "upstream-unit-tests")
-        return runUpstreamUnitTests();
+    if (argc == 3 && std::string_view(argv[1]) == "process")
+    {
+        writeProcessCases(argv[2]);
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "upstream-unit-tests")
+        return runUpstreamUnitTests(argv[2]);
     if (argc == 3 && std::string_view(argv[1]) == "artifact-unsupported-extension")
         return classifyUnsupportedArtifactExtension(argv[2]);
     if (argc == 2 && std::string_view(argv[1]) == "artifact-descriptors")

@@ -1,3 +1,8 @@
+add_executable(rslang-test-process ${slang_SOURCE_DIR}/tools/test-process/test-process-main.cpp)
+set_target_properties(rslang-test-process PROPERTIES OUTPUT_NAME test-process)
+target_compile_features(rslang-test-process PRIVATE cxx_std_20)
+target_link_libraries(rslang-test-process PRIVATE compiler-core core)
+
 add_executable(
     rslang-lexer-probe
     artifact-descriptors.cpp
@@ -15,6 +20,7 @@ add_executable(
     perfect-hash.cpp
     platform.cpp
     primitive-types.cpp
+    process.cpp
     slang-lexer.cpp
     source-embed.cpp
     stream.cpp
@@ -46,6 +52,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-offset-container.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-path.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-persistent-cache.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-process.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-riff.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-map.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-semantic-version.cpp
@@ -62,6 +69,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-unclosable-shared-library.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-vtable-stability.cpp
 )
+add_dependencies(rslang-lexer-probe rslang-test-process)
 target_compile_features(rslang-lexer-probe PRIVATE cxx_std_20)
 target_include_directories(rslang-lexer-probe PRIVATE ${slang_SOURCE_DIR}/tools)
 target_link_libraries(rslang-lexer-probe PRIVATE compiler-core core)

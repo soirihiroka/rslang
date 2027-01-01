@@ -309,6 +309,17 @@ pub mod persistent_cache;
 #[path = "../source/core/slang-platform.rs"]
 pub mod platform;
 
+#[path = "../source/core/slang-process-util.rs"]
+pub mod process_util;
+
+#[cfg(unix)]
+#[path = "../source/core/unix/slang-unix-process.rs"]
+mod unix_process;
+
+#[cfg(windows)]
+#[path = "../source/core/windows/slang-win-process.rs"]
+mod win_process;
+
 #[path = "../source/slang/preprocessor/slang-preprocessor.rs"]
 pub mod preprocessor;
 

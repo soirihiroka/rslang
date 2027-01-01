@@ -115,7 +115,10 @@ jobs:
         run: |
           cp "$RUNNER_TEMP/slang-bin/librslang-platform-sample.so" \
             "$RUNNER_TEMP/slang-bin/libslang-llvm-rslang-fixture.so"
-          "$RUNNER_TEMP/slang-bin/rslang-lexer-probe" upstream-unit-tests
+          ulimit -c 0
+          export RSLANG_PROCESS_CHILD="$GITHUB_WORKSPACE/target/debug/examples/process-child"
+          export SLANG_TEST_PROCESS="$RUNNER_TEMP/slang-bin/test-process"
+          "$RUNNER_TEMP/slang-bin/rslang-lexer-probe" upstream-unit-tests "$RUNNER_TEMP/slang-bin"
           RSLANG_IR_MODULE_PROBE="$RUNNER_TEMP/slang-bin/rslang-ir-module-probe" \
           RSLANG_COM_ABI_PROBE="$RUNNER_TEMP/slang-bin/librslang-com-abi-probe.so" \
             cargo +stable test --locked --lib -- --ignored
@@ -138,7 +141,7 @@ jobs:
               --test preprocessor --test string_escape --test json --test core_values --test numeric --test capability_profiles \
               --test primitive_types --test command_line --test perfect_hash --test compiler_options \
               --test command_options --test string_util --test artifact_descriptors --test markdown \
-              --test com_blob --test test_tools --test signals --test strings --test http --test platform --test io --test file_system --test artifact \
+              --test com_blob --test test_tools --test signals --test strings --test http --test process --test platform --test io --test file_system --test artifact \
               --test source_embed --test offset_container --test stream --test riff \
               --test compression --test archive_file_system --test builtin_module_cache \
               --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts \
@@ -174,6 +177,10 @@ jobs:
           submodules: true
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable build --locked --all-targets
-      - run: cargo +stable test --locked --test writers --test test_tools --test signals --test strings --test http --test allocators --test performance_profiler --test core_values --test numeric --test compression --test file_system --test archive_file_system --test builtin_module_cache --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts --test serialization_types --test serialization_source_loc --test blob_builder --test fossil --test fossil_codec
+      - run: cargo +stable test --locked --test writers --test test_tools --test signals --test strings --test http --test process --test allocators --test performance_profiler --test core_values --test numeric --test compression --test file_system --test archive_file_system --test builtin_module_cache --test persistent_cache --test spirv_core_grammar --test spirv_snippet --test ir_insts --test serialization_types --test serialization_source_loc --test blob_builder --test fossil --test fossil_codec
+      - name: Check child process contracts
+        env:
+          RSLANG_PROCESS_CHILD: ${{ github.workspace }}/target/debug/examples/process-child${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: cargo +stable test --locked --test process -- --ignored
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --test io --test stream

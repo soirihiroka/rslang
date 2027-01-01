@@ -371,13 +371,28 @@ pub fn replace_all(input: &[u8], search: &[u8], replacement: &[u8]) -> Vec<u8> {
 }
 
 pub fn append_standard_lines(input: &[u8], output: &mut Vec<u8>) {
-    let mut lines = lines(input);
-    if let Some(first) = lines.next() {
-        output.extend_from_slice(first);
-        for line in lines {
-            output.push(b'\n');
-            output.extend_from_slice(line);
+    standard_line_chunks(input, |chunk| output.extend_from_slice(chunk));
+}
+
+pub(crate) fn standard_line_chunks(input: &[u8], mut append: impl FnMut(&[u8])) {
+    let mut start = 0;
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let ch = input[cursor];
+        cursor += 1;
+        if ch == b'\r' {
+            append(&input[start..cursor - 1]);
+            append(b"\n");
+            cursor += usize::from(input.get(cursor) == Some(&b'\n'));
+            start = cursor;
+        } else if ch == b'\n' && input.get(cursor) == Some(&b'\r') {
+            append(&input[start..cursor]);
+            cursor += 1;
+            start = cursor;
         }
+    }
+    if start < input.len() {
+        append(&input[start..]);
     }
 }
 
