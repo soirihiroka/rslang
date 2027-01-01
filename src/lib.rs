@@ -255,6 +255,9 @@ pub mod ir_addr_inst_elimination;
 #[path = "../source/slang/ir-passes/slang-ir-variable-scope-correction.rs"]
 pub mod ir_variable_scope_correction;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-combined-texture-sampler.rs"]
+pub mod ir_lower_combined_texture_sampler;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

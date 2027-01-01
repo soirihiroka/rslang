@@ -3947,6 +3947,14 @@ pub fn get_texture_type_from_combined_texture_sampler(
     module: &mut IrModule,
     ty: InstId,
 ) -> Result<InstId, IrError> {
+    texture_from_combined_with_builder(&mut IrBuilder::new(module), ty)
+}
+
+pub(crate) fn texture_from_combined_with_builder(
+    builder: &mut IrBuilder<'_>,
+    ty: InstId,
+) -> Result<InstId, IrError> {
+    let module = builder.module();
     let source = texture_base(module, ty)?;
     let mut args = [None; crate::type_system_shared::TEXTURE_FORMAT_PARAMETER_INDEX as usize + 1];
     if source.operands().len() < args.len() {
@@ -3955,12 +3963,12 @@ pub fn get_texture_type_from_combined_texture_sampler(
     for (dst, value) in args.iter_mut().zip(source.operands()) {
         *dst = value;
     }
-    let mut builder = IrBuilder::new(module);
-    builder.set_insert_location(InsertLocation::Before(ty));
-    builder.transact(|builder| {
-        args[TEXTURE_IS_COMBINED_PARAMETER_INDEX as usize] =
-            Some(builder.get_default_int_value(0)?);
-        builder.get_type(IrOp::TextureType, &args)
+    builder.with_insert_location(InsertLocation::Before(ty), |builder| {
+        builder.transact(|builder| {
+            args[TEXTURE_IS_COMBINED_PARAMETER_INDEX as usize] =
+                Some(builder.get_default_int_value(0)?);
+            builder.get_type(IrOp::TextureType, &args)
+        })
     })
 }
 
@@ -3968,6 +3976,14 @@ pub fn get_sampler_type_from_combined_texture_sampler(
     module: &mut IrModule,
     ty: InstId,
 ) -> Result<InstId, IrError> {
+    sampler_from_combined_with_builder(&mut IrBuilder::new(module), ty)
+}
+
+pub(crate) fn sampler_from_combined_with_builder(
+    builder: &mut IrBuilder<'_>,
+    ty: InstId,
+) -> Result<InstId, IrError> {
+    let module = builder.module();
     let source = texture_base(module, ty)?;
     let shadow = source.required_operand(TEXTURE_IS_SHADOW_PARAMETER_INDEX as usize)?;
     let op = if module.int_value(shadow)? != 0 {
@@ -3975,9 +3991,9 @@ pub fn get_sampler_type_from_combined_texture_sampler(
     } else {
         IrOp::SamplerStateType
     };
-    let mut builder = IrBuilder::new(module);
-    builder.set_insert_location(InsertLocation::Before(ty));
-    builder.get_type(op, &[])
+    builder.with_insert_location(InsertLocation::Before(ty), |builder| {
+        builder.get_type(op, &[])
+    })
 }
 
 pub fn emit_pack_like(

@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-combined-texture-sampler.h"
 #include "slang/ir-passes/slang-ir-variable-scope-correction.h"
 #include "slang/ir-passes/slang-ir-addr-inst-elimination.h"
 #include "slang/ir-passes/slang-ir-wrap-structured-buffers.h"
@@ -6952,6 +6953,118 @@ static int exerciseLoopScopes()
     return 0;
 }
 
+static int exerciseCombinedSamplers()
+{
+    using Kind = LayoutResourceKind;
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (int mode = 0; mode < 5; ++mode)
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        TargetRequest req(
+            linkage,
+            mode == 1 || mode == 3 ? CodeGenTarget::WGSL : CodeGenTarget::HLSL);
+        TargetProgram target(program, &req);
+        CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+        CodeGenContext context(&shared);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto shape = b.getType(kIROp_TextureShape2DType);
+        IRInst* args[] = {
+            i,
+            shape,
+            zero,
+            zero,
+            zero,
+            mode == 2 ? one : zero,
+            mode == 1 ? one : zero,
+            mode == 4 ? zero : one,
+            zero};
+        auto combined = b.getType(kIROp_TextureType, 9, args);
+        auto texture = getTextureTypeFromCombinedTextureSampler(combined);
+        auto sampler = getSamplerTypeFromCombinedTextureSampler(combined);
+        auto plain = b.createGlobalParam(combined);
+        IRVarLayout* sharedLayout = nullptr;
+        IRGlobalParam* other = nullptr;
+        if (mode != 3)
+        {
+            auto inner = b.getArrayTypeBase(kIROp_ArrayType, combined, b.getIntValue(3));
+            auto array = b.getArrayTypeBase(kIROp_UnsizedArrayType, inner, nullptr);
+            auto param = b.createGlobalParam(array);
+            auto original = IRTypeLayout::Builder(&b).build();
+            IRVarLayout::Builder var(&b, original);
+            auto binding =
+                var.findOrAddResourceInfo(mode == 2 ? Kind::UnorderedAccess : Kind::ShaderResource);
+            binding->offset = LayoutOffset(5);
+            binding->space = 2;
+            if (mode == 1)
+            {
+                auto slot = var.findOrAddResourceInfo(Kind::DescriptorTableSlot);
+                slot->offset = LayoutOffset(11);
+                slot->space = 7;
+            }
+            var.setUserSemantic(String("TEXCOORD"), 3);
+            var.setStage(Stage::Vertex);
+            auto layout = var.build();
+            b.addLayoutDecoration(param, layout);
+            if (mode == 2)
+            {
+                sharedLayout = layout;
+                other = b.createGlobalParam(texture);
+                b.addLayoutDecoration(other, layout);
+            }
+        }
+        IRInst* typeArgs[] = {combined};
+        auto handle = b.getType(kIROp_DescriptorHandleType, 1, typeArgs);
+        auto uint2 = b.getVectorType(b.getUIntType(), 2);
+        IRType* params[] = {handle, uint2};
+        auto sig = b.getFuncType(2, params, combined);
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* h = b.emitParam(handle);
+        IRInst* v = b.emitParam(uint2);
+        IRInst* cast = b.emitIntrinsicInst(combined, kIROp_CastDescriptorHandleToResource, 1, &h);
+        IRInst* heap =
+            b.emitIntrinsicInst(combined, kIROp_MakeCombinedTextureSamplerFromHandle, 1, &v);
+        IRInst* g = plain;
+        b.emitIntrinsicInst(texture, kIROp_CombinedTextureSamplerGetTexture, 1, &cast);
+        b.emitIntrinsicInst(sampler, kIROp_CombinedTextureSamplerGetSampler, 1, &heap);
+        b.emitIntrinsicInst(sampler, kIROp_CombinedTextureSamplerGetSampler, 1, &g);
+        b.emitReturn(heap);
+        if (mode == 1)
+        {
+            b.setInsertInto(m->getModuleInst());
+            auto nestedSig = b.getFuncType(0, nullptr, texture);
+            auto generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            auto block = b.emitBlock();
+            auto nested = b.createFunc();
+            nested->setFullType(nestedSig);
+            b.emitReturn(nested);
+            b.setInsertInto(nested);
+            b.emitBlock();
+            b.emitReturn(b.emitIntrinsicInst(texture, kIROp_CombinedTextureSamplerGetTexture, 1, &g));
+            std::cout << (nested->getParent() == block) << '\n';
+        }
+        lowerCombinedTextureSamplers(m, &context, &sink);
+        if (other)
+            std::cout << (findVarLayout(other) == sharedLayout) << (sharedLayout->getParent() == nullptr)
+                      << (sharedLayout->getOperand(0) == nullptr) << '\n';
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -6998,6 +7111,8 @@ int main(int argc, char** argv)
         return exerciseAddressElimination();
     if (argc == 2 && std::strcmp(argv[1], "ir-loop-scopes") == 0)
         return exerciseLoopScopes();
+    if (argc == 2 && std::strcmp(argv[1], "ir-combined-samplers") == 0)
+        return exerciseCombinedSamplers();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

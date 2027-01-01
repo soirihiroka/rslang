@@ -8455,6 +8455,25 @@ impl LayoutSize {
     }
 }
 
+impl std::ops::Mul for LayoutSize {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self {
+        if self.is_invalid() || rhs.is_invalid() {
+            Self::INVALID
+        } else if self == Self::ZERO || rhs == Self::ZERO {
+            Self::ZERO
+        } else if self.is_infinite() || rhs.is_infinite() {
+            Self::INFINITE
+        } else {
+            self.raw()
+                .checked_mul(rhs.raw())
+                .filter(|&n| n <= Self::MAX_FINITE)
+                .map_or(Self::INVALID, Self::from_raw)
+        }
+    }
+}
+
 impl std::ops::AddAssign for LayoutSize {
     fn add_assign(&mut self, rhs: Self) {
         *self = match (self.finite_value(), rhs.finite_value()) {

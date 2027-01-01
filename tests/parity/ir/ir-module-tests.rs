@@ -11580,3 +11580,184 @@ fn failed_loop_scope_analysis_restores_cache() -> Result<(), crate::ir::IrError>
     assert!(m.find_dominator_tree(funcs[2]).is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_combined_sampler_layouts() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::{
+            IrBuilder, LayoutOffset, LayoutResourceKind as Kind, TypeLayoutBuilder,
+            TypeLayoutShape, VarLayoutBuilder,
+        },
+        ir_lower_combined_texture_sampler::lower_combined_texture_samplers,
+        ir_util::{
+            get_sampler_type_from_combined_texture_sampler,
+            get_texture_type_from_combined_texture_sampler,
+        },
+        profile::Stage,
+        type_text_util::compile_target as target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..5 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let target = if matches!(mode, 1 | 3) {
+            target::WGSL
+        } else {
+            target::HLSL
+        };
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+        let args = [
+            i,
+            shape,
+            zero,
+            zero,
+            zero,
+            if mode == 2 { one } else { zero },
+            if mode == 1 { one } else { zero },
+            if mode == 4 { zero } else { one },
+            zero,
+        ]
+        .map(Some);
+        let combined = b.get_type(IrOp::TextureType, &args)?;
+        let texture = get_texture_type_from_combined_texture_sampler(b.module_mut(), combined)?;
+        let sampler = get_sampler_type_from_combined_texture_sampler(b.module_mut(), combined)?;
+        let plain = b.create_global_param(Some(combined))?;
+        let mut shared = None;
+        if mode != 3 {
+            let three = b.get_default_int_value(3)?;
+            let inner = b.get_array_type_base(IrOp::ArrayType, combined, Some(three), None)?;
+            let array = b.get_array_type_base(IrOp::UnsizedArrayType, inner, None, None)?;
+            let param = b.create_global_param(Some(array))?;
+            let original = TypeLayoutBuilder::new(TypeLayoutShape::Plain).build(&mut b)?;
+            let mut var = VarLayoutBuilder::new(original);
+            let binding = var.find_or_add_resource_info(if mode == 2 {
+                Kind::UnorderedAccess
+            } else {
+                Kind::ShaderResource
+            })?;
+            binding.offset = LayoutOffset::from_raw(5);
+            binding.space = 2;
+            if mode == 1 {
+                let slot = var.find_or_add_resource_info(Kind::DescriptorTableSlot)?;
+                slot.offset = LayoutOffset::from_raw(11);
+                slot.space = 7;
+            }
+            var.set_user_semantic(&mut b, b"TEXCOORD", 3)?;
+            var.set_stage(&mut b, Stage::Vertex)?;
+            let layout = var.build(&mut b)?;
+            b.add_layout_decoration(param, Some(layout))?;
+            if mode == 2 {
+                let other = b.create_global_param(Some(texture))?;
+                b.add_layout_decoration(other, Some(layout))?;
+                shared = Some((other, layout));
+            }
+        }
+        let handle = b.get_type(IrOp::DescriptorHandleType, &[Some(combined)])?;
+        let uint = b.get_type(IrOp::UIntType, &[])?;
+        let uint2 = b.get_vector_type(uint, 2)?;
+        let sig = b.get_func_type(combined, &[handle, uint2], None)?;
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let h = b.emit_param(Some(handle))?;
+        let v = b.emit_param(Some(uint2))?;
+        let cast = b.emit_inst(
+            IrOp::CastDescriptorHandleToResource,
+            Some(combined),
+            &[Some(h)],
+        )?;
+        let heap = b.emit_inst(
+            IrOp::MakeCombinedTextureSamplerFromHandle,
+            Some(combined),
+            &[Some(v)],
+        )?;
+        b.emit_inst(
+            IrOp::CombinedTextureSamplerGetTexture,
+            Some(texture),
+            &[Some(cast)],
+        )?;
+        b.emit_inst(
+            IrOp::CombinedTextureSamplerGetSampler,
+            Some(sampler),
+            &[Some(heap)],
+        )?;
+        b.emit_inst(
+            IrOp::CombinedTextureSamplerGetSampler,
+            Some(sampler),
+            &[Some(plain)],
+        )?;
+        b.emit_return_value(Some(heap))?;
+        if mode == 1 {
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let nested_sig = b.get_func_type(texture, &[], None)?;
+            let generic = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            let block = b.emit_block()?;
+            let nested = b.create_func()?;
+            b.set_full_type(nested, nested_sig)?;
+            b.emit_return_value(Some(nested))?;
+            b.set_insert_location(InsertLocation::AtEnd(nested));
+            b.emit_block()?;
+            let result = b.emit_inst(
+                IrOp::CombinedTextureSamplerGetTexture,
+                Some(texture),
+                &[Some(plain)],
+            )?;
+            b.emit_return_value(Some(result))?;
+            writeln!(
+                output,
+                "{}",
+                u8::from(b.module().require(nested)?.parent() == Some(block))
+            )
+            .unwrap();
+        }
+        lower_combined_texture_samplers(&mut m, target)?;
+        if let Some((other, layout)) = shared {
+            writeln!(
+                output,
+                "{}{}{}",
+                u8::from(crate::ir_util::find_var_layout(&m, other)? == Some(layout)),
+                u8::from(m.require(layout)?.parent().is_none()),
+                u8::from(m.require(layout)?.checked_operand(0)?.is_none())
+            )
+            .unwrap();
+        }
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-combined-samplers")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn layout_size_product_observes_sentinels_and_overflow() {
+    use crate::ir::LayoutSize as Size;
+    let two = Size::from_raw(2);
+    assert_eq!(two * Size::from_raw(3), Size::from_raw(6));
+    assert_eq!(Size::ZERO * Size::INFINITE, Size::ZERO);
+    assert_eq!(Size::INFINITE * two, Size::INFINITE);
+    assert_eq!(Size::INVALID * Size::ZERO, Size::INVALID);
+    assert_eq!(Size::from_raw(Size::MAX_FINITE) * two, Size::INVALID);
+    assert_eq!(Size::from_raw(Size::INVALID.raw() / 2) * two, Size::INVALID);
+}
