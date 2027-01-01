@@ -310,7 +310,16 @@ mod native {
                 assert_equal(&actual, &expected);
                 let result = String::from_utf8_lossy(&actual);
                 if error {
-                    assert!(result.contains("Compile: Error "), "{result}");
+                    // GCC also reports a note, which adds Info to Slang's summary.
+                    // The two undeclared identifiers are at fixed source locations.
+                    for column in [13, 17] {
+                        let prefix =
+                            format!("{} {} 8 {column} ", Stage::Compile.0, Severity::Error.0);
+                        assert!(
+                            result.lines().any(|line| line.starts_with(&prefix)),
+                            "{result}"
+                        );
+                    }
                 } else {
                     assert!(result.ends_with("0 0\nHello World!\n"), "{result}");
                 }
