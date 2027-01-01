@@ -5840,6 +5840,18 @@ impl IrBuilder<'_> {
         Ok(())
     }
 
+    pub fn add_name_hint_decoration(
+        &mut self,
+        target: InstId,
+        text: &[u8],
+    ) -> Result<(), IrError> {
+        self.transact(|builder| {
+            let literal = builder.get_string_value(text)?;
+            builder.add_decoration(target, IrOp::NameHintDecoration, &[Some(literal)])?;
+            Ok(())
+        })
+    }
+
     pub fn add_decoration(
         &mut self,
         target: InstId,

@@ -11909,3 +11909,99 @@ fn native_and_rust_match_entry_point_decorations() -> Result<(), crate::ir::IrDi
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_optional_type_lowering() -> Result<(), crate::ir::IrError> {
+    use crate::{ir::IrBuilder, ir_lower_optional_type::lower_optional_type};
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"optional.slang".to_vec()),
+        b"some\nnone\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    for mode in 0..13 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let ty = match mode {
+            0 => i,
+            1 => b.get_type(IrOp::PtrType, &[Some(i)])?,
+            2 => b.get_type(IrOp::NativePtrType, &[Some(i)])?,
+            3 => b.get_type(IrOp::NativeStringType, &[])?,
+            4 => b.create_class_type()?,
+            5..=7 => {
+                let iface = b.create_interface_type(&[])?;
+                if mode != 5 {
+                    b.add_decoration(iface, IrOp::ComInterfaceDecoration, &[])?;
+                }
+                if mode == 7 {
+                    b.get_type(IrOp::ComPtrType, &[Some(iface)])?
+                } else {
+                    iface
+                }
+            }
+            8 => b.get_type(IrOp::OptionalType, &[Some(i)])?,
+            9 => {
+                let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+                b.get_type(IrOp::OptionalType, &[Some(ptr)])?
+            }
+            10 => {
+                let resource = b.get_type(IrOp::SamplerStateType, &[])?;
+                let tuple = b.get_tuple_type(&[i, resource])?;
+                let s = b.create_struct_type()?;
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(s), key, tuple)?;
+                s
+            }
+            11 => b.get_type(IrOp::SamplerStateType, &[])?,
+            12 => {
+                let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+                b.get_attributed_type(ptr, &[])?
+            }
+            _ => unreachable!(),
+        };
+        let opt = b.get_type(IrOp::OptionalType, &[Some(ty)])?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(ty, &[ty, opt], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let value = b.emit_param(Some(ty))?;
+        let input = b.emit_param(Some(opt))?;
+        let some = b.emit_make_optional_value(opt, value)?;
+        b.set_inst_source_loc(some, loc(0))?;
+        let none = b.emit_make_optional_none(opt)?;
+        b.set_inst_source_loc(none, loc(5))?;
+        for arg in [input, some, none] {
+            b.emit_optional_has_value(arg)?;
+            let extracted = b.emit_get_optional_value(arg)?;
+            if matches!(mode, 8 | 9) {
+                b.emit_optional_has_value(extracted)?;
+            }
+        }
+        let result = b.emit_get_optional_value(some)?;
+        b.emit_return_value(Some(result))?;
+        lower_optional_type(&mut m)?;
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-optional-types")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

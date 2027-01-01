@@ -261,6 +261,9 @@ pub mod ir_lower_combined_texture_sampler;
 #[path = "../source/slang/ir-passes/slang-ir-entry-point-decorations.rs"]
 pub mod ir_entry_point_decorations;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-optional-type.rs"]
+pub mod ir_lower_optional_type;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

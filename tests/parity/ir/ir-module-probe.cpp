@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-optional-type.h"
 #include "slang/ir-passes/slang-ir-entry-point-decorations.h"
 #include "slang/ir-passes/slang-ir-lower-combined-texture-sampler.h"
 #include "slang/ir-passes/slang-ir-variable-scope-correction.h"
@@ -7161,6 +7162,99 @@ static int exerciseEntryDecorations()
     return 0;
 }
 
+static int exerciseOptionalTypes()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("optional.slang"),
+        String("some\nnone\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int n) { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + n); };
+    for (int mode = 0; mode < 13; ++mode)
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        IRType* i = b.getIntType();
+        IRType* ty = i;
+        switch (mode)
+        {
+        case 1:
+            ty = b.getType(kIROp_PtrType, i);
+            break;
+        case 2:
+            ty = b.getType(kIROp_NativePtrType, i);
+            break;
+        case 3:
+            ty = b.getType(kIROp_NativeStringType);
+            break;
+        case 4:
+            ty = b.createClassType();
+            break;
+        case 5:
+        case 6:
+        case 7:
+            {
+                auto iface = b.createInterfaceType(0, nullptr);
+                if (mode != 5)
+                    b.addDecoration(iface, kIROp_ComInterfaceDecoration);
+                ty = iface;
+                if (mode == 7)
+                    ty = b.getType(kIROp_ComPtrType, iface);
+                break;
+            }
+        case 8:
+            ty = b.getOptionalType(i);
+            break;
+        case 9:
+            ty = b.getOptionalType(b.getType(kIROp_PtrType, i));
+            break;
+        case 10:
+            {
+                auto resource = b.getType(kIROp_SamplerStateType);
+                auto tuple = b.getTupleType(i, resource);
+                auto s = b.createStructType();
+                b.createStructField(s, b.createStructKey(), tuple);
+                ty = s;
+                break;
+            }
+        case 11:
+            ty = b.getType(kIROp_SamplerStateType);
+            break;
+        case 12:
+            ty = b.getAttributedType(b.getType(kIROp_PtrType, i), 0, nullptr);
+            break;
+        }
+        auto opt = b.getOptionalType(ty);
+        auto f = b.createFunc();
+        IRType* params[] = {ty, opt};
+        f->setFullType(b.getFuncType(2, params, ty));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto value = b.emitParam(ty);
+        auto input = b.emitParam(opt);
+        auto some = b.emitMakeOptionalValue(opt, value);
+        some->sourceLoc = loc(0);
+        auto none = b.emitMakeOptionalNone(opt);
+        none->sourceLoc = loc(5);
+        for (IRInst* arg : {(IRInst*)input, some, none})
+        {
+            b.emitOptionalHasValue(arg);
+            auto extracted = b.emitGetOptionalValue(arg);
+            if (mode == 8 || mode == 9)
+                b.emitOptionalHasValue(extracted);
+        }
+        b.emitReturn(b.emitGetOptionalValue(some));
+        lowerOptionalType(m, &sink);
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -7211,6 +7305,8 @@ int main(int argc, char** argv)
         return exerciseCombinedSamplers();
     if (argc == 2 && std::strcmp(argv[1], "ir-entry-decorations") == 0)
         return exerciseEntryDecorations();
+    if (argc == 2 && std::strcmp(argv[1], "ir-optional-types") == 0)
+        return exerciseOptionalTypes();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

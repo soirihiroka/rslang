@@ -74,12 +74,6 @@ fn field_layout(
     var.build(b)
 }
 
-fn name(b: &mut IrBuilder<'_>, id: InstId, text: &[u8]) -> Result<(), IrError> {
-    let value = b.get_string_value(text)?;
-    b.add_decoration(id, IrOp::NameHintDecoration, &[Some(value)])?;
-    Ok(())
-}
-
 impl Context {
     fn lower(&mut self, b: &mut IrBuilder<'_>, ty: InstId) -> Result<Pair, IrError> {
         if let Some(&pair) = self.types.get(&ty) {
@@ -89,11 +83,11 @@ impl Context {
         let record = b.create_struct_type()?;
         let mut hint = Vec::new();
         get_type_name_hint(b.module(), Some(ty), &mut hint)?;
-        name(b, record, &hint)?;
+        b.add_name_hint_decoration(record, &hint)?;
         let sampler = b.create_struct_key()?;
-        name(b, sampler, b"sampler")?;
+        b.add_name_hint_decoration(sampler, b"sampler")?;
         let texture = b.create_struct_key()?;
-        name(b, texture, b"texture")?;
+        b.add_name_hint_decoration(texture, b"texture")?;
         let access = b
             .module()
             .require(ty)?

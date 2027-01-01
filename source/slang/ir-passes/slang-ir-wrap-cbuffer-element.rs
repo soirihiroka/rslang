@@ -10,12 +10,6 @@ use crate::{
     ir_util::get_type_name_hint,
 };
 
-fn name(builder: &mut IrBuilder<'_>, target: InstId, hint: &[u8]) -> Result<(), IrError> {
-    let literal = builder.get_string_value(hint)?;
-    builder.add_decoration(target, IrOp::NameHintDecoration, &[Some(literal)])?;
-    Ok(())
-}
-
 pub fn wrap_cbuffer_elements(
     module: &mut IrModule,
     mut should_wrap: impl FnMut(&IrModule, InstId) -> Result<bool, IrError>,
@@ -43,9 +37,9 @@ pub fn wrap_cbuffer_elements(
             let wrapper = b.create_struct_type()?;
             let mut hint = b"wrapper_".to_vec();
             get_type_name_hint(b.module(), element, &mut hint)?;
-            name(b, wrapper, &hint)?;
+            b.add_name_hint_decoration(wrapper, &hint)?;
             let key = b.create_struct_key()?;
-            name(b, key, b"inner")?;
+            b.add_name_hint_decoration(key, b"inner")?;
             b.create_struct_field(Some(wrapper), key, element)?;
             args[0] = Some(wrapper);
             let new_group = b.get_type(op, &args)?;
