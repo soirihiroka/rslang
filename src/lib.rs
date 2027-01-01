@@ -465,6 +465,9 @@ pub mod ir_translate_global_varying_var;
 #[path = "../source/slang/ir-passes/slang-ir-pytorch-cpp-binding.rs"]
 pub mod ir_pytorch_cpp_binding;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-dynamic-dispatch-insts.rs"]
+pub mod ir_lower_dynamic_dispatch_insts;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

@@ -27305,3 +27305,422 @@ fn native_and_rust_match_torch_bindings() -> Result<(), crate::ir::IrDiagnosticE
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_dynamic_dispatch() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_layout::LayoutTarget,
+        ir_lower_buffer_element_type::BufferTarget,
+        ir_lower_dynamic_dispatch_insts::*,
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"dispatch.slang".to_vec()),
+        b"call();\n",
+    );
+    let loc = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let mut output = Vec::new();
+    let linkage = SequentialIds::default();
+    for format in [t::SPIRV, t::HOST_LLVM_IR] {
+        for mode in 0..56 {
+            if format != t::SPIRV && mode >= 30 && mode != 55 {
+                continue;
+            }
+            writeln!(output, "case {format} {mode}").unwrap();
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let settings = CompilerOptionSet::default();
+            let target = BufferTarget {
+                layout: LayoutTarget::new(format, &settings),
+                options: &settings,
+            };
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let v = b.get_type(IrOp::VoidType, &[])?;
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let u = b.get_type(IrOp::UIntType, &[])?;
+            let f = b.get_type(IrOp::FloatType, &[])?;
+            let one = b.get_default_int_value(1)?;
+            let two = b.get_default_int_value(2)?;
+            let export = |b: &mut IrBuilder<'_>, id: InstId, name: &[u8]| -> Result<(), IrError> {
+                let name = b.get_string_value(name)?;
+                b.add_decoration(id, IrOp::ExportDecoration, &[Some(name)])?;
+                Ok(())
+            };
+            let iface = b.create_interface_type(&[])?;
+            export(&mut b, iface, b"IHit")?;
+            let a = b.create_witness_table(iface, Some(i))?;
+            let c = b.create_witness_table(iface, Some(f))?;
+            let none = b.get_type(IrOp::NoneTypeElement, &[])?;
+            let types = [i, f, none];
+            let tables = [a, c];
+            for item in types.into_iter().chain(tables) {
+                b.module_mut().unique_id(item)?;
+            }
+            let small = b.module_mut().get_singleton_set(IrOp::TypeSet, i)?;
+            let both = b
+                .module_mut()
+                .get_set_from_sorted_elements(IrOp::TypeSet, &types[..2])?;
+            let single = b.module_mut().get_singleton_set(IrOp::WitnessTableSet, a)?;
+            let pair = b
+                .module_mut()
+                .get_set_from_sorted_elements(IrOp::WitnessTableSet, &tables)?;
+            let begin = |b: &mut IrBuilder<'_>, ty: InstId| -> Result<_, IrError> {
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let func = b.create_func()?;
+                let sig = b.get_func_type(v, &[ty], None)?;
+                b.set_full_type(func, sig)?;
+                b.set_insert_location(InsertLocation::AtEnd(func));
+                b.emit_block()?;
+                b.emit_param(Some(ty))
+            };
+            let seq = |b: &mut IrBuilder<'_>, table: InstId, n: i64| -> Result<(), IrError> {
+                let id = b.get_int_value(u, n)?;
+                b.add_decoration(table, IrOp::SequentialIDDecoration, &[Some(id)])?;
+                Ok(())
+            };
+            if mode < 10 || mode == 55 {
+                let any = b.get_any_value_type(16)?;
+                let (mut outer, mut inner, mut result, mut actual) = (i, i, i, i);
+                if mode == 2 {
+                    result = v;
+                    actual = v;
+                }
+                if (3..=6).contains(&mode) || mode == 55 {
+                    outer = any;
+                    result = any;
+                }
+                if matches!(mode, 4 | 5 | 55) {
+                    let op = if mode != 5 {
+                        IrOp::BorrowInOutParamType
+                    } else {
+                        IrOp::OutParamType
+                    };
+                    outer = b.get_type(op, &[Some(any)])?;
+                    inner = b.get_type(op, &[Some(i)])?;
+                    if mode == 55 {
+                        outer = b.get_attributed_type(outer, &[])?;
+                    }
+                }
+                if mode == 6 {
+                    inner = any;
+                    actual = any;
+                }
+                if mode == 7 {
+                    result = b.get_type(IrOp::UntaggedUnionType, &[Some(both)])?;
+                    outer = result;
+                }
+                if matches!(mode, 8 | 9) {
+                    let small_type =
+                        b.get_type(IrOp::TaggedUnionType, &[Some(single), Some(small)])?;
+                    let both_type = b.get_type(IrOp::TaggedUnionType, &[Some(pair), Some(both)])?;
+                    if mode == 8 {
+                        actual = small_type;
+                        result = both_type;
+                    } else {
+                        inner = b.get_type(IrOp::OutParamType, &[Some(small_type)])?;
+                        outer = b.get_type(IrOp::OutParamType, &[Some(both_type)])?;
+                    }
+                }
+                let sig = b.get_func_type(result, &[u, outer], None)?;
+                let implementation = b.get_func_type(actual, &[inner], None)?;
+                let mut mapping = indexmap::IndexMap::new();
+                for n in 0..match mode {
+                    0 => 0,
+                    1 => 3,
+                    _ => 1,
+                } {
+                    let callee = b.create_func()?;
+                    b.set_full_type(callee, implementation)?;
+                    if n == 0 {
+                        export(&mut b, callee, b"implement")?;
+                    }
+                    if n != 2 {
+                        b.add_name_hint_decoration(callee, b"hint")?;
+                    }
+                    let tag = b.get_int_value(u, 7 - n)?;
+                    mapping.insert(tag, (callee, implementation));
+                }
+                create_dispatch_func(&mut m, sig, &mapping, Some(target))?;
+            } else if mode < 20 {
+                if mode < 15 {
+                    if matches!(mode, 10..=12) {
+                        seq(&mut b, a, if mode == 12 { 7 } else { 0 })?;
+                    }
+                    if matches!(mode, 10 | 12 | 13) {
+                        seq(&mut b, c, if mode == 12 { 2 } else { 0 })?;
+                    }
+                    if mode == 14 {
+                        export(&mut b, a, b"IntHit")?;
+                        export(&mut b, c, b"FloatHit")?;
+                    }
+                    let tag = b.get_type(IrOp::SetTagType, &[Some(pair)])?;
+                    let param = begin(&mut b, u)?;
+                    let value = b.emit_inst(
+                        IrOp::GetTagFromSequentialID,
+                        Some(tag),
+                        &[Some(iface), Some(param)],
+                    )?;
+                    b.set_inst_source_loc(value, loc)?;
+                    b.emit_inst(
+                        IrOp::GetSequentialIDFromTag,
+                        Some(u),
+                        &[Some(iface), Some(value)],
+                    )?;
+                    b.emit_return()?;
+                    lower_sequential_id_tag_casts(&mut m, &linkage, &mut sink)?;
+                } else {
+                    let tag = b.get_type(IrOp::SetTagType, &[Some(pair)])?;
+                    let sub = b.get_type(IrOp::SetTagType, &[Some(single)])?;
+                    let key = b.create_struct_key()?;
+                    let other = b.create_struct_key()?;
+                    if mode == 16 {
+                        for (table, key, item) in
+                            [(a, other, a), (a, key, c), (c, key, a), (c, other, c)]
+                        {
+                            b.create_witness_table_entry(Some(table), key, Some(item))?;
+                        }
+                    }
+                    let input = begin(&mut b, tag)?;
+                    let value = if mode == 16 {
+                        b.emit_inst(
+                            IrOp::GetTagForMappedSet,
+                            Some(tag),
+                            &[Some(input), Some(key)],
+                        )?
+                    } else {
+                        let narrowed =
+                            b.emit_inst(IrOp::GetTagForSubSet, Some(sub), &[Some(input)])?;
+                        let value =
+                            b.emit_inst(IrOp::GetTagForSuperSet, Some(tag), &[Some(narrowed)])?;
+                        b.emit_inst(
+                            IrOp::GetTagOfElementInSet,
+                            Some(tag),
+                            &[Some(c), Some(pair)],
+                        )?;
+                        value
+                    };
+                    b.set_inst_source_loc(value, loc)?;
+                    b.emit_return()?;
+                    let edge = UseId {
+                        user: value,
+                        slot: UseSlot::Operand(0),
+                    };
+                    match mode {
+                        18 => report_dispatch_location(&m, Some(&mut sink), edge, pair)?,
+                        19 => report_specialized_dispatch_location(
+                            &m,
+                            Some(&mut sink),
+                            edge,
+                            pair,
+                            &[a, i, c, f],
+                        )?,
+                        _ => {
+                            lower_tag_insts(&mut m, &mut sink)?;
+                            if mode == 17 {
+                                lower_tag_types(&mut m)?;
+                            }
+                        }
+                    }
+                }
+            } else if mode < 30 {
+                let mut input = i;
+                let set = match mode {
+                    20 => small,
+                    21 | 22 => {
+                        if mode == 22 {
+                            input = f;
+                        }
+                        b.module_mut()
+                            .get_set_from_sorted_elements(IrOp::TypeSet, &[i, none])?
+                    }
+                    23 => b.module_mut().get_singleton_set(IrOp::TypeSet, none)?,
+                    24 => both,
+                    _ => {
+                        let extra = match mode {
+                            25 => b.get_type(IrOp::AtomicType, &[Some(i)])?,
+                            26 => b.get_type(IrOp::UnsizedArrayType, &[Some(f)])?,
+                            27 => {
+                                let record = b.create_struct_type()?;
+                                b.add_decoration(record, IrOp::NonCopyableTypeDecoration, &[])?;
+                                record
+                            }
+                            28 => b.get_type(IrOp::UntaggedUnionType, &[Some(small)])?,
+                            _ => b.get_type(IrOp::UntaggedUnionType, &[Some(both)])?,
+                        };
+                        b.module_mut().unique_id(extra)?;
+                        b.module_mut()
+                            .get_set_from_sorted_elements(IrOp::TypeSet, &[i, extra])?
+                    }
+                };
+                let storage = b.get_type(IrOp::UntaggedUnionType, &[Some(set)])?;
+                let param = begin(&mut b, input)?;
+                let packed = b.emit_pack_any_value(storage, param)?;
+                b.emit_unpack_any_value(i, packed)?;
+                b.emit_return()?;
+                lower_untagged_union_types(&mut m, target.layout, Some(&mut sink))?;
+            } else if mode < 40 {
+                let (table_set, type_set) = if mode % 2 == 0 {
+                    (single, small)
+                } else {
+                    (pair, both)
+                };
+                let ty = b.get_type(IrOp::TaggedUnionType, &[Some(table_set), Some(type_set)])?;
+                let type_tag = b.get_type(IrOp::SetTagType, &[Some(type_set)])?;
+                let table_tag = b.get_type(IrOp::SetTagType, &[Some(table_set)])?;
+                let raw = b.get_type(IrOp::UntaggedUnionType, &[Some(type_set)])?;
+                if mode <= 33 {
+                    let mut param = begin(&mut b, ty)?;
+                    if mode >= 32 {
+                        let x = b.emit_inst(
+                            IrOp::GetTagOfElementInSet,
+                            Some(type_tag),
+                            &[Some(i), Some(type_set)],
+                        )?;
+                        let y = b.emit_inst(
+                            IrOp::GetTagOfElementInSet,
+                            Some(table_tag),
+                            &[Some(a), Some(table_set)],
+                        )?;
+                        let value = b.emit_pack_any_value(raw, one)?;
+                        param =
+                            b.emit_inst(IrOp::MakeTaggedUnion, Some(ty), &[x, y, value].map(Some))?;
+                    }
+                    b.emit_inst(IrOp::GetTagFromTaggedUnion, Some(table_tag), &[Some(param)])?;
+                    b.emit_inst(
+                        IrOp::GetTypeTagFromTaggedUnion,
+                        Some(type_tag),
+                        &[Some(param)],
+                    )?;
+                    b.emit_inst(IrOp::GetValueFromTaggedUnion, Some(raw), &[Some(param)])?;
+                    b.emit_return()?;
+                } else if mode <= 37 {
+                    let base = b.get_type(IrOp::PtrType, &[Some(iface)])?;
+                    let dest = b.get_type(IrOp::PtrType, &[Some(ty)])?;
+                    let param = begin(&mut b, base)?;
+                    let ptr = b.emit_inst(
+                        IrOp::CastInterfaceToTaggedUnionPtr,
+                        Some(dest),
+                        &[param, table_set, type_set].map(Some),
+                    )?;
+                    let value = b.emit_load_as(Some(ty), ptr)?;
+                    if mode >= 36 {
+                        b.emit_store(ptr, value)?;
+                    }
+                    b.emit_return()?;
+                } else {
+                    begin(&mut b, ty)?;
+                    b.emit_return()?;
+                }
+                writeln!(
+                    output,
+                    "{}",
+                    u8::from(lower_tagged_union_types(&mut m, &mut sink)?)
+                )
+                .unwrap();
+            } else {
+                seq(&mut b, a, 3)?;
+                seq(&mut b, c, 9)?;
+                if matches!(mode, 41 | 47) {
+                    b.add_decoration(iface, IrOp::ComInterfaceDecoration, &[])?;
+                }
+                if mode == 42 {
+                    b.add_decoration(iface, IrOp::BuiltinDecoration, &[])?;
+                }
+                if matches!(mode, 43 | 44) {
+                    let size = b.get_default_int_value(24)?;
+                    b.add_decoration(iface, IrOp::AnyValueSizeDecoration, &[Some(size)])?;
+                }
+                let input = match mode {
+                    45 | 46 => {
+                        let payload = if mode == 45 {
+                            i
+                        } else {
+                            let count = b.get_default_int_value(8)?;
+                            b.get_array_type(f, Some(count), None)?
+                        };
+                        b.get_bound_interface_type(iface, Some(payload), Some(a))?
+                    }
+                    48 => b.get_type(IrOp::NativePtrType, &[Some(iface)])?,
+                    49 => b.get_type(IrOp::ComPtrType, &[Some(iface)])?,
+                    50 => b.get_type(IrOp::RTTIHandleType, &[])?,
+                    51 => b.get_type(IrOp::WitnessTableIDType, &[Some(iface)])?,
+                    52 => u,
+                    _ => iface,
+                };
+                let param = begin(&mut b, input)?;
+                match mode {
+                    40 | 41 | 43 | 49 => {
+                        let ty = b.emit_extract_existential_type(param)?;
+                        b.emit_extract_existential_witness_table(param)?;
+                        b.emit_extract_existential_value(ty, param)?;
+                    }
+                    44 | 52 => {
+                        let id = b.get_int_value(u, 3)?;
+                        b.emit_inst(
+                            IrOp::CreateExistentialObject,
+                            Some(iface),
+                            &[Some(if mode == 52 { param } else { id }), Some(two)],
+                        )?;
+                    }
+                    45 | 46 => {
+                        b.emit_get_value_from_bound_interface(i, param)?;
+                    }
+                    47 | 53 => {
+                        let flag = b.get_type(IrOp::BoolType, &[])?;
+                        b.emit_inst(IrOp::IsType, Some(flag), &[param, a, f, c].map(Some))?;
+                    }
+                    50 | 51 => {
+                        b.emit_get_sequential_id(param)?;
+                    }
+                    54 => {
+                        b.emit_get_sequential_id(a)?;
+                    }
+                    _ => {}
+                }
+                b.emit_return()?;
+                writeln!(
+                    output,
+                    "{}",
+                    u8::from(lower_existentials(&mut m, target.layout, &mut sink)?)
+                )
+                .unwrap();
+            }
+            writeln!(output, "{}", sink.error_count()).unwrap();
+            output.extend_from_slice(sink.output());
+            show_function(&m, root, &sources, &mut output);
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-dynamic-dispatch")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

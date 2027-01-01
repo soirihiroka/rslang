@@ -50,6 +50,8 @@ jobs:
           run_reference_tests tests/autodiff/torch-entrypoint-bodyless.slang
           run_reference_tests tests/autodiff/cuda-kernel-export.slang
           run_reference_tests tests/autodiff/hlsl-torch-cross-compile.slang
+          run_reference_tests tests/language-feature/dynamic-dispatch/conformance-id-duplicate-explicit.slang
+          run_reference_tests tests/language-feature/dynamic-dispatch/ -api cpu+llvm -use-test-server
           # Match the Linux nogpu tier in the pinned .github/workflows/ci-slang-test.yml.
           run_reference_tests \
             -expected-failure-list tests/expected-failure-github.txt \

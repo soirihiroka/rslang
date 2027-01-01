@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-dynamic-dispatch-insts.h"
 #include "slang/ir-passes/slang-ir-pytorch-cpp-binding.h"
 #include "slang/ir-passes/slang-ir-translate-global-varying-var.h"
 #include "slang/ir-passes/slang-ir-collect-global-uniforms.h"
@@ -18876,6 +18877,334 @@ static int exerciseTorchBindings()
     return 0;
 }
 
+static int exerciseDynamicDispatch()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file =
+        sources.createSourceFileWithString(PathInfo::makeFromString("dispatch.slang"), "call();\n");
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (auto format : {CodeGenTarget::SPIRV, CodeGenTarget::HostLLVMIR})
+        for (int mode = 0; mode < 56; mode++)
+        {
+            if (format != CodeGenTarget::SPIRV && mode >= 30 && mode != 55)
+                continue;
+            std::cout << "case " << int(format) << " " << mode << "\n" << std::flush;
+            DiagnosticSink sink(&sources, nullptr);
+            TargetRequest request(linkage, format);
+            TargetProgram target(program, &request);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType *v = b.getVoidType(), *i = b.getIntType(), *u = b.getUIntType(),
+                   *f = b.getFloatType();
+            auto one = b.getIntValue(1);
+            auto two = b.getIntValue(2);
+            auto iface = b.createInterfaceType(0, nullptr);
+            b.addExportDecoration(iface, toSlice("IHit"));
+            auto a = b.createWitnessTable(iface, i);
+            auto c = b.createWitnessTable(iface, f);
+            auto none = b.getNoneTypeElement();
+            IRInst* types[] = {i, f, none};
+            IRInst* tables[] = {a, c};
+            for (auto item : types)
+                b.getUniqueID(item);
+            for (auto item : tables)
+                b.getUniqueID(item);
+            auto small = cast<IRTypeSet>(b.getSingletonSet(kIROp_TypeSet, i));
+            auto both = cast<IRTypeSet>(b.getSetFromSortedElements(kIROp_TypeSet, 2, types));
+            auto single = cast<IRWitnessTableSet>(b.getSingletonSet(kIROp_WitnessTableSet, a));
+            auto pair = cast<IRWitnessTableSet>(
+                b.getSetFromSortedElements(kIROp_WitnessTableSet, 2, tables));
+            auto begin = [&](IRType* ty)
+            {
+                b.setInsertInto(root);
+                auto fn = b.createFunc();
+                fn->setFullType(b.getFuncType(1, &ty, v));
+                b.setInsertInto(fn);
+                b.emitBlock();
+                return b.emitParam(ty);
+            };
+            auto emit = [&](IRType* ty, IROp op, std::initializer_list<IRInst*> args)
+            { return b.emitIntrinsicInst(ty, op, UInt(args.size()), args.begin()); };
+            if (mode < 10 || mode == 55)
+            {
+                auto any = b.getAnyValueType(16);
+                IRType *outer = i, *inner = i, *result = i, *actual = i;
+                if (mode == 2)
+                    result = actual = v;
+                if ((mode >= 3 && mode <= 6) || mode == 55)
+                {
+                    outer = any;
+                    result = any;
+                }
+                if (mode == 4 || mode == 5 || mode == 55)
+                {
+                    auto op = mode != 5 ? kIROp_BorrowInOutParamType : kIROp_OutParamType;
+                    outer = b.getType(op, any);
+                    inner = b.getType(op, i);
+                    if (mode == 55)
+                        outer = b.getAttributedType(outer, 0, nullptr);
+                }
+                if (mode == 6)
+                    inner = actual = any;
+                if (mode == 7)
+                    outer = result = b.getUntaggedUnionType(both);
+                if (mode == 8 || mode == 9)
+                {
+                    auto smallType = b.getTaggedUnionType(single, small);
+                    auto bothType = b.getTaggedUnionType(pair, both);
+                    if (mode == 8)
+                    {
+                        actual = smallType;
+                        result = bothType;
+                    }
+                    else
+                    {
+                        inner = b.getType(kIROp_OutParamType, smallType);
+                        outer = b.getType(kIROp_OutParamType, bothType);
+                    }
+                }
+                IRType* params[] = {u, outer};
+                auto sig = b.getFuncType(2, params, result);
+                auto impl = b.getFuncType(1, &inner, actual);
+                Dictionary<IRInst*, std::pair<IRInst*, IRFuncType*>> mapping;
+                for (int n = 0; n < (mode == 0 ? 0 : mode == 1 ? 3 : 1); n++)
+                {
+                    auto callee = b.createFunc();
+                    callee->setFullType(impl);
+                    if (n == 0)
+                        b.addExportDecoration(callee, toSlice("implement"));
+                    if (n != 2)
+                        b.addNameHintDecoration(callee, toSlice("hint"));
+                    auto tag = b.getIntValue(u, 7 - n);
+                    mapping.add(tag, std::make_pair(static_cast<IRInst*>(callee), impl));
+                }
+                createDispatchFunc(sig, mapping, &request);
+            }
+            else if (mode < 20)
+            {
+                // Duplicate explicit IDs, explicit vs implicit IDs, and linkage reuse across
+                // modules.
+                if (mode < 15)
+                {
+                    if (mode == 10 || mode == 11 || mode == 12)
+                        b.addSequentialIDDecoration(a, mode == 12 ? 7 : 0);
+                    if (mode == 10 || mode == 12 || mode == 13)
+                        b.addSequentialIDDecoration(c, mode == 12 ? 2 : 0);
+                    if (mode == 14)
+                    {
+                        b.addExportDecoration(a, toSlice("IntHit"));
+                        b.addExportDecoration(c, toSlice("FloatHit"));
+                    }
+                    auto tag = b.getSetTagType(pair);
+                    auto param = begin(u);
+                    auto value = emit(tag, kIROp_GetTagFromSequentialID, {iface, param});
+                    value->sourceLoc = loc;
+                    emit(u, kIROp_GetSequentialIDFromTag, {iface, value});
+                    b.emitReturn();
+                    lowerSequentialIDTagCasts(m, linkage, &sink);
+                }
+                else
+                {
+                    auto tag = b.getSetTagType(pair);
+                    auto sub = b.getSetTagType(single);
+                    auto key = b.createStructKey();
+                    auto other = b.createStructKey();
+                    if (mode == 16)
+                    {
+                        b.createWitnessTableEntry(a, other, a);
+                        b.createWitnessTableEntry(a, key, c);
+                        b.createWitnessTableEntry(c, key, a);
+                        b.createWitnessTableEntry(c, other, c);
+                    }
+                    auto input = begin(tag);
+                    IRInst* value = nullptr;
+                    if (mode == 16)
+                        value = emit(tag, kIROp_GetTagForMappedSet, {input, key});
+                    else
+                    {
+                        auto narrowed = emit(sub, kIROp_GetTagForSubSet, {input});
+                        value = emit(tag, kIROp_GetTagForSuperSet, {narrowed});
+                        b.emitGetTagOfElementInSet(tag, c, pair);
+                    }
+                    value->sourceLoc = loc;
+                    b.emitReturn();
+                    if (mode == 18 || mode == 19)
+                    {
+                        List<IRInst*> specArgs;
+                        specArgs.add(a);
+                        specArgs.add(i);
+                        specArgs.add(c);
+                        specArgs.add(f);
+                        if (mode == 18)
+                            reportDispatchLocation(m, &sink, value->getOperands(), pair);
+                        else
+                            reportSpecializedDispatchLocation(
+                                m,
+                                &sink,
+                                value->getOperands(),
+                                pair,
+                                specArgs);
+                    }
+                    else
+                    {
+                        lowerTagInsts(m, &sink);
+                        if (mode == 17)
+                            lowerTagTypes(m);
+                    }
+                }
+            }
+            else if (mode < 30)
+            {
+                IRTypeSet* set = both;
+                IRType* input = i;
+                if (mode == 20)
+                    set = small;
+                else if (mode == 21 || mode == 22)
+                {
+                    IRInst* elements[] = {i, none};
+                    set = cast<IRTypeSet>(b.getSetFromSortedElements(kIROp_TypeSet, 2, elements));
+                    if (mode == 22)
+                        input = f;
+                }
+                else if (mode == 23)
+                    set = cast<IRTypeSet>(b.getSingletonSet(kIROp_TypeSet, none));
+                else if (mode >= 25)
+                {
+                    IRType* extra = nullptr;
+                    if (mode == 25)
+                        extra = b.getType(kIROp_AtomicType, i);
+                    if (mode == 26)
+                        extra = b.getType(kIROp_UnsizedArrayType, f);
+                    if (mode == 27)
+                    {
+                        extra = b.createStructType();
+                        b.addDecoration(extra, kIROp_NonCopyableTypeDecoration);
+                    }
+                    if (mode == 28)
+                        extra = b.getUntaggedUnionType(small);
+                    if (mode == 29)
+                        extra = b.getUntaggedUnionType(both);
+                    b.getUniqueID(extra);
+                    IRInst* elements[] = {i, extra};
+                    set = cast<IRTypeSet>(b.getSetFromSortedElements(kIROp_TypeSet, 2, elements));
+                }
+                auto storage = b.getUntaggedUnionType(set);
+                auto param = begin(input);
+                auto packed = b.emitPackAnyValue(storage, param);
+                b.emitUnpackAnyValue(i, packed);
+                b.emitReturn();
+                lowerUntaggedUnionTypes(m, &target, &sink);
+            }
+            else if (mode < 40)
+            {
+                bool singleton = mode == 30 || mode == 32 || mode == 34 || mode == 36 || mode == 38;
+                auto tableSet = singleton ? single : pair;
+                auto typeSet = singleton ? small : both;
+                auto ty = b.getTaggedUnionType(tableSet, typeSet);
+                auto typeTag = b.getSetTagType(typeSet);
+                auto tableTag = b.getSetTagType(tableSet);
+                auto raw = b.getUntaggedUnionType(typeSet);
+                if (mode <= 33)
+                {
+                    IRInst* param = begin(ty);
+                    if (mode == 32 || mode == 33)
+                    {
+                        auto x = b.emitGetTagOfElementInSet(typeTag, i, typeSet);
+                        auto y = b.emitGetTagOfElementInSet(tableTag, a, tableSet);
+                        auto value = b.emitPackAnyValue(raw, one);
+                        param = b.emitMakeTaggedUnion(ty, x, y, value);
+                    }
+                    emit(tableTag, kIROp_GetTagFromTaggedUnion, {param});
+                    emit(typeTag, kIROp_GetTypeTagFromTaggedUnion, {param});
+                    emit(raw, kIROp_GetValueFromTaggedUnion, {param});
+                    b.emitReturn();
+                }
+                else if (mode <= 37)
+                {
+                    auto base = b.getPtrType(iface);
+                    auto dest = b.getPtrType(ty);
+                    auto param = begin(base);
+                    auto ptr =
+                        emit(dest, kIROp_CastInterfaceToTaggedUnionPtr, {param, tableSet, typeSet});
+                    auto value = b.emitLoad(ty, ptr);
+                    if (mode >= 36)
+                        b.emitStore(ptr, value);
+                    b.emitReturn();
+                }
+                else
+                {
+                    begin(ty);
+                    b.emitReturn();
+                }
+                std::cout << lowerTaggedUnionTypes(m, &sink) << "\n";
+            }
+            else
+            {
+                b.addSequentialIDDecoration(a, 3);
+                b.addSequentialIDDecoration(c, 9);
+                if (mode == 41 || mode == 47)
+                    b.addDecoration(iface, kIROp_ComInterfaceDecoration);
+                if (mode == 42)
+                    b.addDecoration(iface, kIROp_BuiltinDecoration);
+                if (mode == 43 || mode == 44)
+                    b.addDecoration(iface, kIROp_AnyValueSizeDecoration, b.getIntValue(24));
+                IRType* input = iface;
+                if (mode == 45 || mode == 46)
+                {
+                    IRType* payload =
+                        mode == 45 ? i : static_cast<IRType*>(b.getArrayType(f, b.getIntValue(8)));
+                    input = b.getBoundInterfaceType(iface, payload, a);
+                }
+                if (mode == 48)
+                    input = b.getType(kIROp_NativePtrType, iface);
+                if (mode == 49)
+                    input = b.getType(kIROp_ComPtrType, iface);
+                if (mode == 50)
+                    input = b.getType(kIROp_RTTIHandleType);
+                if (mode == 51)
+                    input = b.getType(kIROp_WitnessTableIDType, iface);
+                if (mode == 52)
+                    input = u;
+                auto param = begin(input);
+                if (mode == 40 || mode == 41 || mode == 43 || mode == 49)
+                {
+                    auto ty = b.emitExtractExistentialType(param);
+                    b.emitExtractExistentialWitnessTable(param);
+                    b.emitExtractExistentialValue(ty, param);
+                }
+                else if (mode == 44 || mode == 52)
+                {
+                    auto seq = b.getIntValue(u, 3);
+                    emit(
+                        iface,
+                        kIROp_CreateExistentialObject,
+                        {mode == 52 ? static_cast<IRInst*>(param) : seq, two});
+                }
+                else if (mode == 45 || mode == 46)
+                    emit(i, kIROp_GetValueFromBoundInterface, {param});
+                else if (mode == 47 || mode == 53)
+                    emit(b.getBoolType(), kIROp_IsType, {param, a, f, c});
+                else if (mode == 50 || mode == 51)
+                    b.emitGetSequentialIDInst(param);
+                else if (mode == 54)
+                    b.emitGetSequentialIDInst(a);
+                b.emitReturn();
+                std::cout << lowerExistentials(m, &target, &sink) << "\n";
+            }
+            std::cout << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            showFunction(root, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -19052,6 +19381,8 @@ int main(int argc, char** argv)
         return exerciseVaryings();
     if (argc == 2 && std::strcmp(argv[1], "ir-torch-bindings") == 0)
         return exerciseTorchBindings();
+    if (argc == 2 && std::strcmp(argv[1], "ir-dynamic-dispatch") == 0)
+        return exerciseDynamicDispatch();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
