@@ -14392,3 +14392,231 @@ fn matrix_legalization_rolls_back_wrong_row_width() -> Result<(), crate::ir::IrE
     assert_eq!(m.data_type(value)?, Some(ty));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_cfg_simplification() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder,
+        ir_simplify_cfg::{
+            CfgSimplificationOptions, is_trivial_single_iteration_loop, simplify_cfg,
+            simplify_cfg_in_func,
+        },
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..24 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let boolean = b.get_type(IrOp::BoolType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let yes = b.get_bool_value(true)?;
+        let no = b.get_bool_value(false)?;
+        let sig = b.get_func_type(i, &[i], None)?;
+        let callee = b.create_func()?;
+        b.set_full_type(callee, sig)?;
+        if mode == 16 {
+            b.add_decoration(callee, IrOp::ReadNoneDecoration, &[])?;
+        }
+        let generic = if mode == 19 || mode == 20 {
+            let g = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(g));
+            b.emit_block()?;
+            Some(g)
+        } else {
+            None
+        };
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        if generic.is_some() {
+            b.emit_return_value(Some(f))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let start = b.emit_block()?;
+        let input = b.emit_param(Some(i))?;
+        let cond = b.emit_less(input, one)?;
+        let a = b.emit_block()?;
+        let c = b.emit_block()?;
+        let end = b.emit_block()?;
+        let mut options = CfgSimplificationOptions::default();
+        let mut trivial = -1;
+        if mode <= 4 || mode == 23 {
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            b.emit_if_else((mode != 23).then_some(cond), a, c, end)?;
+            for (block, t, f, val) in [(a, yes, no, zero), (c, no, yes, one)] {
+                b.set_insert_location(InsertLocation::AtEnd(block));
+                if mode == 2 {
+                    b.emit_debug_no_scope()?;
+                }
+                if (mode == 3 && block == c) || (mode == 4 && block == a) {
+                    b.emit_add(i, input, one)?;
+                }
+                let values = [t, f, val, val, input].map(Some);
+                b.emit_branch(
+                    end,
+                    match mode {
+                        0 | 23 => &values,
+                        1 | 2 => &values[4..],
+                        _ => &[],
+                    },
+                )?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            if mode == 0 || mode == 23 {
+                let p = b.emit_param(Some(boolean))?;
+                let q = b.emit_param(Some(boolean))?;
+                let x = b.emit_param(Some(i))?;
+                let y = b.emit_param(Some(i))?;
+                let z = b.emit_param(Some(i))?;
+                b.emit_not(boolean, p)?;
+                b.emit_not(boolean, q)?;
+                let sum = b.emit_add(i, x, y)?;
+                let result = b.emit_add(i, sum, z)?;
+                b.emit_return_value(Some(result))?;
+            } else {
+                let result = if mode < 3 {
+                    b.emit_param(Some(i))?
+                } else {
+                    input
+                };
+                b.emit_return_value(Some(result))?;
+            }
+        } else if mode <= 9 {
+            let bridge = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            let cases = [zero, bridge, one, c].map(Some);
+            b.emit_switch(input, end, a, if mode == 9 { &[] } else { &cases })?;
+            b.set_insert_location(InsertLocation::AtEnd(bridge));
+            b.emit_debug_no_scope()?;
+            b.emit_branch(c, &[])?;
+            for block in [a, c] {
+                b.set_insert_location(InsertLocation::AtEnd(block));
+                if mode == 7 && block == c {
+                    b.emit_add(i, input, one)?;
+                }
+                let arg = [Some(if mode == 6 && block == c { one } else { zero })];
+                b.emit_branch(end, if mode >= 8 { &[] } else { &arg })?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            let value = if mode >= 8 {
+                input
+            } else {
+                b.emit_param(Some(i))?
+            };
+            b.emit_return_value(Some(value))?;
+        } else if mode <= 17 {
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            let var = b.emit_var(i, None)?;
+            let loop_inst = b.emit_loop(a, end, if mode <= 11 { c } else { a }, &[Some(input)])?;
+            b.set_insert_location(InsertLocation::AtEnd(a));
+            let index = b.emit_param(Some(i))?;
+            if mode <= 11 {
+                b.emit_branch(end, &[])?;
+            } else {
+                b.emit_if_else(cond, c, end, c)?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(c));
+            if mode <= 11 {
+                b.emit_return_value(Some(input))?;
+            } else {
+                if mode == 13 || mode == 14 {
+                    b.emit_store(var, index)?;
+                }
+                if mode == 15 || mode == 16 {
+                    b.emit_call(Some(i), callee, &[Some(index)])?;
+                }
+                let next = b.emit_add(i, index, one)?;
+                b.emit_branch(a, &[Some(next)])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            let result = match mode {
+                14 => b.emit_load(var)?,
+                17 => index,
+                _ => input,
+            };
+            b.emit_return_value(Some(result))?;
+            if mode == 11 {
+                options = CfgSimplificationOptions::fast();
+            }
+            trivial = i32::from(is_trivial_single_iteration_loop(
+                b.module(),
+                None,
+                f,
+                loop_inst,
+            )?);
+        } else if mode >= 21 {
+            let resume = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            let outer = b.emit_loop(a, end, a, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(a));
+            let inner = b.emit_loop(c, resume, c, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(c));
+            if mode == 21 {
+                b.emit_conditional_branch(cond, end, resume)?;
+            } else {
+                b.emit_branch(end, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(resume));
+            if mode == 21 {
+                b.emit_branch(a, &[])?;
+            } else {
+                b.emit_unreachable()?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            b.emit_return_value(Some(input))?;
+            options.remove_side_effect_free_loops = false;
+            trivial = i32::from(is_trivial_single_iteration_loop(
+                b.module(),
+                None,
+                f,
+                if mode == 21 { inner } else { outer },
+            )?);
+        } else {
+            b.set_insert_location(InsertLocation::AtEnd(start));
+            b.emit_branch(a, &[Some(input)])?;
+            b.set_insert_location(InsertLocation::AtEnd(a));
+            let value = b.emit_param(Some(i))?;
+            b.emit_branch(end, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(c));
+            b.emit_branch(end, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            b.emit_return_value(Some(value))?;
+        }
+        m.find_or_create_dominator_tree(f)?;
+        let changed = if mode == 20 {
+            simplify_cfg_in_func(&mut m, generic.unwrap(), options)?
+        } else if mode % 2 != 0 {
+            simplify_cfg(&mut m, options)?
+        } else {
+            simplify_cfg_in_func(&mut m, f, options)?
+        };
+        writeln!(
+            output,
+            "{mode} {trivial} {} {}",
+            u8::from(changed),
+            u8::from(m.find_dominator_tree(f).is_some())
+        )
+        .unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-cfg-simplify")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

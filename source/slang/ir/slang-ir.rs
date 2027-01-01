@@ -7820,8 +7820,12 @@ impl IrBuilder<'_> {
         self.emit_inst(IrOp::Neg, Some(ty), &[Some(value)])
     }
 
-    pub fn emit_not(&mut self, ty: InstId, value: InstId) -> Result<InstId, IrError> {
-        self.emit_inst(IrOp::Not, Some(ty), &[Some(value)])
+    pub fn emit_not(
+        &mut self,
+        ty: InstId,
+        value: impl Into<Option<InstId>>,
+    ) -> Result<InstId, IrError> {
+        self.emit_inst(IrOp::Not, Some(ty), &[value.into()])
     }
 
     pub fn emit_constexpr_neg(&mut self, ty: InstId, value: InstId) -> Result<InstId, IrError> {

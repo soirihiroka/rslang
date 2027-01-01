@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-simplify-cfg.h"
 #include "slang/ir-passes/slang-ir-legalize-matrix-types.h"
 #include "slang/ir-passes/slang-ir-legalize-global-values.h"
 #include "slang/ir-passes/slang-ir-lower-cuda-builtin-types.h"
@@ -9026,6 +9027,195 @@ static int exerciseMatrixTypes()
     return 0;
 }
 
+
+static int exerciseSimplifyCfg()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 24; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto boolean = b.getBoolType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto yes = b.getBoolValue(true);
+        auto no = b.getBoolValue(false);
+        IRType* args[] = {i};
+        auto sig = b.getFuncType(1, args, i);
+        auto callee = b.createFunc();
+        callee->setFullType(sig);
+        if (mode == 16)
+            b.addDecoration(callee, kIROp_ReadNoneDecoration);
+        IRGeneric* generic = nullptr;
+        if (mode == 19 || mode == 20)
+        {
+            generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            b.emitBlock();
+        }
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        if (generic)
+            b.emitReturn(f);
+        b.setInsertInto(f);
+        auto start = b.emitBlock();
+        auto input = b.emitParam(i);
+        auto cond = b.emitLess(input, one);
+        auto a = b.emitBlock();
+        auto c = b.emitBlock();
+        auto end = b.emitBlock();
+        auto options = CFGSimplificationOptions::getDefault();
+        int trivial = -1;
+        if (mode <= 4 || mode == 23)
+        {
+            b.setInsertInto(start);
+            b.emitIfElse(mode == 23 ? nullptr : cond, a, c, end);
+            for (int arm = 0; arm < 2; arm++)
+            {
+                b.setInsertInto(arm ? c : a);
+                if (mode == 2)
+                    b.emitDebugNoScope();
+                if ((mode == 3 && arm) || (mode == 4 && !arm))
+                    b.emitAdd(i, input, one);
+                IRInst* val = arm ? one : zero;
+                IRInst* values[] = {arm ? no : yes, arm ? yes : no, val, val, input};
+                if (mode == 0 || mode == 23)
+                    b.emitBranch(end, 5, values);
+                else if (mode == 1 || mode == 2)
+                    b.emitBranch(end, 1, &values[4]);
+                else
+                    b.emitBranch(end);
+            }
+            b.setInsertInto(end);
+            if (mode == 0 || mode == 23)
+            {
+                auto p = b.emitParam(boolean);
+                auto q = b.emitParam(boolean);
+                auto x = b.emitParam(i);
+                auto y = b.emitParam(i);
+                auto z = b.emitParam(i);
+                b.emitNot(boolean, p);
+                b.emitNot(boolean, q);
+                auto sum = b.emitAdd(i, x, y);
+                b.emitReturn(b.emitAdd(i, sum, z));
+            }
+            else if (mode < 3)
+                b.emitReturn(b.emitParam(i));
+            else
+                b.emitReturn(input);
+        }
+        else if (mode <= 9)
+        {
+            auto bridge = b.emitBlock();
+            b.setInsertInto(start);
+            IRInst* cases[] = {zero, bridge, one, c};
+            b.emitSwitch(input, end, a, mode == 9 ? 0 : 4, cases);
+            b.setInsertInto(bridge);
+            b.emitDebugNoScope();
+            b.emitBranch(c);
+            for (int arm = 0; arm < 2; arm++)
+            {
+                b.setInsertInto(arm ? c : a);
+                if (mode == 7 && arm)
+                    b.emitAdd(i, input, one);
+                IRInst* arg = mode == 6 && arm ? one : zero;
+                b.emitBranch(end, mode == 8 || mode == 9 ? 0 : 1, &arg);
+            }
+            b.setInsertInto(end);
+            if (mode == 8 || mode == 9)
+                b.emitReturn(input);
+            else
+                b.emitReturn(b.emitParam(i));
+        }
+        else if (mode <= 17)
+        {
+            b.setInsertInto(start);
+            auto var = b.emitVar(i);
+            IRInst* init = input;
+            auto loop = as<IRLoop>(b.emitLoop(a, end, mode <= 11 ? c : a, 1, &init));
+            b.setInsertInto(a);
+            auto index = b.emitParam(i);
+            if (mode <= 11)
+                b.emitBranch(end);
+            else
+                b.emitIfElse(cond, c, end, c);
+            b.setInsertInto(c);
+            if (mode <= 11)
+                b.emitReturn(input);
+            else
+            {
+                if (mode == 13 || mode == 14)
+                    b.emitStore(var, index);
+                if (mode == 15 || mode == 16)
+                {
+                    IRInst* arg = index;
+                    b.emitCallInst(i, callee, 1, &arg);
+                }
+                auto next = b.emitAdd(i, index, one);
+                b.emitBranch(a, 1, &next);
+            }
+            b.setInsertInto(end);
+            if (mode == 14)
+                b.emitReturn(b.emitLoad(var));
+            else if (mode == 17)
+                b.emitReturn(index);
+            else
+                b.emitReturn(input);
+            if (mode == 11)
+                options = CFGSimplificationOptions::getFast();
+            trivial = int(isTrivialSingleIterationLoop(nullptr, f, loop));
+        }
+        else if (mode >= 21)
+        {
+            auto resume = b.emitBlock();
+            b.setInsertInto(start);
+            auto outer = as<IRLoop>(b.emitLoop(a, end, a));
+            b.setInsertInto(a);
+            auto inner = as<IRLoop>(b.emitLoop(c, resume, c));
+            b.setInsertInto(c);
+            if (mode == 21)
+                b.emitBranch(cond, end, resume);
+            else
+                b.emitBranch(end);
+            b.setInsertInto(resume);
+            if (mode == 21)
+                b.emitBranch(a);
+            else
+                b.emitUnreachable();
+            b.setInsertInto(end);
+            b.emitReturn(input);
+            options.removeSideEffectFreeLoops = false;
+            trivial = int(isTrivialSingleIterationLoop(nullptr, f, mode == 21 ? inner : outer));
+        }
+        else
+        {
+            b.setInsertInto(start);
+            IRInst* arg = input;
+            b.emitBranch(a, 1, &arg);
+            b.setInsertInto(a);
+            auto value = b.emitParam(i);
+            b.emitBranch(end);
+            b.setInsertInto(c);
+            b.emitBranch(end);
+            b.setInsertInto(end);
+            b.emitReturn(value);
+        }
+        m->findOrCreateDominatorTree(f);
+        bool changed = mode == 20 ? simplifyCFG(generic, options)
+                       : mode % 2 ? simplifyCFG(m, options)
+                                  : simplifyCFG(f, options);
+        std::cout << mode << " " << trivial << " " << int(changed) << " "
+                  << int(m->findDominatorTree(f) != nullptr) << "\n";
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -9108,6 +9298,8 @@ int main(int argc, char** argv)
         return exerciseGlobalValues();
     if (argc == 2 && std::strcmp(argv[1], "ir-matrices") == 0)
         return exerciseMatrixTypes();
+    if (argc == 2 && std::strcmp(argv[1], "ir-cfg-simplify") == 0)
+        return exerciseSimplifyCfg();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
