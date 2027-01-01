@@ -116,7 +116,6 @@ fn parse_line<'a>(
     line: &[u8],
 ) -> Option<(LineKind, ArtifactDiagnostic<'a>)> {
     use LineKind::{Single, Start};
-    use Stage::{Compile, Link};
     let mut fields: Vec<_> = split(line, b':').collect();
     if fields.len() > 1 && matches!(fields[0],[c] if c.is_ascii_alphabetic()) {
         // This parser recognizes an unpadded drive prefix only.
@@ -153,7 +152,7 @@ fn parse_line<'a>(
         {
             diag(
                 Single,
-                Link,
+                Stage::Link,
                 Severity::Error,
                 file,
                 parse_int(row).unwrap_or(0),
@@ -162,13 +161,21 @@ fn parse_line<'a>(
             )
         }
         [tool, level, _, ..] if trim(tool) == b"mold" && severity(level).is_some() => {
-            diag(Start, Link, severity(level)?, b"", 0, 0, tail(2))
+            diag(Start, Stage::Link, severity(level)?, b"", 0, 0, tail(2))
         }
         [tool, file, kind, msg]
             if (trim(tool).starts_with(b"gcc") || trim(tool).starts_with(b"g++"))
                 && contains(trim(kind), b"link") =>
         {
-            diag(Single, Link, Severity::Error, trim(file), 0, 0, trim(msg))
+            diag(
+                Single,
+                Stage::Link,
+                Severity::Error,
+                trim(file),
+                0,
+                0,
+                trim(msg),
+            )
         }
         [object, file, _, msg]
             if matches!(
@@ -176,11 +183,11 @@ fn parse_line<'a>(
                 Some(b"o" | b"obj")
             ) =>
         {
-            diag(Start, Link, Severity::Error, file, 0, 0, msg)
+            diag(Start, Stage::Link, Severity::Error, file, 0, 0, msg)
         }
         [file, row, _, msg] if undefined(msg) => diag(
             Single,
-            Link,
+            Stage::Link,
             Severity::Error,
             file,
             parse_int(trim(row))?,
@@ -189,7 +196,7 @@ fn parse_line<'a>(
         ),
         [file, row, msg] if undefined(msg) && parse_int(trim(row)).is_some() => diag(
             Single,
-            Link,
+            Stage::Link,
             Severity::Error,
             file,
             parse_int(trim(row))?,
@@ -198,7 +205,11 @@ fn parse_line<'a>(
         ),
         [file, section, msg] if trim(section).starts_with(b"(.text") => diag(
             Single,
-            if undefined(msg) { Link } else { Compile },
+            if undefined(msg) {
+                Stage::Link
+            } else {
+                Stage::Compile
+            },
             Severity::Error,
             file,
             0,
@@ -217,25 +228,33 @@ fn parse_line<'a>(
             let msg = trim(msg);
             let stage =
                 if msg.starts_with(b"linker command failed") || msg.starts_with(b"ld returned") {
-                    Link
+                    Stage::Link
                 } else {
-                    Compile
+                    Stage::Compile
                 };
             diag(Start, stage, severity(level)?, b"", 0, 0, msg)
         }
         [tool, msg] if trim(tool) == b"ld" => {
-            diag(Start, Link, Severity::Info, b"", 0, 0, trim(msg))
+            diag(Start, Stage::Link, Severity::Info, b"", 0, 0, trim(msg))
         }
         [file, row, column, level, _, ..] => diag(
             Start,
-            Compile,
+            Stage::Compile,
             severity(level)?,
             file,
             parse_int(row)?,
             parse_int(column)?,
             tail(4),
         ),
-        [level, msg] => diag(Single, Compile, severity(level)?, b"", 0, 0, trim(msg)),
+        [level, msg] => diag(
+            Single,
+            Stage::Compile,
+            severity(level)?,
+            b"",
+            0,
+            0,
+            trim(msg),
+        ),
         _ => None,
     }
 }
