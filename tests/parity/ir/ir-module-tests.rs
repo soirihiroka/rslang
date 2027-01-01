@@ -9636,3 +9636,152 @@ fn native_and_rust_match_conditional_types_and_throwing_calls()
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_dynamic_resource_heaps() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, LayoutResourceKind as Kind},
+        ir_lower_dynamic_resource_heap::{
+            lower_dynamic_resource_heap, lower_untyped_resource_handle_to_uint,
+        },
+        ir_util::find_var_layout,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for mode in 0..3 {
+        let mut m = IrModule::new();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let caps = CapabilitySet::from_capability(CapabilityName::lookup(if mode == 2 {
+            b"spirv"
+        } else {
+            b"hlsl"
+        }));
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let array = b.get_type(IrOp::UnsizedArrayType, &[Some(u)])?;
+        let bindings = [b.get_default_int_value(0)?, b.get_default_int_value(23)?];
+        let mut heaps = Vec::new();
+        if mode != 0 {
+            for index in bindings {
+                heaps.push(b.emit_inst(
+                    IrOp::GetDynamicResourceHeap,
+                    Some(array),
+                    &[Some(index)],
+                )?);
+            }
+        }
+        let f = b.create_func()?;
+        let sig = b.get_func_type(u, &[], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let mut reads = Vec::new();
+        for &heap in &heaps {
+            reads.push(b.emit_inst(IrOp::GetElement, Some(u), &[Some(heap), Some(bindings[0])])?);
+        }
+        let result = if mode != 0 {
+            b.emit_add(u, reads[0], reads[1])?
+        } else {
+            b.get_int_value(u, 0)?
+        };
+        b.emit_return_value(Some(result))?;
+        lower_dynamic_resource_heap(&mut m, &caps, (mode == 2).then_some(13), &mut sink)?;
+        writeln!(output, "{}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        for (heap, read) in heaps.into_iter().zip(reads) {
+            let value = m.require(read)?.required_operand(0)?;
+            let inst = m.require(value)?;
+            write!(
+                output,
+                "{}{}",
+                u8::from(value == heap),
+                u8::from(inst.full_type() == Some(array))
+            )
+            .unwrap();
+            if let Some(layout) = find_var_layout(&m, value)? {
+                let size = m
+                    .type_layout_find_size_attr(
+                        m.var_layout_type(layout)?,
+                        Kind::DescriptorTableSlot,
+                    )?
+                    .unwrap();
+                let name = m.find_decoration(value, IrOp::NameHintDecoration)?.unwrap();
+                let name = m.string_value(m.require(name)?.required_operand(0)?)?;
+                write!(
+                    output,
+                    "{}{}{}",
+                    u8::from(inst.op() == IrOp::GlobalParam),
+                    u8::from(name == b"__slang_resource_heap"),
+                    u8::from(m.type_size_attr_size(size)?.is_infinite())
+                )
+                .unwrap();
+                for kind in [Kind::RegisterSpace, Kind::DescriptorTableSlot] {
+                    let attr = m.var_layout_find_offset_attr(layout, kind)?.unwrap();
+                    write!(output, " {}", m.var_offset_attr_values(attr)?.0).unwrap();
+                }
+            }
+            output.push(b'\n');
+        }
+    }
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let u = b.get_type(IrOp::UIntType, &[])?;
+    let res = b.get_type(IrOp::UntypedResourceHandleType, &[])?;
+    let sampler = b.get_type(IrOp::UntypedSamplerHandleType, &[])?;
+    let a = b.create_global_param(Some(res))?;
+    let c = b.create_global_param(Some(sampler))?;
+    let f = b.create_func()?;
+    let sig = b.get_func_type(u, &[u], None)?;
+    b.set_full_type(f, sig)?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    b.emit_block()?;
+    let param = b.emit_param(Some(u))?;
+    let r = b.emit_inst(
+        IrOp::CastUIntToUntypedResourceHandle,
+        Some(res),
+        &[Some(param)],
+    )?;
+    let ri = b.emit_inst(IrOp::CastUntypedResourceHandleToUInt, Some(u), &[Some(r)])?;
+    let s = b.emit_inst(
+        IrOp::CastUIntToUntypedSamplerHandle,
+        Some(sampler),
+        &[Some(ri)],
+    )?;
+    let si = b.emit_inst(IrOp::CastUntypedSamplerHandleToUInt, Some(u), &[Some(s)])?;
+    let sum = b.emit_add(u, si, ri)?;
+    b.emit_return_value(Some(sum))?;
+    lower_untyped_resource_handle_to_uint(&mut m)?;
+    for check in [
+        m.require(a)?.full_type() == Some(u),
+        m.require(c)?.full_type() == Some(u),
+        m.require(sum)?.operand(0) == Some(param),
+        m.require(sum)?.operand(1) == Some(param),
+    ] {
+        write!(output, "{}", u8::from(check)).unwrap();
+    }
+    output.push(b'\n');
+    show_function(&m, f, &sources, &mut output);
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-resource-heap")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

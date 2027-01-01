@@ -7,6 +7,9 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-dynamic-resource-heap.h"
+#include "slang/layout-and-binding/slang-type-layout.h"
+#include "slang/slang-linkable-impls.h"
 #include "slang/ir-passes/slang-ir-lower-conditional-type.h"
 #include "slang/ir-passes/slang-ir-lower-error-handling.h"
 #include "slang/ir-passes/slang-ir-bit-field-accessors.h"
@@ -5558,6 +5561,100 @@ static int exerciseConditionalAndErrors()
     return 0;
 }
 
+static int exerciseResourceHeap()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    using Kind = LayoutResourceKind;
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        TargetRequest request(linkage, CodeGenTarget::SPIRV);
+        TargetProgram target(program, &request);
+        if (mode == 2)
+        {
+            auto layout = target.getOrCreateLayout(&sink);
+            if (!layout)
+                return 1;
+            layout->bindlessSpaceIndex = 13;
+        }
+        request.setTargetCaps(
+            CapabilitySet(mode == 2 ? Slang::CapabilityName::spirv : Slang::CapabilityName::hlsl));
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto u = b.getUIntType();
+        auto array = b.getType(kIROp_UnsizedArrayType, u);
+        IRInst* heaps[2] = {};
+        IRInst* bindings[] = {b.getIntValue(0), b.getIntValue(23)};
+        if (mode)
+            for (int n = 0; n < 2; ++n)
+                heaps[n] =
+                    b.emitIntrinsicInst(array, kIROp_GetDynamicResourceHeap, 1, &bindings[n]);
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, u));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* reads[2] = {};
+        if (mode)
+            for (int n = 0; n < 2; ++n)
+            {
+                IRInst* args[] = {heaps[n], bindings[0]};
+                reads[n] = b.emitIntrinsicInst(u, kIROp_GetElement, 2, args);
+            }
+        b.emitReturn(mode ? b.emitAdd(u, reads[0], reads[1]) : b.getIntValue(u, 0));
+        lowerDynamicResourceHeap(m, &target, &sink);
+        std::cout << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        if (mode)
+            for (int n = 0; n < 2; ++n)
+            {
+                auto value = reads[n]->getOperand(0);
+                std::cout << (value == heaps[n]) << (value->getFullType() == array);
+                if (auto layout = findVarLayout(value))
+                {
+                    auto size = layout->getTypeLayout()->findSizeAttr(Kind::DescriptorTableSlot);
+                    std::cout << (value->getOp() == kIROp_GlobalParam)
+                              << (value->findDecoration<IRNameHintDecoration>()->getName() ==
+                                  toSlice("__slang_resource_heap"))
+                              << size->getSize().isInfinite() << ' '
+                              << layout->findOffsetAttr(Kind::RegisterSpace)->getOffset() << ' '
+                              << layout->findOffsetAttr(Kind::DescriptorTableSlot)->getOffset();
+                }
+                std::cout << '\n';
+            }
+    }
+    auto m = IRModule::create(session);
+    IRBuilder b(m);
+    b.setInsertInto(m->getModuleInst());
+    auto u = b.getUIntType();
+    auto res = b.getType(kIROp_UntypedResourceHandleType);
+    auto sampler = b.getType(kIROp_UntypedSamplerHandleType);
+    auto a = b.createGlobalParam(res);
+    auto c = b.createGlobalParam(sampler);
+    auto f = b.createFunc();
+    IRType* types[] = {u};
+    f->setFullType(b.getFuncType(1, types, u));
+    b.setInsertInto(f);
+    b.emitBlock();
+    IRInst* param = b.emitParam(u);
+    auto r = b.emitIntrinsicInst(res, kIROp_CastUIntToUntypedResourceHandle, 1, &param);
+    auto ri = b.emitIntrinsicInst(u, kIROp_CastUntypedResourceHandleToUInt, 1, &r);
+    auto s = b.emitIntrinsicInst(sampler, kIROp_CastUIntToUntypedSamplerHandle, 1, &ri);
+    auto si = b.emitIntrinsicInst(u, kIROp_CastUntypedSamplerHandleToUInt, 1, &s);
+    auto sum = b.emitAdd(u, si, ri);
+    b.emitReturn(sum);
+    lowerUntypedResourceHandleToUInt(m);
+    std::cout << (a->getFullType() == u) << (c->getFullType() == u) << (sum->getOperand(0) == param)
+              << (sum->getOperand(1) == param) << '\n';
+    showFunction(f, sources);
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5578,6 +5675,8 @@ int main(int argc, char** argv)
         return exerciseBitExpand();
     if (argc == 2 && std::strcmp(argv[1], "ir-conditional-errors") == 0)
         return exerciseConditionalAndErrors();
+    if (argc == 2 && std::strcmp(argv[1], "ir-resource-heap") == 0)
+        return exerciseResourceHeap();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
