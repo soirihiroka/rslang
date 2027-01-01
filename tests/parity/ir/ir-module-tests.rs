@@ -21026,3 +21026,183 @@ fn native_and_rust_match_source_writer() {
     }
     assert_eq!(lines.next(), None);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_obfuscated_locations() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder,
+        ir_obfuscate_loc::obfuscate_module_locs,
+        source_loc::{SourceMapKind, SourceViewRef},
+    };
+    use std::sync::Arc;
+    let mut output = String::new();
+    for mode in 0..12 {
+        let core = SourceManager::default();
+        let make = |sm: &SourceManager, path: &str, data: &[u8]| {
+            let file = sm.create_source_file_with_string(
+                PathInfo::from_string(path.as_bytes().to_vec()),
+                data,
+            );
+            sm.create_source_view(file, None, SourceLoc::default())
+        };
+        let stdlib = make(&core, "core", b"abc\n");
+        let user = SourceManager::new(Some(core.clone()), None);
+        let sm = if mode == 10 { &core } else { &user };
+        let a = make(
+            sm,
+            if mode == 6 { "dir/é.slang" } else { "a.slang" },
+            b"\t\xc3\xa9xyz\n1\n2\n3\n4\n",
+        );
+        let second = make(sm, "inc.slang", b"foo\nbar\n");
+        let a = if mode == 11 {
+            let file = a.read().unwrap().file().clone();
+            let alias = PathInfo::found(b"alias.slang".to_vec());
+            let view = sm.create_source_view(file.clone(), Some(&alias), SourceLoc::default());
+            let mut upstream = crate::source_map::SourceMap::default();
+            let index = upstream.source_file_index(b"original.slang");
+            upstream.add_entry(crate::source_map::Entry {
+                source_file_index: index as isize,
+                source_line: 65,
+                source_column: 9,
+                ..Default::default()
+            });
+            upstream.advance_to_line(5);
+            file.write()
+                .unwrap()
+                .set_source_map(Some(Arc::new(upstream)), SourceMapKind::Normal);
+            view
+        } else {
+            a
+        };
+        let loc = |v: &SourceViewRef, n| v.read().unwrap().range().loc_at(n).unwrap();
+        if mode == 7 || mode == 8 {
+            let x = loc(&a, 7);
+            let y = loc(&a, 11);
+            let z = loc(&second, 4);
+            a.write().unwrap().add_line_directive(x, b"one.slang", 12);
+            a.write().unwrap().add_line_directive(y, b"two.slang", 101);
+            if mode == 8 {
+                second
+                    .write()
+                    .unwrap()
+                    .add_line_directive(z, b"three.slang", 41);
+            }
+        }
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let f = b.create_func()?;
+        let marker = b.add_decoration(f, IrOp::KeepAliveDecoration, &[])?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let block = b.emit_block()?;
+        b.set_insert_location(InsertLocation::AtEnd(block));
+        let mut nodes = vec![root, f, block];
+        let int = b.get_type(IrOp::IntType, &[])?;
+        for _ in 0..if mode == 9 { 720 } else { 8 } {
+            nodes.push(b.emit_var(int, None)?);
+        }
+        nodes.push(b.emit_return()?);
+        m.set_source_loc(marker, loc(&a, 4))?;
+        if mode == 1 {
+            m.set_source_loc(root, loc(&a, 1))?;
+        } else if mode == 2 {
+            for &id in &nodes {
+                m.set_source_loc(id, loc(&a, 3))?;
+            }
+        } else if mode >= 3 {
+            let positions = [
+                loc(&a, 15),
+                loc(&a, 0),
+                loc(&a, 3),
+                loc(&a, 7),
+                loc(&a, 9),
+                loc(&a, 11),
+                loc(&a, 13),
+                loc(&a, 7),
+                SourceLoc::default(),
+                loc(&second, 4),
+                loc(&second, 1),
+                loc(&stdlib, 2),
+            ];
+            if mode == 9 {
+                let many = make(sm, "large", &[b'x'; 800]);
+                for (i, &id) in nodes.iter().enumerate() {
+                    m.set_source_loc(id, loc(&many, i as u32))?;
+                }
+            } else {
+                for (i, &id) in nodes.iter().enumerate() {
+                    m.set_source_loc(
+                        id,
+                        if mode == 3 {
+                            loc(&stdlib, (i % 4) as u32)
+                        } else {
+                            positions[if mode == 4 { i % 9 } else { i }]
+                        },
+                    )?;
+                }
+            }
+        }
+        obfuscate_module_locs(&mut m, sm)?;
+        writeln!(
+            output,
+            "case {mode} {} {}",
+            sm.next_range_start().raw(),
+            m.require(marker)?.source_loc.raw()
+        )
+        .unwrap();
+        for id in nodes {
+            write!(output, "{} ", m.require(id)?.source_loc.raw()).unwrap();
+        }
+        output.push('\n');
+        if let Some(map) = m.obfuscated_source_map() {
+            let view = sm
+                .find_source_view_recursively(m.require(root)?.source_loc)
+                .unwrap();
+            let v = view.read().unwrap();
+            let file = v.file().read().unwrap();
+            writeln!(
+                output,
+                "{} {} {} {}",
+                String::from_utf8_lossy(&map.file),
+                map.generated_line_count(),
+                u8::from(Arc::ptr_eq(file.source_map().unwrap(), map)),
+                u8::from(file.source_map_kind() == SourceMapKind::Obfuscated)
+            )
+            .unwrap();
+            for i in 0..map.generated_line_count() {
+                let [e] = map.entries_for_line(i) else {
+                    panic!("one mapping per line")
+                };
+                writeln!(
+                    output,
+                    "{} {} {} {} {} {}",
+                    e.generated_column,
+                    e.source_file_index,
+                    e.source_line,
+                    e.source_column,
+                    e.name_index,
+                    String::from_utf8_lossy(
+                        map.source_file_name(e.source_file_index as usize)
+                            .unwrap_or_default()
+                    )
+                )
+                .unwrap();
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-obfuscate-loc")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+    Ok(())
+}

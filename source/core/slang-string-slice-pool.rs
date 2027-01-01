@@ -69,6 +69,7 @@ impl Hash for StringSlice {
 }
 
 /// A set of unique byte slices with stable numeric handles.
+#[derive(Debug)]
 pub struct StringSlicePool {
     style: Style,
     slices: Vec<Option<StringSlice>>,

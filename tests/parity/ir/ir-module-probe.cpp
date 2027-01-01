@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-obfuscate-loc.h"
 #include "slang/emission/slang-emit-source-writer.h"
 #include "slang/ir-passes/slang-ir-restructure-scoping.h"
 #include "slang/ir-passes/slang-ir-restructure.h"
@@ -13950,7 +13951,7 @@ static int exerciseSourceWriter()
     auto left = counted("same\0A");
     auto right = counted("same\0B");
     auto imported = sources.createSourceFileWithString(PathInfo::makeFromString("imported"), "x");
-    ComPtr<IBoxValue<SourceMap>> origin = new BoxValue<SourceMap>;
+    ComPtr<IBoxValue<SourceMap>> origin(new BoxValue<SourceMap>);
     SourceMap::Entry row;
     row.init();
     row.sourceFileIndex = origin->getPtr()->getSourceFileIndex(toSlice("mapped.slang"));
@@ -14098,6 +14099,121 @@ static int exerciseSourceWriter()
     return 0;
 }
 
+static int exerciseObfuscatedLocs()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    for (int mode = 0; mode < 12; mode++)
+    {
+        SourceManager core;
+        core.initialize(nullptr, nullptr);
+        auto make = [](SourceManager& sm, const char* path, const char* data)
+        {
+            auto file = sm.createSourceFileWithString(PathInfo::makeFromString(path), String(data));
+            return sm.createSourceView(file, nullptr, SourceLoc());
+        };
+        auto stdlib = make(core, "core", "abc\n");
+        SourceManager user;
+        user.initialize(&core, nullptr);
+        auto& sm = mode == 10 ? core : user;
+        auto a =
+            make(sm, mode == 6 ? "dir/\xc3\xa9.slang" : "a.slang", "\t\xc3\xa9xyz\n1\n2\n3\n4\n");
+        auto second = make(sm, "inc.slang", "foo\nbar\n");
+        if (mode == 11)
+        {
+            auto file = a->getSourceFile();
+            auto alias = PathInfo::makePath("alias.slang");
+            a = sm.createSourceView(file, &alias, SourceLoc());
+            ComPtr<IBoxValue<SourceMap>> upstream(new BoxValue<SourceMap>);
+            auto index = upstream->getPtr()->getSourceFileIndex(toSlice("original.slang"));
+            upstream->getPtr()->addEntry({0, index, 65, 9, 0});
+            upstream->getPtr()->advanceToLine(5);
+            file->setSourceMap(upstream.get(), SourceMapKind::Normal);
+        }
+        auto loc = [](SourceView* v, int n)
+        { return SourceLoc::fromRaw(v->getRange().begin.getRaw() + n); };
+        if (mode == 7 || mode == 8)
+        {
+            a->addLineDirective(loc(a, 7), String("one.slang"), 12);
+            a->addLineDirective(loc(a, 11), String("two.slang"), 101);
+            if (mode == 8)
+                second->addLineDirective(loc(second, 4), String("three.slang"), 41);
+        }
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        auto root = m->getModuleInst();
+        b.setInsertInto(root);
+        auto f = b.createFunc();
+        auto marker = b.addDecoration(f, kIROp_KeepAliveDecoration);
+        b.setInsertInto(f);
+        auto block = b.emitBlock();
+        b.setInsertInto(block);
+        std::vector<IRInst*> nodes = {root, f, block};
+        for (int i = 0; i < (mode == 9 ? 720 : 8); i++)
+            nodes.push_back(b.emitVar(b.getIntType()));
+        nodes.push_back(b.emitReturn());
+        marker->sourceLoc = loc(a, 4);
+        if (mode == 1)
+            root->sourceLoc = loc(a, 1);
+        else if (mode == 2)
+            for (auto inst : nodes)
+                inst->sourceLoc = loc(a, 3);
+        else if (mode >= 3)
+        {
+            SourceLoc positions[] = {
+                loc(a, 15),
+                loc(a, 0),
+                loc(a, 3),
+                loc(a, 7),
+                loc(a, 9),
+                loc(a, 11),
+                loc(a, 13),
+                loc(a, 7),
+                SourceLoc(),
+                loc(second, 4),
+                loc(second, 1),
+                loc(stdlib, 2)};
+            if (mode == 9)
+            {
+                std::string data(800, 'x');
+                auto many = make(sm, "large", data.c_str());
+                for (size_t i = 0; i < nodes.size(); i++)
+                    nodes[i]->sourceLoc = loc(many, int(i));
+            }
+            else
+                for (size_t i = 0; i < nodes.size(); i++)
+                    nodes[i]->sourceLoc =
+                        mode == 3 ? loc(stdlib, int(i % 4)) : positions[mode == 4 ? i % 9 : i];
+        }
+        if (SLANG_FAILED(obfuscateModuleLocs(m, &sm)))
+            return 1;
+        std::cout << "case " << mode << " " << sm.getNextRangeStart().getRaw() << " "
+                  << marker->sourceLoc.getRaw() << "\n";
+        for (auto inst : nodes)
+            std::cout << inst->sourceLoc.getRaw() << " ";
+        std::cout << "\n";
+        if (auto box = m->getObfuscatedSourceMap())
+        {
+            auto map = box->getPtr();
+            auto file = sm.findSourceViewRecursively(root->sourceLoc)->getSourceFile();
+            std::cout << map->m_file.getBuffer() << " " << map->getGeneratedLineCount() << " "
+                      << int(file->getSourceMap() == box) << " "
+                      << int(file->getSourceMapKind() == SourceMapKind::Obfuscated) << "\n";
+            for (Index i = 0; i < map->getGeneratedLineCount(); i++)
+            {
+                auto entries = map->getEntriesForLine(i);
+                if (entries.getCount() != 1)
+                    return 2;
+                auto e = entries[0];
+                std::cout << e.generatedColumn << " " << e.sourceFileIndex << " " << e.sourceLine
+                          << " " << e.sourceColumn << " " << e.nameIndex << " "
+                          << String(map->getSourceFileName(e.sourceFileIndex)).getBuffer() << "\n";
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -14232,6 +14348,8 @@ int main(int argc, char** argv)
         return exerciseRegionScoping();
     if (argc == 2 && std::strcmp(argv[1], "source-writer") == 0)
         return exerciseSourceWriter();
+    if (argc == 2 && std::strcmp(argv[1], "ir-obfuscate-loc") == 0)
+        return exerciseObfuscatedLocs();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

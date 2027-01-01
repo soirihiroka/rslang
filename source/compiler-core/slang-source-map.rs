@@ -16,7 +16,7 @@ pub struct Entry {
     pub name_index: isize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SourceMap {
     pub file: Vec<u8>,
     pub source_root: Vec<u8>,

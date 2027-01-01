@@ -28,6 +28,7 @@ use crate::{
     profile::{Profile, Stage},
     rich_diagnostics::{DiagnosticSubject, DiagnosticValue, emit_generated},
     source_loc::{PathInfo, SourceLoc, SourceLocType, SourceManager, c_string_prefix},
+    source_map::SourceMap,
     string_escape_util::{EscapeStyle, append_quoted},
     type_system_shared::{AccessQualifier, AddressSpace, AnnotationKind, BaseType},
     type_text_util::compile_target,
@@ -436,6 +437,7 @@ pub struct IrModule {
     mangled_names: HashMap<Vec<u8>, Vec<InstId>>,
     linking_info: Mutex<Option<Arc<ModuleLinkingInfo>>>,
     annotation_lookup: HashMap<(InstId, i32), Option<InstId>>,
+    obfuscated_source_map: Option<Arc<SourceMap>>,
     translation_dictionary: Option<InstId>,
     unique_ids: HashMap<InstId, u32>,
     dominator_trees: HashMap<InstId, Option<Arc<DominatorTree>>>,
@@ -471,6 +473,7 @@ impl IrModule {
             mangled_names: HashMap::new(),
             linking_info: Mutex::new(None),
             annotation_lookup: HashMap::new(),
+            obfuscated_source_map: None,
             translation_dictionary: None,
             unique_ids: HashMap::new(),
             dominator_trees: HashMap::new(),
@@ -490,6 +493,12 @@ impl IrModule {
     }
     pub fn name(&self) -> Option<&Name> {
         self.name.as_ref()
+    }
+    pub fn obfuscated_source_map(&self) -> Option<&Arc<SourceMap>> {
+        self.obfuscated_source_map.as_ref()
+    }
+    pub fn set_obfuscated_source_map(&mut self, map: Option<Arc<SourceMap>>) {
+        self.obfuscated_source_map = map;
     }
     pub fn set_name(&mut self, name: Option<Name>) {
         self.name = name;
