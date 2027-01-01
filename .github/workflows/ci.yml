@@ -24,6 +24,9 @@ jobs:
           path: upstream-slang
           fetch-depth: 0
           persist-credentials: false
+      - name: Check the source inventory against Slang
+        shell: bash
+        run: python3 tools/generate-port-status.py upstream-slang | diff - PORT_STATUS.md
       - name: Compare lexer foundations with Slang
         run: |
           git -C upstream-slang submodule update --init --depth 1 -- external/unordered_dense
