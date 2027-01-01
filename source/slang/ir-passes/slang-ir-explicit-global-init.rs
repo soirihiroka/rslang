@@ -22,7 +22,6 @@ use crate::{
         is_shader_or_cuda_kernel_entry_point,
     },
     rich_diagnostics::{DiagnosticValue, emit_generated},
-    type_text_util::compile_target as t,
 };
 use std::collections::HashSet;
 
@@ -30,10 +29,7 @@ fn required_by_target(m: &IrModule, global: InstId, target: i32) -> Result<bool,
     if ArtifactDesc::for_compile_target(target).style != ArtifactStyle::Kernel {
         return Ok(false);
     }
-    if !matches!(
-        target,
-        t::HLSL | t::DXBC | t::DXBC_ASM | t::DXIL | t::DXIL_ASM
-    ) {
+    if !crate::ir_layout::is_d3d_target(target) {
         return Ok(true);
     }
     let ty = get_global_var_value_type(m, global)?;

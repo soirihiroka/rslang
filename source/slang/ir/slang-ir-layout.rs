@@ -115,6 +115,13 @@ impl LayoutTarget {
     }
 }
 
+pub(crate) fn is_d3d_target(target: i32) -> bool {
+    matches!(
+        target,
+        target::HLSL | target::DXBC | target::DXBC_ASM | target::DXIL | target::DXIL_ASM
+    )
+}
+
 pub(crate) fn is_cuda_target(target: i32) -> bool {
     matches!(
         target,

@@ -411,6 +411,12 @@ pub mod ir_obfuscate_loc;
 #[path = "../source/slang/ir-passes/slang-ir-specialize-resource-selections.rs"]
 pub mod ir_specialize_resource_selections;
 
+#[path = "../source/slang/ir-passes/slang-ir-inline.rs"]
+pub mod ir_inline;
+
+#[path = "../source/slang/ir-passes/slang-ir-specialize-resources.rs"]
+pub mod ir_specialize_resources;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

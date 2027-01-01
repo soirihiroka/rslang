@@ -25,7 +25,6 @@ use crate::{
     rich_diagnostics::{DiagnosticValue as Value, emit_generated},
     source_loc::SourceLoc,
     type_system_shared::AddressSpace,
-    type_text_util::compile_target as target,
 };
 
 type Validation<T = ()> = Result<T, IrDiagnosticError>;
@@ -604,10 +603,7 @@ pub fn validate_vectors_and_matrices(
     target: i32,
     target_pointer_size: u32,
 ) -> Validation {
-    let d3d = matches!(
-        target,
-        target::HLSL | target::DXBC | target::DXBC_ASM | target::DXIL | target::DXIL_ASM
-    );
+    let d3d = crate::ir_layout::is_d3d_target(target);
     let wgpu = crate::ir_missing_return::is_wgpu_target(target);
     for global in m.children(m.root())? {
         if let Some(matrix) = matched(m, Some(global), IrOp::MatrixType)? {

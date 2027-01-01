@@ -97,7 +97,7 @@ pub fn propagate_address_space_from_insts(
     IrBuilder::new(module).transact(|b| propagate(b, initial))
 }
 
-fn propagate(b: &mut IrBuilder<'_>, mut work: Vec<InstId>) -> Result<(), IrError> {
+pub(crate) fn propagate(b: &mut IrBuilder<'_>, mut work: Vec<InstId>) -> Result<(), IrError> {
     let mut visited = work.iter().copied().collect::<HashSet<_>>();
     let mut cursor = 0;
     while cursor < work.len() {

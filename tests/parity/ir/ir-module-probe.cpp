@@ -8,6 +8,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-specialize-resources.h"
+#include "slang/ir-passes/slang-ir-inline.h"
 #include "slang/ir-passes/slang-ir-specialize-resource-selections.h"
 #include "slang/emission/slang-emit-hlsl.h"
 #include "slang/ir-passes/slang-ir-obfuscate-loc.h"
@@ -14652,6 +14654,464 @@ static int exerciseResourceSelections()
     return 0;
 }
 
+static int exerciseInlining()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("inline.slang"),
+        "body\ncall\nnext\n");
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (int mode = 0; mode < 46; mode++)
+    {
+        std::cout << "case " << mode << "\n" << std::flush;
+        DiagnosticSink sink(&sources, nullptr);
+        TargetRequest request(
+            linkage,
+            (mode == 29 || mode == 36 || mode == 37) ? CodeGenTarget::HLSL : CodeGenTarget::SPIRV);
+        if (mode == 43)
+            request.setTargetCaps(CapabilitySet(Slang::CapabilityName::SPV_KHR_variable_pointers));
+        if (mode == 44)
+            request.setTargetCaps(CapabilitySet(Slang::CapabilityName::spirv));
+        TargetProgram target(program, &request);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        auto root = m->getModuleInst();
+        b.setInsertInto(root);
+        IRType* i = b.getIntType();
+        auto one = b.getIntValue(1);
+        auto zero = b.getIntValue(0);
+        auto truth = b.getBoolValue(true);
+        bool multi = mode == 3 || mode == 4 || mode == 15 || mode == 16 || mode == 17 ||
+                     mode == 32 || mode == 42;
+        bool isVoid = mode == 2 || mode == 4 || mode == 42;
+        bool debug = (mode >= 10 && mode <= 17) || mode == 42;
+        IRType* resultType = isVoid ? b.getVoidType() : i;
+        IRType* ty = i;
+        if (mode == 24 || mode == 25 || mode == 43 || mode == 44)
+            ty = b.getType(kIROp_RefParamType, i);
+        if (mode == 26 || mode == 27 || mode == 29)
+            ty = b.getType(kIROp_BorrowInParamType, i);
+        if (mode == 28)
+            ty = b.getType(kIROp_NativeStringType);
+        if (mode == 33)
+            ty = b.getType(kIROp_StringType);
+        if (mode == 36 || mode == 37)
+        {
+            auto two = b.getIntValue(2);
+            IRInst* dims[] = {i, two, two, mode == 36 ? two : one};
+            auto matrix = b.getType(kIROp_MatrixType, 4, dims);
+            ty = b.getType(kIROp_OutParamType, b.getArrayType(matrix, two));
+        }
+        IRInst* storage = nullptr;
+        if (mode == 45)
+        {
+            ty = b.getType(kIROp_PtrType, i);
+            storage = b.createGlobalParam(b.getPtrType(i, AddressSpace::StorageBuffer));
+        }
+        auto sig = b.getFuncType(1, &ty, resultType);
+        auto caller = b.createFunc();
+        caller->setFullType(b.getFuncType(1, &ty, i));
+        b.addDecoration(caller, kIROp_KeepAliveDecoration);
+        IRGeneric* generic = nullptr;
+        IRBlock* genericBlock = nullptr;
+        IRInst* offset = one;
+        if (mode == 34 || mode == 41)
+        {
+            generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            genericBlock = b.emitBlock();
+            offset = b.emitParam(i);
+        }
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        if (mode == 5 || mode == 6)
+            b.addDecoration(
+                f,
+                kIROp_IntrinsicOpDecoration,
+                b.getIntValue(mode == 5 ? kIROp_Nop : kIROp_Neg));
+        if (mode == 7 || mode == 8)
+            b.addDecoration(f, kIROp_UnsafeForceInlineEarlyDecoration);
+        if (mode == 9 || mode == 20 || mode == 21 || mode == 22 || mode == 23 || mode == 35 ||
+            (mode == 40 || mode == 41))
+            b.addDecoration(f, kIROp_ForceInlineDecoration);
+        if (mode == 43 || mode == 44)
+            b.addDecoration(f, kIROp_NoInlineDecoration);
+        if (mode == 25)
+            b.addDecoration(f, kIROp_NoRefInlineDecoration);
+        IRInst *src = nullptr, *scope = nullptr, *outer = nullptr;
+        if (debug)
+        {
+            src = b.emitDebugSource(toSlice("inline.slang"), toSlice("body"), false);
+            scope = b.emitDebugFunction(b.getStringValue(toSlice("callee")), one, zero, src, sig);
+            outer = b.emitDebugFunction(b.getStringValue(toSlice("outer")), one, zero, src, sig);
+            b.addDecoration(f, kIROp_DebugFuncDecoration, scope);
+            b.addDebugLocationDecoration(f, src, 1, 1);
+            b.addDecoration(caller, kIROp_DebugFuncDecoration, outer);
+        }
+        if (mode != 5 && mode != 6 && mode != 18)
+        {
+            b.setInsertInto(f);
+            auto first = b.emitBlock();
+            auto p = b.emitParam(
+                (mode == 43 || mode == 44) ? b.getRateQualifiedType(b.getGroupSharedRate(), ty)
+                                           : ty);
+            if (debug)
+            {
+                if (mode == 14 || mode == 16)
+                {
+                    auto chain = b.emitDebugInlinedAt(one, zero, src, scope, nullptr);
+                    b.emitDebugScope(scope, chain);
+                }
+                else
+                    b.emitDebugScope(scope, nullptr);
+                b.emitDebugLine(src, 1, 1, 1, 2);
+            }
+            if (mode == 19)
+                b.emitGenericAsm(toSlice("assembly"));
+            else
+            {
+                IRInst* v = p;
+                if (mode == 45)
+                {
+                    IRInst* args[] = {p, one};
+                    v = b.emitLoad(i, b.emitIntrinsicInst(ty, kIROp_GetOffsetPtr, 2, args));
+                }
+                else if (ty != i)
+                    v = zero;
+                else if (mode == 21 || mode == 22 || mode == 23)
+                    v = b.emitSPIRVAsm(i);
+                else if (mode == 30)
+                    v = b.emitLoadFromUninitializedMemory(i);
+                else if (mode != 1)
+                    v = b.emitAdd(i, p, offset);
+                if (v != p && v != zero)
+                    v->sourceLoc = loc;
+                if (multi)
+                {
+                    b.setInsertInto(f);
+                    auto a = b.emitBlock();
+                    auto d = b.emitBlock();
+                    auto end = b.emitBlock();
+                    b.setInsertInto(first);
+                    b.emitIfElse(truth, a, d, end);
+                    b.setInsertInto(a);
+                    if (isVoid)
+                        b.emitReturn();
+                    else
+                        b.emitReturn(v);
+                    b.setInsertInto(d);
+                    if (mode == 17)
+                        b.emitDebugScope(scope, nullptr);
+                    b.emitBranch(end);
+                    b.setInsertInto(end);
+                    if (mode == 42)
+                        b.emitDebugScope(scope, nullptr);
+                    if (isVoid)
+                        b.emitReturn();
+                    else
+                        b.emitReturn(p);
+                }
+                else if (isVoid)
+                    b.emitReturn();
+                else
+                    b.emitReturn(v);
+            }
+        }
+        b.setInsertInto(root);
+        IRInst* callee = f;
+        if (generic)
+        {
+            b.setInsertInto(genericBlock);
+            b.emitReturn(f);
+            b.setInsertInto(root);
+            callee = b.emitSpecializeInst(sig, generic, 1, &one);
+        }
+        if (mode == 38 || mode == 39)
+        {
+            auto iface = b.createInterfaceType(0, nullptr);
+            auto table = b.createWitnessTable(iface, i);
+            auto key = b.createStructKey();
+            auto other = b.createStructKey();
+            b.createWitnessTableEntry(table, other, caller);
+            if (mode == 38)
+                b.createWitnessTableEntry(table, key, f);
+            IRInst* args[] = {table, key};
+            callee = b.emitIntrinsicInst(sig, kIROp_LookupWitnessMethod, 2, args);
+        }
+        if (mode == 40 || mode == 41)
+        {
+            b.addAnnotation(callee, AnnotationKind::ForwardDerivative, caller);
+        }
+        IRInst* arg = one;
+        if (mode < 30 || mode > 32)
+        {
+            b.setInsertInto(caller);
+            b.emitBlock();
+            arg = b.emitParam(ty);
+            if (mode == 45)
+                arg = storage;
+            if (mode == 27)
+                arg = b.emitVar(i);
+            if (debug)
+            {
+                if (mode != 12)
+                    b.emitDebugLine(src, 2, 2, 1, 2);
+                if (mode == 11 || mode == 15)
+                    b.emitDebugScope(outer, nullptr);
+                if (mode == 13)
+                    b.emitDebugNoScope();
+            }
+        }
+        auto call = as<IRCall>(b.emitCallInst(resultType, callee, 1, &arg));
+        if (mode != 1 && mode != 8 && mode != 16)
+            call->sourceLoc = loc + 5;
+        if (mode >= 30 && mode <= 32)
+        {
+            b.setInsertInto(caller);
+            b.emitBlock();
+            b.emitParam(ty);
+        }
+        IRInst* returned = isVoid ? one : static_cast<IRInst*>(call);
+        if (mode == 8 || mode == 35)
+            returned = b.emitCallInst(i, f, 1, &returned);
+        b.emitReturn(returned)->sourceLoc = loc + 10;
+        int changed = -1;
+        HashSet<IRInst*> modified;
+        if (mode == 5 || mode == 7 || mode == 8)
+            changed = performMandatoryEarlyInlining(m, &modified);
+        else if (mode == 9)
+            changed = performForceInlining(caller);
+        else if (mode == 20 || mode == 21 || (mode == 40 || mode == 41))
+            changed = performPreAutoDiffForceInlining(m);
+        else if (mode == 22)
+            changed = performPreAutoDiffForceInlining(caller);
+        else if (mode == 23)
+            performIntrinsicFunctionInlining(m);
+        else if (
+            (mode >= 24 && mode <= 29) || mode == 33 || mode == 36 || mode == 37 || mode == 43 ||
+            mode == 44)
+            performTypeInlining(m, &target, &sink);
+        else if (mode == 35)
+            performForceInlining(m);
+        else
+            changed = inlineCall(call);
+        std::cout << changed << " " << modified.getCount() << " " << int(modified.contains(caller))
+                  << "\n";
+        if (mode == 45)
+            for (auto block : caller->getBlocks())
+                for (auto inst : block->getChildren())
+                    if (inst->getOp() == kIROp_GetOffsetPtr)
+                        std::cout << "address "
+                                  << UInt64(
+                                         as<IRPtrTypeBase>(inst->getDataType())->getAddressSpace())
+                                  << "\n";
+        showFunction(caller, sources);
+    }
+    return 0;
+}
+
+static int exerciseResourceUsage()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (auto format :
+         {CodeGenTarget::SPIRV,
+          CodeGenTarget::GLSL,
+          CodeGenTarget::HLSL,
+          CodeGenTarget::WGSL,
+          CodeGenTarget::Metal,
+          CodeGenTarget::CUDASource})
+        for (int mode = 0; mode < 32; mode++)
+        {
+            std::cout << "case " << int(format) << " " << mode << "\n" << std::flush;
+            DiagnosticSink sink(&sources, nullptr);
+            TargetRequest request(linkage, format);
+            TargetProgram target(program, &request);
+            CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+            CodeGenContext context(&shared);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType* i = b.getIntType();
+            IRType* flag = b.getBoolType();
+            auto zero = b.getIntValue(0);
+            auto one = b.getIntValue(1);
+            auto two = b.getIntValue(2);
+            IRType* s = b.getType(kIROp_SamplerStateType);
+            if (mode == 0)
+                s = b.getType(kIROp_ConstantBufferType, i);
+            if (mode == 1)
+                s = b.getArrayType(s, two);
+            if (mode >= 2 && mode <= 5)
+            {
+                IRInst* args[] = {
+                    i,
+                    b.getType(kIROp_TextureShape2DType),
+                    zero,
+                    zero,
+                    zero,
+                    b.getIntValue(mode - 2),
+                    zero,
+                    b.getIntValue(b.getUIntType(), 0),
+                    zero};
+                s = b.getType(kIROp_TextureType, 9, args);
+            }
+            if (mode == 6)
+                s = b.getType(kIROp_HLSLStructuredBufferType, i);
+            if (mode == 7)
+                s = b.getArrayType(b.getType(kIROp_HLSLByteAddressBufferType), two);
+            if (mode == 9)
+                s = b.getType(kIROp_RayQueryType, zero);
+            if (mode == 10)
+                s = b.getArrayType(b.getType(kIROp_HitObjectType), two);
+            std::cout << isIllegalGLSLParameterType(s) << isIllegalWGSLParameterType(s)
+                      << isIllegalSPIRVParameterType(s, false)
+                      << isIllegalSPIRVParameterType(s, true) << "\n";
+            bool out = (mode >= 9 && mode <= 11) || (mode >= 20 && mode <= 25) || mode >= 30;
+            bool returns = mode >= 12 && mode <= 19;
+            IRType* param = returns ? flag : s;
+            if (out)
+                param = b.getType(
+                    mode == 10 || mode == 21 ? kIROp_BorrowInOutParamType : kIROp_OutParamType,
+                    s);
+            IRType* result = returns ? s : i;
+            auto sig = b.getFuncType(1, &param, result);
+            IRInst* g = b.createGlobalParam(s);
+            b.addNameHintDecoration(g, toSlice("first"));
+            IRInst* h = b.createGlobalParam(s);
+            b.addNameHintDecoration(h, toSlice("second"));
+            auto consume = b.createFunc();
+            consume->setFullType(b.getFuncType(1, &s, i));
+            b.addNameHintDecoration(consume, toSlice("consume"));
+            IRType* argTy = mode == 27 ? s : flag;
+            auto caller = b.createFunc();
+            caller->setFullType(b.getFuncType(1, &argTy, i));
+            b.addDecoration(caller, kIROp_KeepAliveDecoration);
+            auto f = b.createFunc();
+            f->setFullType(sig);
+            b.addNameHintDecoration(f, toSlice("helper"));
+            IRInst* child = nullptr;
+            if (mode >= 30)
+            {
+                auto nested = b.createFunc();
+                nested->setFullType(sig);
+                b.addNameHintDecoration(nested, toSlice("nested"));
+                b.setInsertInto(nested);
+                b.emitBlock();
+                auto dst = b.emitParam(param);
+                b.emitStore(dst, g);
+                if (mode == 31)
+                    b.emitStore(dst, h);
+                b.emitReturn(one);
+                child = nested;
+            }
+            b.setInsertInto(f);
+            auto entry = b.emitBlock();
+            IRInst* p = b.emitParam(param);
+            if (returns)
+            {
+                if (mode == 13 || mode == 14)
+                {
+                    b.setInsertInto(f);
+                    auto a = b.emitBlock();
+                    auto d = b.emitBlock();
+                    auto end = b.emitBlock();
+                    b.setInsertInto(entry);
+                    b.emitIfElse(p, a, d, end);
+                    b.setInsertInto(a);
+                    b.emitReturn(g);
+                    b.setInsertInto(d);
+                    b.emitBranch(end);
+                    b.setInsertInto(end);
+                    b.emitReturn(mode == 13 ? g : h);
+                }
+                else if (mode == 15)
+                {
+                    auto local = b.emitVar(s);
+                    b.emitStore(local, g);
+                    b.emitReturn(b.emitLoad(local));
+                }
+                else if (mode == 16)
+                    b.emitReturn(b.emitCallInst(s, f, 1, &p));
+                else if (mode == 17)
+                {
+                    IRInst* values[] = {p, g, h};
+                    b.emitReturn(b.emitIntrinsicInst(s, kIROp_Select, 3, values));
+                }
+                else
+                    b.emitReturn(g);
+            }
+            else if (out)
+            {
+                if (mode == 21)
+                {
+                    auto prev = b.emitLoad(p);
+                    b.emitCallInst(i, consume, 1, &prev);
+                }
+                if (child)
+                    b.emitCallInst(i, child, 1, &p);
+                else if (mode != 22)
+                    b.emitStore(p, g);
+                if (mode == 23 || mode == 24)
+                    b.emitStore(p, mode == 23 ? g : h);
+                b.emitReturn(one);
+            }
+            else if (mode == 28)
+                b.emitReturn(b.emitCallInst(i, f, 1, &p));
+            else
+                b.emitReturn(b.emitCallInst(i, consume, 1, &p));
+            b.setInsertInto(caller);
+            b.emitBlock();
+            IRInst* cond = b.emitParam(argTy);
+            IRInst* arg = returns || mode == 27 ? cond : g;
+            if (out)
+            {
+                arg = b.emitVar(s);
+                b.emitStore(arg, h);
+            }
+            if (mode == 26 || mode == 28)
+            {
+                auto local = b.emitVar(s);
+                b.emitStore(local, g);
+                arg = b.emitLoad(local);
+            }
+            IRInst* call = b.emitCallInst(result, f, 1, &arg);
+            if (mode == 19)
+                call = b.emitCallInst(result, f, 1, &arg);
+            if (returns || out)
+            {
+                IRInst* value = out ? b.emitLoad(arg) : call;
+                call = b.emitCallInst(i, consume, 1, &value);
+            }
+            b.emitReturn(call);
+            int changed = -1;
+            if (mode < 9)
+                changed = specializeResourceParameters(&context, m);
+            else if (mode <= 11)
+                legalizeModesOfNonCopyableOpaqueTypedParamsForGLSL(m, &context);
+            else if (mode == 18 || mode == 25)
+                performGLSLResourceReturnFunctionInlining(m, &target);
+            else
+                changed = specializeResourceUsage(m, &context);
+            std::cout << changed << " " << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            for (auto inst : m->getGlobalInsts())
+                if (as<IRFunc>(inst))
+                    showFunction(inst, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -14792,6 +15252,10 @@ int main(int argc, char** argv)
         return exerciseHlslPrelude();
     if (argc == 2 && std::strcmp(argv[1], "ir-select-resources") == 0)
         return exerciseResourceSelections();
+    if (argc == 2 && std::strcmp(argv[1], "ir-inline") == 0)
+        return exerciseInlining();
+    if (argc == 2 && std::strcmp(argv[1], "ir-resource-usage") == 0)
+        return exerciseResourceUsage();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
