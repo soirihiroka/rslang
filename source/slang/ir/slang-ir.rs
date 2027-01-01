@@ -25,7 +25,7 @@ use crate::{
         is_pure_functional_call, is_side_effect_free_functional_call,
     },
     name::Name,
-    profile::Stage,
+    profile::{Profile, Stage},
     rich_diagnostics::{DiagnosticSubject, DiagnosticValue, emit_generated},
     source_loc::{PathInfo, SourceLoc, SourceLocType, SourceManager, c_string_prefix},
     string_escape_util::{EscapeStyle, append_quoted},
@@ -1737,6 +1737,16 @@ impl IrModule {
         Ok(self
             .decorations(id)?
             .find(|&child| self.inst(child).unwrap().op == op))
+    }
+
+    pub fn entry_point_profile(&self, func: InstId) -> Result<Option<Profile>, IrError> {
+        let Some(decoration) =
+            self.find_decoration_matching(func, |op| op.main_op() == IrOp::EntryPointDecoration)?
+        else {
+            return Ok(None);
+        };
+        let value = self.require(decoration)?.required_operand(0)?;
+        Ok(Some(Profile::from_raw(self.int_value(value)? as u32)))
     }
 
     pub(crate) fn find_decoration_matching(
@@ -5725,6 +5735,20 @@ impl IrBuilder<'_> {
     ) -> Result<(), IrError> {
         self.module
             .detach_forest(&[id], &mut self.undo, Some(deferred))
+    }
+
+    // A surviving edge can still reference a detached node in the native arena.
+    // Release its slot only once all the subtrees have dropped their operands.
+    pub(crate) fn retire_deferred(&mut self, mut deferred: Vec<InstId>) -> Result<(), IrError> {
+        deferred.retain(|&id| {
+            self.module()
+                .inst(id)
+                .is_some_and(|inst| inst.first_use().is_none())
+        });
+        if !deferred.is_empty() {
+            self.retire_siblings(&deferred)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn retire_siblings(&mut self, siblings: &[InstId]) -> Result<(), IrError> {

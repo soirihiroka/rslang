@@ -249,17 +249,7 @@ fn eliminate_dead_insts(
         builder.detach_dead_subtree(id, &mut deferred)?;
         removed += 1;
     }
-    // The native arena retains a detached descendant if a surviving weak edge
-    // still points at it. Only dead subtree roots are replaced with poison.
-    deferred.retain(|&id| {
-        builder
-            .module()
-            .inst(id)
-            .is_some_and(|inst| inst.first_use().is_none())
-    });
-    if !deferred.is_empty() {
-        builder.retire_siblings(&deferred)?;
-    }
+    builder.retire_deferred(deferred)?;
     Ok((removed != 0, phi_removed))
 }
 

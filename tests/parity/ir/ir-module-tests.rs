@@ -10321,3 +10321,194 @@ fn native_and_rust_match_l_value_casts_and_image_stores() -> Result<(), crate::i
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_stage_clones_and_late_capability_diagnostics()
+-> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        compiler_options::{CompilerOptionName, CompilerOptionSet},
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_late_require_capability::process_late_require_capability_insts,
+        ir_specialize_stage_switch::specialize_stage_switch,
+        profile::{Profile, Stage},
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"stage.slang".to_vec()),
+        b"main\ncall\nrequire\nother\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    let mut output = Vec::new();
+    fn entry(b: &mut IrBuilder<'_>, f: InstId, stage: Stage) -> Result<(), IrError> {
+        let name = b.get_string_value(b"main")?;
+        let stage = b.get_default_int_value(i64::from(stage.raw()))?;
+        b.add_decoration(
+            f,
+            IrOp::EntryPointDecoration,
+            &[stage, name, name].map(Some),
+        )?;
+        Ok(())
+    }
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let sig = b.get_func_type(i, &[], None)?;
+        let mut func = || -> Result<InstId, IrError> {
+            let f = b.create_func()?;
+            b.set_full_type(f, sig)?;
+            Ok(f)
+        };
+        let leaf = func()?;
+        let relay = func()?;
+        let unused = func()?;
+        let roots = [func()?, func()?, func()?, func()?];
+        entry(&mut b, roots[0], Stage::Vertex)?;
+        entry(&mut b, roots[1], Stage::Vertex)?;
+        entry(&mut b, roots[2], Stage::Fragment)?;
+        for &f in &roots[2..] {
+            b.add_decoration(f, IrOp::CudaKernelDecoration, &[])?;
+        }
+        for f in [leaf, unused] {
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            if f == leaf {
+                b.emit_call(Some(i), relay, &[])?;
+            }
+            let value = b.emit_get_current_stage()?;
+            b.emit_return_value(Some(value))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(relay));
+        b.emit_block()?;
+        let call = b.emit_call(Some(i), leaf, &[])?;
+        b.emit_return_value(Some(call))?;
+        for f in roots {
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            b.emit_call(Some(i), relay, &[])?;
+            let value = b.emit_get_current_stage()?;
+            b.emit_return_value(Some(value))?;
+        }
+        specialize_stage_switch(&mut m)?;
+        let count = m
+            .children(root)?
+            .filter(|&id| m.inst(id).unwrap().op() == IrOp::Func)
+            .count();
+        let block = |f| m.children(f).unwrap().next().unwrap();
+        let first = |f| {
+            m.require(m.first_ordinary_inst(block(f)).unwrap().unwrap())
+                .unwrap()
+        };
+        writeln!(output, "{} {}", count, first(unused).op().raw()).unwrap();
+        let callee = |f| first(f).required_operand(0).unwrap();
+        let value = |f| {
+            m.int_value(
+                m.require(m.block_terminator(block(f)).unwrap().unwrap())
+                    .unwrap()
+                    .required_operand(0)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        for f in roots {
+            let r = callee(f);
+            let l = callee(r);
+            writeln!(
+                output,
+                "{} {} {} {} {}",
+                u8::from(r == callee(roots[0])),
+                u8::from(l == callee(callee(roots[0]))),
+                u8::from(callee(l) == r),
+                value(f),
+                value(l)
+            )
+            .unwrap();
+        }
+    }
+    for mode in 0..6 {
+        let mut m = IrModule::new();
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let mut options = CompilerOptionSet::default();
+        options.set_profile(&Profile::look_up(b"sm_6_0"));
+        options.set(CompilerOptionName::RestrictiveCapabilityCheck, mode == 1);
+        options.set(CompilerOptionName::IgnoreCapabilities, mode == 2);
+        let required = CapabilitySet::from_capability(CapabilityName::lookup(b"_sm_6_6"));
+        let target = if mode == 3 {
+            required.clone()
+        } else {
+            CapabilitySet::from_capability(CapabilityName::lookup(b"hlsl"))
+        };
+        let module = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(module));
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let sig = b.get_func_type(v, &[], None)?;
+        let helper = b.create_func()?;
+        b.set_full_type(helper, sig)?;
+        let name = b.get_string_value(b"helper")?;
+        b.add_decoration(helper, IrOp::NameHintDecoration, &[Some(name)])?;
+        let caps = b.get_capability_value(&required)?;
+        b.set_insert_location(InsertLocation::AtEnd(helper));
+        b.emit_block()?;
+        for offset in [10, 18] {
+            let late = b.emit_inst(IrOp::LateRequireCapability, Some(v), &[Some(caps)])?;
+            b.set_inst_source_loc(late, loc(offset))?;
+        }
+        b.emit_return()?;
+        for n in 0..if mode == 5 { 2 } else { 1 } {
+            b.set_insert_location(InsertLocation::AtEnd(module));
+            let root = b.create_func()?;
+            b.set_full_type(root, sig)?;
+            b.set_inst_source_loc(root, loc(if n == 1 { 18 } else { 0 }))?;
+            if mode == 4 {
+                b.add_decoration(root, IrOp::CudaKernelDecoration, &[])?;
+            } else {
+                entry(&mut b, root, Stage::Compute)?;
+            }
+            let name = b.get_string_value(if n == 1 { b"other" } else { b"main" })?;
+            b.add_decoration(root, IrOp::NameHintDecoration, &[Some(name)])?;
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            b.emit_block()?;
+            let call = b.emit_call(Some(v), helper, &[])?;
+            b.set_inst_source_loc(call, loc(5))?;
+            b.emit_return()?;
+        }
+        process_late_require_capability_insts(&mut m, &target, &options, &mut sink)?;
+        writeln!(output, "{}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        assert_eq!(sink.error_count(), if mode == 1 { 1 } else { 0 });
+        assert_eq!(
+            String::from_utf8_lossy(sink.output())
+                .matches("__requireCapability")
+                .count(),
+            match mode {
+                0 | 1 => 1,
+                5 => 2,
+                _ => 0,
+            }
+        );
+        show_function(&m, helper, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-stage-caps")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

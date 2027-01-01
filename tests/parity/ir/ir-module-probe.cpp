@@ -7,6 +7,9 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-specialize-stage-switch.h"
+#include "slang/ir-passes/slang-ir-late-require-capability.h"
+#include "slang/slang-code-gen.h"
 #include "slang/ir-passes/slang-ir-lower-l-value-cast.h"
 #include "slang/ir-passes/slang-ir-legalize-image-subscript.h"
 #include "slang/ir-passes/slang-ir-lower-glsl-ssbo-types.h"
@@ -6082,6 +6085,137 @@ static int exerciseStoreLegalization()
     return 0;
 }
 
+static int exerciseStageCaps()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("stage.slang"),
+        String("main\ncall\nrequire\nother\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int n) { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + n); };
+    auto entry = [](IRBuilder& b, IRFunc* f, Stage stage)
+    {
+        auto name = b.getStringValue(toSlice("main"));
+        b.addDecoration(
+            f,
+            kIROp_EntryPointDecoration,
+            b.getIntValue((IRIntegerValue)stage),
+            name,
+            name);
+    };
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto sig = b.getFuncType(0, nullptr, i);
+        auto func = [&]()
+        {
+            auto f = b.createFunc();
+            f->setFullType(sig);
+            return f;
+        };
+        auto leaf = func();
+        auto relay = func();
+        auto unused = func();
+        IRFunc* roots[] = {func(), func(), func(), func()};
+        entry(b, roots[0], Stage::Vertex);
+        entry(b, roots[1], Stage::Vertex);
+        entry(b, roots[2], Stage::Fragment);
+        b.addDecoration(roots[2], kIROp_CudaKernelDecoration);
+        b.addDecoration(roots[3], kIROp_CudaKernelDecoration);
+        for (auto f : {leaf, unused})
+        {
+            b.setInsertInto(f);
+            b.emitBlock();
+            if (f == leaf)
+                b.emitCallInst(i, relay, 0, nullptr);
+            b.emitReturn(b.emitGetCurrentStage());
+        }
+        b.setInsertInto(relay);
+        b.emitBlock();
+        b.emitReturn(b.emitCallInst(i, leaf, 0, nullptr));
+        for (auto f : roots)
+        {
+            b.setInsertInto(f);
+            b.emitBlock();
+            b.emitCallInst(i, relay, 0, nullptr);
+            b.emitReturn(b.emitGetCurrentStage());
+        }
+        specializeStageSwitch(m);
+        int count = 0;
+        for (auto g : m->getGlobalInsts())
+            if (as<IRFunc>(g))
+                ++count;
+        std::cout << count << ' ' << int(unused->getFirstChild()->getFirstChild()->getOp()) << '\n';
+        auto callee = [](IRInst* f) { return f->getFirstChild()->getFirstChild()->getOperand(0); };
+        for (auto f : roots)
+        {
+            auto r = callee(f);
+            auto l = callee(r);
+            std::cout << (r == callee(roots[0])) << ' ' << (l == callee(callee(roots[0]))) << ' '
+                      << (callee(l) == r) << ' '
+                      << getIntVal(f->getFirstChild()->getLastChild()->getOperand(0)) << ' '
+                      << getIntVal(l->getFirstChild()->getLastChild()->getOperand(0)) << '\n';
+        }
+    }
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (int mode = 0; mode < 6; ++mode)
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        TargetRequest request(linkage, CodeGenTarget::HLSL);
+        auto& options = request.getOptionSet();
+        options.setProfile(Profile::lookUp("sm_6_0"));
+        options.set(CompilerOptionName::RestrictiveCapabilityCheck, mode == 1);
+        options.set(CompilerOptionName::IgnoreCapabilities, mode == 2);
+        CapabilitySet required(findCapabilityName(toSlice("_sm_6_6")));
+        request.setTargetCaps(mode == 3 ? required : CapabilitySet(Slang::CapabilityName::hlsl));
+        TargetProgram target(program, &request);
+        CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+        CodeGenContext context(&shared);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto v = b.getVoidType();
+        auto sig = b.getFuncType(0, nullptr, v);
+        auto helper = b.createFunc();
+        helper->setFullType(sig);
+        b.addNameHintDecoration(helper, toSlice("helper"));
+        auto caps = b.getCapabilityValue(required);
+        b.setInsertInto(helper);
+        b.emitBlock();
+        for (int n = 0; n < 2; ++n)
+            b.emitIntrinsicInst(v, kIROp_LateRequireCapability, 1, &caps)->sourceLoc =
+                loc(n ? 18 : 10);
+        b.emitReturn();
+        for (int n = 0; n < (mode == 5 ? 2 : 1); ++n)
+        {
+            b.setInsertInto(m->getModuleInst());
+            auto root = b.createFunc();
+            root->setFullType(sig);
+            root->sourceLoc = loc(n ? 18 : 0);
+            if (mode == 4)
+                b.addDecoration(root, kIROp_CudaKernelDecoration);
+            else
+                entry(b, root, Stage::Compute);
+            b.addNameHintDecoration(root, n ? toSlice("other") : toSlice("main"));
+            b.setInsertInto(root);
+            b.emitBlock();
+            b.emitCallInst(v, helper, 0, nullptr)->sourceLoc = loc(5);
+            b.emitReturn();
+        }
+        processLateRequireCapabilityInsts(m, &context, &sink);
+        std::cout << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(helper, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -6112,6 +6246,8 @@ int main(int argc, char** argv)
         return exerciseBufferAndCoop();
     if (argc == 2 && std::strcmp(argv[1], "ir-store-legalization") == 0)
         return exerciseStoreLegalization();
+    if (argc == 2 && std::strcmp(argv[1], "ir-stage-caps") == 0)
+        return exerciseStageCaps();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

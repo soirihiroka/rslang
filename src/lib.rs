@@ -222,6 +222,12 @@ pub mod ir_lower_l_value_cast;
 #[path = "../source/slang/ir-passes/slang-ir-legalize-image-subscript.rs"]
 pub mod ir_legalize_image_subscript;
 
+#[path = "../source/slang/ir-passes/slang-ir-specialize-stage-switch.rs"]
+pub mod ir_specialize_stage_switch;
+
+#[path = "../source/slang/ir-passes/slang-ir-late-require-capability.rs"]
+pub mod ir_late_require_capability;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 
