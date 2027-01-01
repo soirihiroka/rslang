@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-bind-existentials.h"
 #include "slang/ir-passes/slang-ir-lower-bit-cast.h"
 #include "slang/ir-passes/slang-ir-extract-value-from-type.h"
 #include "slang/ir-passes/slang-ir-ssa-register-allocate.h"
@@ -7929,6 +7930,125 @@ static int exerciseBitCasts()
     return 0;
 }
 
+static int exerciseExistentialSlots()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("slots.slang"),
+        String("first\nsecond\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto location = [&](int offset)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + offset); };
+    for (int mode = 0; mode < 5; mode++)
+    {
+        DiagnosticSink sink(&sources, nullptr);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto fp = b.getFloatType();
+        auto iface = b.createInterfaceType(0, nullptr);
+        auto wi = b.createWitnessTable(iface, i);
+        auto wf = b.createWitnessTable(iface, fp);
+        auto dynamic = b.getType(kIROp_DynamicType);
+        auto pair = b.createStructType();
+        b.createStructField(pair, b.createStructKey(), iface);
+        b.createStructField(pair, b.createStructKey(), iface);
+        auto global = b.createGlobalParam(iface);
+        b.addDecoration(global, kIROp_BindExistentialSlotsDecoration, i, wi);
+        auto aggregate = b.createGlobalParam(pair);
+        b.addDecoration(aggregate, kIROp_BindExistentialSlotsDecoration, i, wi, fp, wf);
+        auto other = b.createGlobalParam(iface);
+        b.addDecoration(other, kIROp_BindExistentialSlotsDecoration, dynamic, wi);
+        auto plain = b.createGlobalParam(iface);
+        auto rated = b.createGlobalParam(b.getRateQualifiedType(b.getConstExprRate(), pair));
+        b.addDecoration(rated, kIROp_BindExistentialSlotsDecoration, i, wi, fp, wf);
+        auto raw = b.createGlobalParam(nullptr);
+        if (mode == 4)
+            b.addDecoration(raw, kIROp_BindExistentialSlotsDecoration);
+        else
+            b.addDecoration(raw, kIROp_BindExistentialSlotsDecoration, fp, wf);
+        auto name = b.getStringValue(toSlice("main"));
+        auto stage = b.getIntValue((IRIntegerValue)Stage::Compute);
+        auto f = b.createFunc();
+        IRType* types[] = {iface, i, pair, iface, iface, iface, iface};
+        f->setFullType(b.getFuncType(7, types, iface));
+        b.addDecoration(f, kIROp_DependsOnDecoration, global);
+        if (mode != 3)
+            b.addDecoration(f, kIROp_EntryPointDecoration, stage, name, name);
+        IRInst* args[] = {fp, wf, i, wi, fp, wf, dynamic, wi};
+        if (mode != 1)
+            b.addDecoration(f, kIROp_BindExistentialSlotsDecoration, args, mode == 2 ? 5 : 8);
+        using Kind = LayoutResourceKind;
+        auto layout = [&](int count, int offset)
+        {
+            List<IRInst*> attrs;
+            if (count)
+                attrs.add(
+                    b.getTypeSizeAttr(Kind::ExistentialTypeParam, LayoutSize::fromRaw(count)));
+            auto type = b.getTypeLayout(kIROp_TypeLayoutBase, attrs);
+            List<IRInst*> values;
+            values.add(type);
+            if (offset >= 0)
+                values.add(b.getVarOffsetAttr(Kind::ExistentialTypeParam, offset));
+            return b.getVarLayout(values);
+        };
+        auto single = layout(1, 9);
+        auto multi = layout(2, 45);
+        auto noOffset = layout(1, -1);
+        auto noSize = layout(0, 19);
+        IRInst* fields[] = {global, single};
+        b.getAttr(kIROp_StructFieldLayoutAttr, 2, fields);
+        List<IRInst*> layoutArgs;
+        layoutArgs.add(global);
+        b.getTypeLayout(kIROp_PointerTypeLayout, layoutArgs);
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto a = b.emitParam(iface);
+        b.addLayoutDecoration(a, single);
+        a->sourceLoc = location(0);
+        auto unused = b.emitParam(i);
+        auto c = b.emitParam(pair);
+        b.addLayoutDecoration(c, multi);
+        c->sourceLoc = location(6);
+        auto d = b.emitParam(iface);
+        b.addLayoutDecoration(d, noOffset);
+        auto e = b.emitParam(iface);
+        b.addLayoutDecoration(e, single->getTypeLayout());
+        auto g = b.emitParam(iface);
+        b.addLayoutDecoration(g, noSize);
+        auto last = b.emitParam(iface);
+        b.addLayoutDecoration(last, single);
+        IRInst* inputs[] =
+            {global, a, global, aggregate, c, a, other, plain, d, e, g, last, unused};
+        b.emitMakeTuple(13, inputs);
+        auto first = b.emitBitCast(i, raw);
+        auto second = b.emitBitCast(fp, raw);
+        b.emitBitCast(i, rated);
+        b.emitReturn(a);
+        if (mode == 4)
+            b.addDecoration(plain, kIROp_BindExistentialSlotsDecoration);
+        bool aborted = false;
+        try
+        {
+            bindExistentialSlots(m, &sink);
+        }
+        catch (const AbortCompilationException&)
+        {
+            aborted = true;
+        }
+        for (auto use = raw->firstUse; use; use = use->nextUse)
+            std::cout << (use->getUser() == first ? 'a' : use->getUser() == second ? 'b' : 'w');
+        std::cout << aborted << ' ' << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -7993,6 +8113,8 @@ int main(int argc, char** argv)
         return exerciseValueExtraction();
     if (argc == 2 && std::strcmp(argv[1], "ir-bit-casts") == 0)
         return exerciseBitCasts();
+    if (argc == 2 && std::strcmp(argv[1], "ir-bind-existentials") == 0)
+        return exerciseExistentialSlots();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

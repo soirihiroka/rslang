@@ -2961,8 +2961,10 @@ impl IrBuilder<'_> {
     ) -> Result<InstId, IrError> {
         self.transact(|builder| {
             let uint64 = builder.get_type(IrOp::UInt64Type, &[])?;
-            let access = builder.get_int_value(uint64, access as i64)?;
+            // The pinned Linux getPtrType call evaluates the address-space
+            // argument first. Keep that order for newly hoisted literals.
             let address_space = builder.get_int_value(uint64, address_space as i64)?;
+            let access = builder.get_int_value(uint64, access as i64)?;
             builder.get_pointer_type_with_operands(
                 op,
                 value,
@@ -3088,14 +3090,16 @@ impl IrBuilder<'_> {
 
     pub fn get_bind_existentials_type(
         &mut self,
-        base: InstId,
+        base: impl Into<Option<InstId>>,
         slots: &[Option<InstId>],
     ) -> Result<InstId, IrError> {
+        let base = base.into();
         self.transact(|builder| {
             if slots.is_empty() {
-                return Ok(base);
+                return base.ok_or(IrError::InvalidOperand);
             }
-            if matches!(slots, [_, _, ..])
+            if let Some(base) = base
+                && matches!(slots, [_, _, ..])
                 && builder
                     .module
                     .match_through_attributed_type(Some(base), |op| op == IrOp::InterfaceType)?
@@ -3107,7 +3111,7 @@ impl IrBuilder<'_> {
             builder.create_inst(
                 IrOp::BindExistentialsType,
                 Some(type_kind),
-                &[Some(base)],
+                &[base],
                 &[slots],
             )
         })
@@ -5425,18 +5429,20 @@ impl IrBuilder<'_> {
 
     pub fn emit_wrap_existential(
         &mut self,
-        ty: InstId,
+        ty: impl Into<Option<InstId>>,
         value: InstId,
         slots: &[Option<InstId>],
     ) -> Result<InstId, IrError> {
+        let ty = ty.into();
         self.transact(|builder| {
             if slots.is_empty() {
                 return Ok(value);
             }
-            if builder
-                .module
-                .match_through_attributed_type(Some(ty), |op| op.main_op() == IrOp::InterfaceType)?
-                .is_some()
+            if let Some(ty) = ty
+                && builder
+                    .module
+                    .match_through_attributed_type(Some(ty), |op| op.main_op() == IrOp::InterfaceType)?
+                    .is_some()
                 && let [concrete, witness, ..] = slots
             {
                 let concrete = concrete.ok_or(IrError::InvalidOperand)?;
@@ -5448,7 +5454,7 @@ impl IrBuilder<'_> {
             }
             builder.emit_with_operand_lists(
                 IrOp::WrapExistential,
-                Some(ty),
+                ty,
                 &[Some(value)],
                 &[slots],
             )

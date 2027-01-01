@@ -12926,3 +12926,172 @@ fn native_and_rust_match_bit_cast_lowering() -> Result<(), crate::ir::IrDiagnost
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_existential_bindings() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrDiagnosticError, IrError, LayoutResourceKind as Kind, LayoutSize},
+        ir_bind_existentials::bind_existential_slots,
+        profile::Stage,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"slots.slang".to_vec()),
+        b"first\nsecond\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let location = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    for mode in 0..5 {
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let fp = b.get_type(IrOp::FloatType, &[])?;
+        let iface = b.create_interface_type(&[])?;
+        let wi = b.create_witness_table(iface, Some(i))?;
+        let wf = b.create_witness_table(iface, Some(fp))?;
+        let dynamic = b.get_type(IrOp::DynamicType, &[])?;
+        let pair = b.create_struct_type()?;
+        for _ in 0..2 {
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(pair), key, iface)?;
+        }
+        let global = b.create_global_param(Some(iface))?;
+        b.add_decoration(
+            global,
+            IrOp::BindExistentialSlotsDecoration,
+            &[i, wi].map(Some),
+        )?;
+        let aggregate = b.create_global_param(Some(pair))?;
+        b.add_decoration(
+            aggregate,
+            IrOp::BindExistentialSlotsDecoration,
+            &[i, wi, fp, wf].map(Some),
+        )?;
+        let other = b.create_global_param(Some(iface))?;
+        b.add_decoration(
+            other,
+            IrOp::BindExistentialSlotsDecoration,
+            &[dynamic, wi].map(Some),
+        )?;
+        let plain = b.create_global_param(Some(iface))?;
+        let rate = b.get_type(IrOp::ConstExprRate, &[])?;
+        let qualified = b.get_rate_qualified_type(rate, pair)?;
+        let rated = b.create_global_param(Some(qualified))?;
+        b.add_decoration(rated, IrOp::BindExistentialSlotsDecoration, &[i, wi, fp, wf].map(Some))?;
+        let raw = b.create_global_param(None)?;
+        let raw_args = [fp, wf].map(Some);
+        b.add_decoration(raw, IrOp::BindExistentialSlotsDecoration, if mode == 4 { &[] } else { &raw_args })?;
+        let name = b.get_string_value(b"main")?;
+        let stage = b.get_default_int_value(i64::from(Stage::Compute.raw()))?;
+        let f = b.create_func()?;
+        let ty = b.get_func_type(iface, &[iface, i, pair, iface, iface, iface, iface], None)?;
+        b.set_full_type(f, ty)?;
+        b.add_decoration(f, IrOp::DependsOnDecoration, &[Some(global)])?;
+        if mode != 3 {
+            b.add_decoration(
+                f,
+                IrOp::EntryPointDecoration,
+                &[stage, name, name].map(Some),
+            )?;
+        }
+        let args = [fp, wf, i, wi, fp, wf, dynamic, wi].map(Some);
+        if mode != 1 {
+            b.add_decoration(
+                f,
+                IrOp::BindExistentialSlotsDecoration,
+                &args[..if mode == 2 { 5 } else { 8 }],
+            )?;
+        }
+        let mut layout = |count: usize, offset: Option<usize>| -> Result<InstId, IrError> {
+            let mut attrs = Vec::new();
+            if count > 0 {
+                attrs.push(Some(b.get_type_size_attr(
+                    Kind::ExistentialTypeParam,
+                    LayoutSize::from_raw(count),
+                )?));
+            }
+            let ty = b.get_type_layout(IrOp::TypeLayoutBase, &attrs)?;
+            let mut values = vec![Some(ty)];
+            if let Some(offset) = offset {
+                values.push(Some(b.get_var_offset_attr(
+                    Kind::ExistentialTypeParam,
+                    offset,
+                    0,
+                )?));
+            }
+            b.get_var_layout(&values)
+        };
+        let single = layout(1, Some(9))?;
+        let multi = layout(2, Some(45))?;
+        let no_offset = layout(1, None)?;
+        let no_size = layout(0, Some(19))?;
+        b.get_attr(IrOp::StructFieldLayoutAttr, &[global, single].map(Some))?;
+        b.get_type_layout(IrOp::PointerTypeLayout, &[Some(global)])?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let a = b.emit_param(Some(iface))?;
+        b.add_layout_decoration(a, Some(single))?;
+        b.set_inst_source_loc(a, location(0))?;
+        let unused = b.emit_param(Some(i))?;
+        let c = b.emit_param(Some(pair))?;
+        b.add_layout_decoration(c, Some(multi))?;
+        b.set_inst_source_loc(c, location(6))?;
+        let d = b.emit_param(Some(iface))?;
+        b.add_layout_decoration(d, Some(no_offset))?;
+        let e = b.emit_param(Some(iface))?;
+        b.add_layout_decoration(e, Some(b.module().var_layout_type(single)?))?;
+        let g = b.emit_param(Some(iface))?;
+        b.add_layout_decoration(g, Some(no_size))?;
+        let last = b.emit_param(Some(iface))?;
+        b.add_layout_decoration(last, Some(single))?;
+        b.emit_make_tuple_inferred(&[
+            global, a, global, aggregate, c, a, other, plain, d, e, g, last, unused,
+        ])?;
+        let first = b.emit_bit_cast(i, raw)?;
+        let second = b.emit_bit_cast(fp, raw)?;
+        b.emit_bit_cast(i, rated)?;
+        b.emit_return_value(Some(a))?;
+        if mode == 4 {
+            b.add_decoration(plain, IrOp::BindExistentialSlotsDecoration, &[])?;
+        }
+        let aborted = match bind_existential_slots(&mut m, &mut sink) {
+            Ok(()) => false,
+            Err(IrDiagnosticError::Emission(_)) => true,
+            Err(e) => return Err(e),
+        };
+        for edge in m.uses(raw)? {
+            output.push(if edge.user == first {
+                b'a'
+            } else if edge.user == second {
+                b'b'
+            } else {
+                b'w'
+            });
+        }
+        writeln!(output, "{} {}", u8::from(aborted), sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-bind-existentials")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
