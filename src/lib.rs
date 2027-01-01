@@ -435,6 +435,9 @@ pub mod ir_synthesize_active_mask;
 #[path = "../source/slang/ir-passes/slang-ir-use-uninitialized-values.rs"]
 pub mod ir_use_uninitialized_values;
 
+#[path = "../source/slang/ir-passes/slang-ir-legalize-resource-globals.rs"]
+pub mod ir_legalize_resource_globals;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

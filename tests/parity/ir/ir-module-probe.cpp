@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-legalize-resource-globals.h"
 #include "slang/ir-passes/slang-ir-use-uninitialized-values.h"
 #include "slang/ir-passes/slang-ir-synthesize-active-mask.h"
 #include "slang/ir-passes/slang-ir-ray-tracing-legalize.h"
@@ -16432,6 +16433,383 @@ static int exerciseUninitializedUses()
     return 0;
 }
 
+static int exerciseResourceGlobals()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("resource.slang"),
+        "global\nentry\nhelper\ncall\nread\nwrite\n");
+    auto start = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto loc = [&](int offset) { return SourceLoc::fromRaw(start.getRaw() + offset); };
+    for (int mode = 0; mode < 73; mode++)
+        for (int check = 0; check < 2; check++)
+        {
+            std::cout << "case " << mode << " " << check << "\n" << std::flush;
+            DiagnosticSink sink(&sources, nullptr);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            auto root = m->getModuleInst();
+            b.setInsertInto(root);
+            IRType* i = b.getIntType();
+            auto zero = b.getIntValue(0);
+            auto one = b.getIntValue(1);
+            auto truth = b.getBoolValue(true);
+            IRType* s = mode == 0 ? i : b.getType(kIROp_SamplerStateType);
+            bool array = mode >= 44 && mode <= 48;
+            IRType* ty = array ? static_cast<IRType*>(b.getArrayType(s, b.getIntValue(2))) : s;
+            auto input = b.createGlobalParam(ty);
+            b.addNameHintDecoration(input, toSlice("input"));
+            auto object = b.createGlobalParam(s);
+            b.addNameHintDecoration(object, toSlice("element"));
+            auto makeGlobal = [&](UnownedStringSlice name)
+            {
+                auto g = b.createGlobalVar(ty);
+                g->sourceLoc = loc(0);
+                b.addNameHintDecoration(g, name);
+                if (mode != 1)
+                    b.addDecoration(g, kIROp_FileOrNamespaceScopeMutableVarDecoration);
+                return g;
+            };
+            auto g = makeGlobal(toSlice("state"));
+            IRGlobalVar* second = nullptr;
+            if (mode == 20 || mode == 21 || mode == 59 || mode == 65)
+                second = makeGlobal(toSlice("more"));
+            if (mode == 6 || mode == 21 || mode == 60)
+                b.addDecoration(g, kIROp_UninitializedGlobalCheckFoundPossibleWriteDecoration);
+            auto sig = b.getFuncType(0, nullptr, i);
+            auto main = b.createFunc();
+            main->setFullType(sig);
+            main->sourceLoc = loc(7);
+            b.addNameHintDecoration(main, toSlice("main"));
+            if (mode == 9 || mode == 67)
+                b.addDecoration(main, kIROp_CudaKernelDecoration);
+            else
+            {
+                auto name = b.getStringValue(toSlice("main"));
+                b.addDecoration(
+                    main,
+                    kIROp_EntryPointDecoration,
+                    b.getIntValue((IRIntegerValue)Stage::Compute),
+                    name,
+                    name);
+            }
+            b.setInsertInto(main);
+            auto entry = b.emitBlock();
+            auto read = [&](IRInst* p)
+            {
+                auto v = b.emitLoad(p);
+                v->sourceLoc = loc(25);
+                return v;
+            };
+            auto write = [&](IRInst* p, IRInst* v)
+            {
+                auto st = b.emitStore(p, v);
+                st->sourceLoc = loc(30);
+            };
+            auto call = [&](IRFunc* f, IRInst* arg = nullptr)
+            {
+                auto c = b.emitCallInst(i, f, arg ? 1 : 0, &arg);
+                c->sourceLoc = loc(20);
+                b.addNameHintDecoration(c, toSlice("invoke"));
+                return c;
+            };
+            IRInst* result = zero;
+            if (mode >= 70)
+            {
+                IRInst* address = b.emitBitCast(b.getPtrType(i), g);
+                IRInst* args[] = {address, one};
+                if (mode == 70)
+                    b.emitAtomicStore(address, one, zero)->sourceLoc = loc(30);
+                result = b.emitIntrinsicInst(
+                    i,
+                    mode == 72 ? kIROp_AtomicAdd : kIROp_AtomicLoad,
+                    mode == 72 ? 2 : 1,
+                    args);
+                result->sourceLoc = loc(25);
+            }
+            else if (mode == 66 || mode == 67 || mode == 69)
+            {
+                read(g);
+                b.setInsertInto(root);
+                auto launcher = b.createFunc();
+                launcher->setFullType(sig);
+                b.setInsertInto(launcher);
+                b.emitBlock();
+                if (mode == 67)
+                    b.emitCudaKernelLaunch(main, one, one, zero, nullptr);
+                else
+                {
+                    IRInst* extra = main;
+                    b.emitDispatchKernelInst(i, main, one, one, mode == 69 ? 1 : 0, &extra);
+                }
+                b.emitReturn(zero);
+                b.setInsertInto(entry);
+            }
+            else if (mode < 10)
+            {
+                if (mode == 5)
+                    read(g);
+                if ((mode >= 3 && mode <= 5) || mode == 9)
+                    write(g, input);
+                if (mode == 7)
+                {
+                    IRInst* arg = g;
+                    b.emitIntrinsicInst(b.getBoolType(), kIROp_IsInt, 1, &arg);
+                }
+                else if (mode != 3 && mode != 8)
+                    read(g);
+            }
+            else if (
+                (mode >= 10 && mode <= 23) || (mode >= 30 && mode <= 33) || mode == 65 ||
+                mode == 68)
+            {
+                b.setInsertInto(root);
+                auto f = b.createFunc();
+                f->setFullType(sig);
+                f->sourceLoc = loc(13);
+                b.addNameHintDecoration(f, toSlice("helper"));
+                if (mode == 68)
+                {
+                    auto src =
+                        b.emitDebugSource(toSlice("resource.slang"), toSlice("helper"), false);
+                    auto scope = b.emitDebugFunction(
+                        b.getStringValue(toSlice("helper")),
+                        one,
+                        zero,
+                        src,
+                        sig);
+                    b.addDecoration(f, kIROp_DebugFuncDecoration, scope);
+                }
+                if (mode == 30 || mode == 33)
+                    b.addDecoration(f, kIROp_KeepAliveDecoration);
+                if (mode == 31 || mode == 33)
+                    b.addTargetIntrinsicDecoration(f, CapabilitySet(), toSlice("native"));
+                b.setInsertInto(f);
+                auto body = b.emitBlock();
+                if (mode == 12 || mode == 23)
+                    read(g);
+                if (mode == 14 || mode == 15 || mode == 16 || mode == 17 || mode == 65)
+                {
+                    auto a = b.emitBlock();
+                    auto other = b.emitBlock();
+                    auto end = b.emitBlock();
+                    b.setInsertInto(body);
+                    b.emitIfElse(truth, a, other, end);
+                    b.setInsertInto(a);
+                    write(g, input);
+                    b.emitBranch(end);
+                    b.setInsertInto(other);
+                    if (mode == 15)
+                        write(g, input);
+                    if (mode == 16)
+                        b.emitUnreachable();
+                    else
+                        b.emitBranch(end);
+                    b.setInsertInto(end);
+                    if (mode == 17)
+                        read(g);
+                }
+                else if (mode == 22)
+                {
+                    IRInst* arg = g;
+                    b.emitIntrinsicInst(b.getBoolType(), kIROp_IsInt, 1, &arg);
+                }
+                else
+                {
+                    if (mode == 11 || mode == 12 || mode == 13 || mode == 18 || mode == 20 ||
+                        mode == 23)
+                        write(g, input);
+                    if (mode != 11 && mode != 18 && mode != 20)
+                        read(g);
+                    if (mode == 23)
+                        call(f);
+                }
+                if (second)
+                {
+                    read(second);
+                    if (mode != 20)
+                        write(second, input);
+                }
+                if (mode == 32)
+                    b.emitGenericAsm(toSlice("native"));
+                else
+                    b.emitReturn(zero);
+                if (mode == 18 || mode == 19 || mode == 65)
+                {
+                    b.setInsertInto(root);
+                    auto mid = b.createFunc();
+                    mid->setFullType(sig);
+                    b.setInsertInto(mid);
+                    b.emitBlock();
+                    if (mode == 19)
+                        write(g, input);
+                    b.emitReturn(call(f));
+                    f = mid;
+                }
+                b.setInsertInto(entry);
+                result = call(f);
+                if (mode == 21)
+                    result = b.emitAdd(i, result, call(f));
+                if (mode == 11 || mode == 14 || mode == 15 || mode == 16 || mode == 18 ||
+                    mode == 20 || mode == 65)
+                    read(g);
+            }
+            else if (mode < 37)
+            {
+                if (mode == 24 || mode == 29)
+                    b.addDecoration(g, kIROp_PublicDecoration);
+                if (mode == 25)
+                    b.addDecoration(g, kIROp_KeepAliveDecoration);
+                if (mode == 26 || mode == 29)
+                {
+                    b.setInsertInto(root);
+                    read(g);
+                    b.setInsertInto(entry);
+                }
+                if (mode == 27 || mode == 29)
+                    b.addDependsOnDecoration(main, g);
+                if (mode == 28)
+                {
+                    auto decor = g->findDecoration<IRNameHintDecoration>();
+                    b.addDependsOnDecoration(main, decor);
+                }
+                if (mode == 34)
+                    b.addDecoration(main, kIROp_PatchConstantFuncDecoration, main);
+                if (mode == 35)
+                    b.addTargetIntrinsicDecoration(main, CapabilitySet(), toSlice("native"));
+                if (mode == 36)
+                    b.addDecoration(main, kIROp_DispatchFuncDecoration, main);
+                read(g);
+            }
+            else if (mode < 44)
+            {
+                IRInst* address = g;
+                if (mode == 37 || mode == 38)
+                    address = b.emitGetOffsetPtr(g, mode == 37 ? zero : one);
+                if (mode == 39)
+                    address = b.emitBitCast(g->getFullType(), g);
+                if (mode == 40)
+                    address = b.emitBitCast(b.getPtrType(i), g);
+                if (mode == 41)
+                {
+                    IRInst* arg = g;
+                    address = b.emitIntrinsicInst(g->getFullType(), kIROp_OutImplicitCast, 1, &arg);
+                }
+                if (mode == 42)
+                {
+                    auto dst = b.emitVar(g->getFullType());
+                    write(dst, g);
+                }
+                if (mode == 43)
+                {
+                    IRInst* arg = g;
+                    address =
+                        b.emitIntrinsicInst(g->getFullType(), kIROp_InOutImplicitCast, 1, &arg);
+                }
+                if (address != g)
+                    address->sourceLoc = loc(13);
+                read(address);
+                if (mode == 41 || mode == 43)
+                    write(address, input);
+            }
+            else if (array)
+            {
+                if (mode == 45)
+                    write(g, input);
+                auto part = b.emitElementAddress(g, zero);
+                if (mode != 47)
+                    write(part, object);
+                if (mode == 48)
+                    write(g, input);
+                if (mode != 46)
+                    read(part);
+            }
+            else if (mode <= 60)
+            {
+                b.setInsertInto(root);
+                auto op = mode == 49                 ? kIROp_OutParamType
+                          : mode == 50 || mode == 59 ? kIROp_BorrowInOutParamType
+                          : mode == 51               ? kIROp_RefParamType
+                          : mode == 56               ? kIROp_PtrType
+                          : mode == 58               ? kIROp_ByValueBorrowInParamType
+                                                     : kIROp_BorrowInParamType;
+                IRType* param = b.getType(op, s);
+                auto f = b.createFunc();
+                f->setFullType(b.getFuncType(1, &param, i));
+                f->sourceLoc = loc(13);
+                b.addNameHintDecoration(f, toSlice("touch"));
+                if (mode == 57)
+                    b.addTargetIntrinsicDecoration(f, CapabilitySet(), toSlice("native"));
+                if (mode != 55)
+                {
+                    b.setInsertInto(f);
+                    b.emitBlock();
+                    auto p = b.emitParam(param);
+                    if (mode != 49)
+                        read(p);
+                    if (mode == 49 || mode == 50 || mode == 51 || mode == 54)
+                        write(p, input);
+                    if (mode == 53 || mode == 54 || mode == 60)
+                        read(g);
+                    if (mode == 59)
+                        write(second, input);
+                    if (mode == 56)
+                    {
+                        auto dst = b.emitVar(param);
+                        write(dst, p);
+                    }
+                    b.emitReturn(zero);
+                }
+                b.setInsertInto(entry);
+                result = call(f, g);
+                read(g);
+            }
+            else
+            {
+                if (mode == 61)
+                    b.addDependsOnDecoration(g, g);
+                if (mode == 62)
+                {
+                    b.addDecoration(g, kIROp_ExternCDecoration);
+                    read(g);
+                }
+                if (mode == 63)
+                {
+                    auto left = b.emitBlock();
+                    auto right = b.emitBlock();
+                    auto end = b.emitBlock();
+                    b.setInsertInto(entry);
+                    b.emitIfElse(truth, left, right, end);
+                    b.setInsertInto(left);
+                    write(g, input);
+                    b.emitBranch(end);
+                    b.setInsertInto(right);
+                    b.emitBranch(end);
+                    b.setInsertInto(end);
+                    read(g);
+                }
+                if (mode == 64)
+                {
+                    auto p = b.emitGetOffsetPtr(g, zero);
+                    write(p, input);
+                    read(g);
+                }
+            }
+            b.emitReturn(result);
+            legalizeResourceGlobalVars(m, CapabilitySet(), check != 0, &sink);
+            std::cout << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            for (auto inst : m->getGlobalInsts())
+                if (as<IRFunc>(inst) || as<IRGlobalVar>(inst) || as<IRLoad>(inst) ||
+                    as<IRDebugFunction>(inst))
+                    showFunction(inst, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -16588,6 +16966,8 @@ int main(int argc, char** argv)
         return exerciseActiveMask();
     if (argc == 2 && std::strcmp(argv[1], "ir-uninitialized-uses") == 0)
         return exerciseUninitializedUses();
+    if (argc == 2 && std::strcmp(argv[1], "ir-resource-globals") == 0)
+        return exerciseResourceGlobals();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

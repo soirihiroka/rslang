@@ -24099,3 +24099,437 @@ fn native_and_rust_match_uninitialized_uses() -> Result<(), crate::ir::IrDiagnos
     assert!(rows.next().is_none());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_resource_globals() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        capability::CapabilitySet,
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_legalize_resource_globals::legalize_resource_global_vars,
+        profile::Stage,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"resource.slang".to_vec()),
+        b"global\nentry\nhelper\ncall\nread\nwrite\n",
+    );
+    let start = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let loc = |offset: u32| SourceLoc::from_raw(start.raw() + offset);
+    let mut output = Vec::new();
+    let caps = CapabilitySet::default();
+    for mode in 0..73 {
+        for check in 0..2 {
+            writeln!(output, "case {mode} {check}").unwrap();
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let zero = b.get_default_int_value(0)?;
+            let one = b.get_default_int_value(1)?;
+            let truth = b.get_bool_value(true)?;
+            let s = if mode == 0 {
+                i
+            } else {
+                b.get_type(IrOp::SamplerStateType, &[])?
+            };
+            let array = (44..=48).contains(&mode);
+            let ty = if array {
+                let n = b.get_default_int_value(2)?;
+                b.get_array_type(s, Some(n), None)?
+            } else {
+                s
+            };
+            let input = b.create_global_param(Some(ty))?;
+            b.add_name_hint_decoration(input, b"input")?;
+            let object = b.create_global_param(Some(s))?;
+            b.add_name_hint_decoration(object, b"element")?;
+            let make_global = |b: &mut IrBuilder<'_>, name: &[u8]| -> Result<_, IrError> {
+                let g = b.create_global_var(ty, None)?;
+                b.set_inst_source_loc(g, loc(0))?;
+                b.add_name_hint_decoration(g, name)?;
+                if mode != 1 {
+                    b.add_decoration(g, IrOp::FileOrNamespaceScopeMutableVarDecoration, &[])?;
+                }
+                Ok(g)
+            };
+            let g = make_global(&mut b, b"state")?;
+            let second = if matches!(mode, 20 | 21 | 59 | 65) {
+                Some(make_global(&mut b, b"more")?)
+            } else {
+                None
+            };
+            if matches!(mode, 6 | 21 | 60) {
+                b.add_decoration(
+                    g,
+                    IrOp::UninitializedGlobalCheckFoundPossibleWriteDecoration,
+                    &[],
+                )?;
+            }
+            let sig = b.get_func_type(i, &[], None)?;
+            let main = b.create_func()?;
+            b.set_full_type(main, sig)?;
+            b.set_inst_source_loc(main, loc(7))?;
+            b.add_name_hint_decoration(main, b"main")?;
+            if mode == 9 || mode == 67 {
+                b.add_decoration(main, IrOp::CudaKernelDecoration, &[])?;
+            } else {
+                let name = b.get_string_value(b"main")?;
+                let stage = b.get_default_int_value(i64::from(Stage::Compute.raw()))?;
+                b.add_decoration(
+                    main,
+                    IrOp::EntryPointDecoration,
+                    &[stage, name, name].map(Some),
+                )?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(main));
+            let entry = b.emit_block()?;
+            let read = |b: &mut IrBuilder<'_>, p| -> Result<_, IrError> {
+                let v = b.emit_load(p)?;
+                b.set_inst_source_loc(v, loc(25))?;
+                Ok(v)
+            };
+            let write = |b: &mut IrBuilder<'_>, p, v: InstId| -> Result<_, IrError> {
+                let st = b.emit_store(p, v)?;
+                b.set_inst_source_loc(st, loc(30))
+            };
+            let call = |b: &mut IrBuilder<'_>, f, arg: Option<InstId>| -> Result<_, IrError> {
+                let c = b.emit_call(Some(i), f, &[arg][..usize::from(arg.is_some())])?;
+                b.set_inst_source_loc(c, loc(20))?;
+                b.add_name_hint_decoration(c, b"invoke")?;
+                Ok(c)
+            };
+            let mut result = zero;
+            if mode >= 70 {
+                let ty = b.get_type(IrOp::PtrType, &[Some(i)])?;
+                let address = b.emit_bit_cast(ty, g)?;
+                if mode == 70 {
+                    let store = b.emit_atomic_store(address, one, zero)?;
+                    b.set_inst_source_loc(store, loc(30))?;
+                }
+                let args = [Some(address), Some(one)];
+                result = b.emit_inst(
+                    if mode == 72 {
+                        IrOp::AtomicAdd
+                    } else {
+                        IrOp::AtomicLoad
+                    },
+                    Some(i),
+                    &args[..if mode == 72 { 2 } else { 1 }],
+                )?;
+                b.set_inst_source_loc(result, loc(25))?;
+            } else if matches!(mode, 66 | 67 | 69) {
+                read(&mut b, g)?;
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let launcher = b.create_func()?;
+                b.set_full_type(launcher, sig)?;
+                b.set_insert_location(InsertLocation::AtEnd(launcher));
+                b.emit_block()?;
+                if mode == 67 {
+                    b.emit_cuda_kernel_launch(main, one, one, zero, None)?;
+                } else {
+                    b.emit_dispatch_kernel(
+                        Some(i),
+                        main,
+                        one,
+                        one,
+                        &[Some(main)][..usize::from(mode == 69)],
+                    )?;
+                }
+                b.emit_return_value(Some(zero))?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+            } else if mode < 10 {
+                if mode == 5 {
+                    read(&mut b, g)?;
+                }
+                if matches!(mode, 3..=5 | 9) {
+                    write(&mut b, g, input)?;
+                }
+                if mode == 7 {
+                    let flag = b.get_type(IrOp::BoolType, &[])?;
+                    b.emit_inst(IrOp::IsInt, Some(flag), &[Some(g)])?;
+                } else if mode != 3 && mode != 8 {
+                    read(&mut b, g)?;
+                }
+            } else if matches!(mode,10..=23|30..=33|65|68) {
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let mut f = b.create_func()?;
+                b.set_full_type(f, sig)?;
+                b.set_inst_source_loc(f, loc(13))?;
+                b.add_name_hint_decoration(f, b"helper")?;
+                if mode == 68 {
+                    let src = b.emit_debug_source(b"resource.slang", b"helper", false)?;
+                    let name = b.get_string_value(b"helper")?;
+                    let scope = b.emit_debug_function(name, one, zero, src, sig, None)?;
+                    b.add_decoration(f, IrOp::DebugFuncDecoration, &[Some(scope)])?;
+                }
+                if mode == 30 || mode == 33 {
+                    b.add_decoration(f, IrOp::KeepAliveDecoration, &[])?;
+                }
+                if mode == 31 || mode == 33 {
+                    b.add_target_intrinsic_decoration(f, &caps, b"native", None)?;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(f));
+                let body = b.emit_block()?;
+                if mode == 12 || mode == 23 {
+                    read(&mut b, g)?;
+                }
+                if matches!(mode, 14..=17 | 65) {
+                    let a = b.emit_block()?;
+                    let other = b.emit_block()?;
+                    let end = b.emit_block()?;
+                    b.set_insert_location(InsertLocation::AtEnd(body));
+                    b.emit_if_else(truth, a, other, end)?;
+                    b.set_insert_location(InsertLocation::AtEnd(a));
+                    write(&mut b, g, input)?;
+                    b.emit_branch(end, &[])?;
+                    b.set_insert_location(InsertLocation::AtEnd(other));
+                    if mode == 15 {
+                        write(&mut b, g, input)?;
+                    }
+                    if mode == 16 {
+                        b.emit_unreachable()?;
+                    } else {
+                        b.emit_branch(end, &[])?;
+                    }
+                    b.set_insert_location(InsertLocation::AtEnd(end));
+                    if mode == 17 {
+                        read(&mut b, g)?;
+                    }
+                } else if mode == 22 {
+                    let flag = b.get_type(IrOp::BoolType, &[])?;
+                    b.emit_inst(IrOp::IsInt, Some(flag), &[Some(g)])?;
+                } else {
+                    if matches!(mode, 11..=13 | 18 | 20 | 23) {
+                        write(&mut b, g, input)?;
+                    }
+                    if !matches!(mode, 11 | 18 | 20) {
+                        read(&mut b, g)?;
+                    }
+                    if mode == 23 {
+                        call(&mut b, f, None)?;
+                    }
+                }
+                if let Some(second) = second {
+                    read(&mut b, second)?;
+                    if mode != 20 {
+                        write(&mut b, second, input)?;
+                    }
+                }
+                if mode == 32 {
+                    b.emit_generic_asm(b"native")?;
+                } else {
+                    b.emit_return_value(Some(zero))?;
+                }
+                if matches!(mode, 18 | 19 | 65) {
+                    b.set_insert_location(InsertLocation::AtEnd(root));
+                    let mid = b.create_func()?;
+                    b.set_full_type(mid, sig)?;
+                    b.set_insert_location(InsertLocation::AtEnd(mid));
+                    b.emit_block()?;
+                    if mode == 19 {
+                        write(&mut b, g, input)?;
+                    }
+                    let c = call(&mut b, f, None)?;
+                    b.emit_return_value(Some(c))?;
+                    f = mid;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                result = call(&mut b, f, None)?;
+                if mode == 21 {
+                    let c = call(&mut b, f, None)?;
+                    result = b.emit_add(i, result, c)?;
+                }
+                if matches!(mode, 11 | 14..=16 | 18 | 20 | 65) {
+                    read(&mut b, g)?;
+                }
+            } else if mode < 37 {
+                if mode == 24 || mode == 29 {
+                    b.add_decoration(g, IrOp::PublicDecoration, &[])?;
+                }
+                if mode == 25 {
+                    b.add_decoration(g, IrOp::KeepAliveDecoration, &[])?;
+                }
+                if mode == 26 || mode == 29 {
+                    b.set_insert_location(InsertLocation::AtEnd(root));
+                    read(&mut b, g)?;
+                    b.set_insert_location(InsertLocation::AtEnd(entry));
+                }
+                if mode == 27 || mode == 29 {
+                    b.add_decoration(main, IrOp::DependsOnDecoration, &[Some(g)])?;
+                }
+                if mode == 28 {
+                    let decor = b.module().find_decoration(g, IrOp::NameHintDecoration)?;
+                    b.add_decoration(main, IrOp::DependsOnDecoration, &[decor])?;
+                }
+                if mode == 34 {
+                    b.add_decoration(main, IrOp::PatchConstantFuncDecoration, &[Some(main)])?;
+                }
+                if mode == 35 {
+                    b.add_target_intrinsic_decoration(main, &caps, b"native", None)?;
+                }
+                if mode == 36 {
+                    b.add_decoration(main, IrOp::DispatchFuncDecoration, &[Some(main)])?;
+                }
+                read(&mut b, g)?;
+            } else if mode < 44 {
+                let mut address = g;
+                let ptr = b.module().require(g)?.full_type().unwrap();
+                if mode == 37 || mode == 38 {
+                    address = b.emit_get_offset_ptr(g, if mode == 37 { zero } else { one })?;
+                }
+                if mode == 39 {
+                    address = b.emit_bit_cast(ptr, g)?;
+                }
+                if mode == 40 {
+                    let dest = b.get_type(IrOp::PtrType, &[Some(i)])?;
+                    address = b.emit_bit_cast(dest, g)?;
+                }
+                if mode == 41 {
+                    address = b.emit_out_implicit_cast(ptr, g)?;
+                }
+                if mode == 42 {
+                    let dst = b.emit_var(ptr, None)?;
+                    write(&mut b, dst, g)?;
+                }
+                if mode == 43 {
+                    address = b.emit_in_out_implicit_cast(ptr, g)?;
+                }
+                if address != g {
+                    b.set_inst_source_loc(address, loc(13))?;
+                }
+                read(&mut b, address)?;
+                if mode == 41 || mode == 43 {
+                    write(&mut b, address, input)?;
+                }
+            } else if array {
+                if mode == 45 {
+                    write(&mut b, g, input)?;
+                }
+                let part = b.emit_element_address(g, zero)?;
+                if mode != 47 {
+                    write(&mut b, part, object)?;
+                }
+                if mode == 48 {
+                    write(&mut b, g, input)?;
+                }
+                if mode != 46 {
+                    read(&mut b, part)?;
+                }
+            } else if mode <= 60 {
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let op = match mode {
+                    49 => IrOp::OutParamType,
+                    50 | 59 => IrOp::BorrowInOutParamType,
+                    51 => IrOp::RefParamType,
+                    56 => IrOp::PtrType,
+                    58 => IrOp::ByValueBorrowInParamType,
+                    _ => IrOp::BorrowInParamType,
+                };
+                let param = b.get_type(op, &[Some(s)])?;
+                let f = b.create_func()?;
+                let ty = b.get_func_type(i, &[param], None)?;
+                b.set_full_type(f, ty)?;
+                b.set_inst_source_loc(f, loc(13))?;
+                b.add_name_hint_decoration(f, b"touch")?;
+                if mode == 57 {
+                    b.add_target_intrinsic_decoration(f, &caps, b"native", None)?;
+                }
+                if mode != 55 {
+                    b.set_insert_location(InsertLocation::AtEnd(f));
+                    b.emit_block()?;
+                    let p = b.emit_param(Some(param))?;
+                    if mode != 49 {
+                        read(&mut b, p)?;
+                    }
+                    if matches!(mode, 49..=51 | 54) {
+                        write(&mut b, p, input)?;
+                    }
+                    if matches!(mode, 53 | 54 | 60) {
+                        read(&mut b, g)?;
+                    }
+                    if mode == 59 {
+                        write(&mut b, second.unwrap(), input)?;
+                    }
+                    if mode == 56 {
+                        let dst = b.emit_var(param, None)?;
+                        write(&mut b, dst, p)?;
+                    }
+                    b.emit_return_value(Some(zero))?;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                result = call(&mut b, f, Some(g))?;
+                read(&mut b, g)?;
+            } else {
+                if mode == 61 {
+                    b.add_decoration(g, IrOp::DependsOnDecoration, &[Some(g)])?;
+                }
+                if mode == 62 {
+                    b.add_decoration(g, IrOp::ExternCDecoration, &[])?;
+                    read(&mut b, g)?;
+                }
+                if mode == 63 {
+                    let left = b.emit_block()?;
+                    let right = b.emit_block()?;
+                    let end = b.emit_block()?;
+                    b.set_insert_location(InsertLocation::AtEnd(entry));
+                    b.emit_if_else(truth, left, right, end)?;
+                    b.set_insert_location(InsertLocation::AtEnd(left));
+                    write(&mut b, g, input)?;
+                    b.emit_branch(end, &[])?;
+                    b.set_insert_location(InsertLocation::AtEnd(right));
+                    b.emit_branch(end, &[])?;
+                    b.set_insert_location(InsertLocation::AtEnd(end));
+                    read(&mut b, g)?;
+                }
+                if mode == 64 {
+                    let p = b.emit_get_offset_ptr(g, zero)?;
+                    write(&mut b, p, input)?;
+                    read(&mut b, g)?;
+                }
+            }
+            b.emit_return_value(Some(result))?;
+            legalize_resource_global_vars(&mut m, &caps, check != 0, &mut sink)
+                .unwrap_or_else(|e| panic!("mode {mode} check {check} {e:?}"));
+            writeln!(output, "{}", sink.error_count()).unwrap();
+            output.extend_from_slice(sink.output());
+            for inst in m.children(root)? {
+                if matches!(
+                    m.require(inst)?.op(),
+                    IrOp::Func | IrOp::GlobalVar | IrOp::Load | IrOp::DebugFunction
+                ) {
+                    show_function(&m, inst, &sources, &mut output);
+                }
+            }
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-resource-globals")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}
