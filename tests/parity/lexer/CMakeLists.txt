@@ -196,6 +196,7 @@ add_library(
     com-artifact-associated.cpp
     com-blob.cpp
     com-compression.cpp
+    com-downstream.cpp
     com-file-system.cpp
     com-profiler.cpp
     com-shared-library.cpp

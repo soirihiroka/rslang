@@ -9,6 +9,7 @@ use std::fmt;
 use crate::string_util::{parse_int, split_into_complete};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(C)]
 pub struct SemanticVersion {
     pub major: u16,
     pub minor: u16,

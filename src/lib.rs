@@ -90,6 +90,12 @@ pub mod diagnostic_sink;
 #[path = "../source/compiler-core/slang-doc-extractor.rs"]
 pub mod doc_extractor;
 
+#[path = "../source/compiler-core/slang-downstream-compiler.rs"]
+pub mod downstream_compiler;
+
+#[path = "../source/compiler-core/slang-downstream-compiler-set.rs"]
+pub mod downstream_compiler_set;
+
 #[path = "../source/slang/slang-diagnostics.rs"]
 pub mod diagnostics;
 
