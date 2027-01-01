@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "parity/lexer/writer-abi.rs"]
+mod writer_abi;
+
 use std::{
     cell::Cell,
     ffi::{CStr, CString, c_void},

@@ -730,6 +730,8 @@ fn file_from_descriptor(descriptor: libc::c_int, mode: &CStr) -> *mut libc::FILE
     file
 }
 
+pub(crate) use native::standard_stream;
+
 #[cfg(unix)]
 mod native {
     use super::*;

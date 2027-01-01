@@ -87,6 +87,9 @@ pub mod file_system;
 #[path = "../source/slang/serialization/slang-fossil.rs"]
 pub mod fossil;
 
+#[path = "../source/core/slang-hex-dump-util.rs"]
+pub mod hex_dump_util;
+
 #[path = "../source/slang/slang-hlsl-to-vulkan-layout-options.rs"]
 pub mod hlsl_to_vulkan_layout_options;
 
@@ -336,6 +339,9 @@ mod spirv_core_grammar_embed;
 #[path = "../source/slang/emission/slang-ir-spirv-snippet.rs"]
 pub mod spirv_snippet;
 
+#[path = "../source/core/slang-std-writers.rs"]
+pub mod std_writers;
+
 #[path = "../source/core/slang-stream.rs"]
 pub mod stream;
 
@@ -371,6 +377,9 @@ pub mod type_system_shared;
 
 #[path = "../source/core/slang-uint-set.rs"]
 pub mod uint_set;
+
+#[path = "../source/core/slang-writer.rs"]
+pub mod writer;
 
 #[path = "../source/core/slang-zip-file-system.rs"]
 pub mod zip_file_system;

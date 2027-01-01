@@ -171,6 +171,7 @@ add_library(
     com-compression.cpp
     com-file-system.cpp
     com-shared-library.cpp
+    com-writer.cpp
     persistent-cache.cpp
     repro-validator.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-repro-validator.cpp

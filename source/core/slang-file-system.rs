@@ -210,12 +210,16 @@ fn os_load_file(path: &[u8]) -> Result<ComPtr<SlangBlob>, SlangResult> {
     Ok(unsafe { RawBlob::move_create(&mut allocation) })
 }
 
-fn calculate_file_identity(path: &[u8], contents: &[u8]) -> Vec<u8> {
-    // The pinned StableHashCode64 operates on the underlying platform's char values.
-    let hash = contents.iter().fold(0_u64, |hash, &byte| {
+// Both stable hashes in slang-stable-hash.h operate on platform char values.
+pub(crate) fn stable_hash_code_64(contents: &[u8]) -> u64 {
+    contents.iter().fold(0_u64, |hash, &byte| {
         hash.wrapping_mul(65_599)
             .wrapping_add((byte as c_char) as u64)
-    });
+    })
+}
+
+fn calculate_file_identity(path: &[u8], contents: &[u8]) -> Vec<u8> {
+    let hash = stable_hash_code_64(contents);
     let mut name = io::path_file_name(path).to_ascii_lowercase();
     name.push(b':');
     name.extend_from_slice(format!("{hash:016X}").as_bytes());
