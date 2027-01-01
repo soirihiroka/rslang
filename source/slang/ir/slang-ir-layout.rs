@@ -460,10 +460,10 @@ impl<'a> LayoutContext<'a> {
         match op {
             IrOp::VoidType | IrOp::TupleNameType => Ok(SizeAndAlignment::default()),
             IrOp::StructType | IrOp::TupleType => self.aggregate(ty, op == IrOp::StructType),
-            IrOp::ArrayType => self.array(
-                inst.operands().next().ok_or(IrError::InvalidOperand)?,
-                self.m.array_element_count(ty)?,
-            ),
+            IrOp::ArrayType => {
+                let element = inst.operands().next().ok_or(IrError::InvalidOperand)?;
+                self.array(element, self.m.array_element_count(ty)?)
+            }
             IrOp::AtomicType | IrOp::EnumType => self.calculate(inst.required_operand(0)?),
             IrOp::UnsizedArrayType => {
                 let mut layout = SizeAndAlignment::default();
