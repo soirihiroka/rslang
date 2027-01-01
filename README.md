@@ -10,7 +10,7 @@ The compatibility reference is [Slang commit `3024065830519bee5e45a13599ee5a6051
 
 The [source inventory](PORT_STATUS.md) links each tracked upstream `.cpp` under `source/` to its Rust counterpart or marks it missing. It lists Rust counterparts of generated translation units separately. The counts measure file coverage. GitHub Actions checks behavior with direct comparisons against the pinned C++ build.
 
-Composite select legalization sets the builder insertion point before splitting a block. The pinned module walker omits that step, leaving the branch builder without a function. Native comparisons exercise the upstream helper with the insertion point set for arrays and structs, and the module walker for scalar, vector and matrix selects.
+Composite select legalization sets the insertion point before splitting the block and moves the remaining instructions into the merge block. The pinned walker leaves the builder without a function, and its helper reverses the parent and child in `insertAtEnd`. The comparison runs the pinned pass for scalar, vector and matrix selects. For arrays and structs it constructs the expected control flow directly with the pinned IR builder.
 
 Two internal memory operations differ for safety. After an individual free, the pinned C++ `FreeList::deallocateAll` can leave a link to a slot in a recycled block and issue the same address twice. Rust clears that link so each live allocation has its own storage. The pinned `StringRepresentation::cloneWithCapacity` copies from a new, uninitialized buffer into the original. Rust copies the initialized bytes and terminator into the new buffer, preserving both strings.
 

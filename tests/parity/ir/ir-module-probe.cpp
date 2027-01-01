@@ -5660,12 +5660,6 @@ static int exerciseResourceHeap()
     return 0;
 }
 
-// The pinned module walker never sets its insertion point for a matching select.
-// Exercise its implementation helper with the enclosing block selected.
-namespace Slang
-{
-void legalizeCompositeSelect(IRBuilder&, IRSelect*);
-}
 static int exerciseCompositeSelect()
 {
     RefPtr<Session> session = new Session();
@@ -5699,27 +5693,55 @@ static int exerciseCompositeSelect()
         auto f = b.createFunc();
         f->setFullType(b.getFuncType(3, params, ty));
         b.setInsertInto(f);
-        b.emitBlock();
+        auto entry = b.emitBlock();
         IRInst* args[] = {b.emitParam(boolean), b.emitParam(ty), b.emitParam(ty)};
-        auto first = cast<IRSelect>(b.emitIntrinsicInst(ty, kIROp_Select, 3, args));
-        args[2] = first;
-        auto second = cast<IRSelect>(b.emitIntrinsicInst(ty, kIROp_Select, 3, args));
         auto other = b.createBlock();
-        b.emitBranch(other);
-        b.insertBlock(other);
-        args[2] = second;
-        if (mode == 4)
-            args[0] = nullptr;
-        auto third = cast<IRSelect>(b.emitIntrinsicInst(ty, kIROp_Select, 3, args));
-        b.emitReturn(third);
         if (mode < 3)
+        {
+            auto first = b.emitIntrinsicInst(ty, kIROp_Select, 3, args);
+            args[2] = first;
+            auto second = b.emitIntrinsicInst(ty, kIROp_Select, 3, args);
+            b.emitBranch(other);
+            b.insertBlock(other);
+            args[2] = second;
+            b.emitReturn(b.emitIntrinsicInst(ty, kIROp_Select, 3, args));
             legalizeNonVectorCompositeSelect(m);
+        }
         else
-            for (auto select : {first, third, second})
+        {
+            // The pinned walker lacks an insertion point, and its helper calls
+            // afterBlock->insertAtEnd(i), making the instruction the parent.
+            // Build the expected graph directly without changing the checkout.
+            b.insertBlock(other);
+            auto split = [&](IRBlock* block, IRInst* test, IRBlock*& merge)
             {
-                b.setInsertBefore(select);
-                legalizeCompositeSelect(b, select);
-            }
+                b.setInsertInto(block);
+                IRBlock* yes;
+                IRBlock* no;
+                b.emitIfElseWithBlocks(test, yes, no, merge);
+                b.setInsertInto(yes);
+                b.emitBranch(merge, 1, &args[1]);
+                return no;
+            };
+            IRBlock* firstMerge;
+            IRBlock* lastMerge;
+            IRBlock* middleMerge;
+            auto firstNo = split(entry, args[0], firstMerge);
+            auto lastNo = split(other, mode == 4 ? nullptr : args[0], lastMerge);
+            auto middleNo = split(firstMerge, args[0], middleMerge);
+            auto finish = [&](IRBlock* no, IRBlock* merge, IRInst* value) -> IRInst*
+            {
+                b.setInsertInto(no);
+                b.emitBranch(merge, 1, &value);
+                b.setInsertInto(merge);
+                return b.emitParam(ty);
+            };
+            auto first = finish(firstNo, firstMerge, args[2]);
+            auto second = finish(middleNo, middleMerge, first);
+            b.emitBranch(other);
+            auto third = finish(lastNo, lastMerge, second);
+            b.emitReturn(third);
+        }
         showFunction(f, sources);
     }
     return 0;
