@@ -7,6 +7,7 @@ use std::{collections::HashMap, io::Write, sync::OnceLock};
 
 use crate::{
     diagnostic_sink::{DiagnosticInfo, DiagnosticSink, Emission, Severity, WarningLevel},
+    ir::{InstId, IrError, IrModule},
     name::Name,
     rich_diagnostics_render::{DiagnosticNote, DiagnosticSpan, GenericDiagnostic},
     source_loc::{SourceLoc, SourceRange},
@@ -17,6 +18,19 @@ use crate::{
 pub trait DiagnosticSubject {
     fn diagnostic_location(&self) -> SourceLoc;
     fn append_diagnostic_text(&self, output: &mut Vec<u8>);
+}
+
+/// Rich messages distinguish a null instruction from an unnamed instruction.
+pub(crate) fn ir_inst_to_printable_string(
+    module: &IrModule,
+    inst: Option<InstId>,
+) -> Result<Vec<u8>, IrError> {
+    if inst.is_none() {
+        return Ok(DiagnosticType::IrInst.default_text().to_vec());
+    }
+    let mut text = Vec::new();
+    module.append_diagnostic_arg(inst, &mut text)?;
+    Ok(text)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

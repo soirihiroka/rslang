@@ -3711,3 +3711,22 @@ fn recursion_stops_each_frame_before_a_malformed_tail() {
     check_for_recursive_functions(&m, compile_target::SPIRV, &mut sink).unwrap();
     assert_eq!(sink.error_count(), 2);
 }
+
+#[test]
+fn only_rich_diagnostics_render_a_null_instruction_as_unknown() {
+    let mut m = IrModule::new();
+    let root = m.root();
+    let unnamed = create(&mut m, root, IrOp::Func, None, &[]);
+    let mut raw = Vec::new();
+    m.append_diagnostic_arg(None, &mut raw).unwrap();
+    assert!(raw.is_empty());
+    let missing = m.diagnostic_subject(None).unwrap();
+    assert!(!missing.diagnostic_location().is_valid());
+    missing.append_diagnostic_text(&mut raw);
+    assert_eq!(raw, b"<unknown>");
+    raw.clear();
+    m.diagnostic_subject(unnamed)
+        .unwrap()
+        .append_diagnostic_text(&mut raw);
+    assert!(raw.is_empty());
+}

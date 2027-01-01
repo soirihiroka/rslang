@@ -127,8 +127,7 @@ impl IrModule {
     ) -> Result<IrDiagnosticSubject, IrError> {
         let id = id.into();
         let location = self.get_diagnostic_pos(id)?;
-        let mut text = Vec::new();
-        self.append_diagnostic_arg(id, &mut text)?;
+        let text = crate::rich_diagnostics::ir_inst_to_printable_string(self, id)?;
         Ok(IrDiagnosticSubject { location, text })
     }
 
