@@ -8237,3 +8237,186 @@ fn native_and_rust_match_hlsl_validation_entry_calls_and_swizzles() -> Result<()
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_texture_formats_and_metal_buffer_wrapping()
+-> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder, ir_resolve_texture_format::resolve_texture_format,
+        ir_wrap_cbuffer_element::wrap_cbuffer_elements_for_metal,
+    };
+    use std::{env, process::Command};
+
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-resources")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for op in [IrOp::ArrayType, IrOp::UnsizedArrayType] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_int_value(i, 0)?;
+        let one = b.get_int_value(i, 1)?;
+        let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+        let mut args = [i, shape, zero, zero, zero, one, zero, zero, zero].map(Some);
+        let old = b.get_type(IrOp::TextureType, &args)?;
+        args[8] = Some(one);
+        let expected = b.get_type(IrOp::TextureType, &args)?;
+        let count = if op == IrOp::ArrayType {
+            Some(b.get_int_value(i, 4)?)
+        } else {
+            None
+        };
+        let array = b.get_array_type_base(op, old, count, None)?;
+        let expected_array = b.get_array_type_base(op, expected, count, None)?;
+        let param = b.create_global_param(Some(array))?;
+        let uint = b.get_type(IrOp::UIntType, &[])?;
+        let format = b.get_int_value(uint, 1)?;
+        b.add_decoration(param, IrOp::FormatDecoration, &[Some(format)])?;
+        let plain = b.create_global_param(Some(old))?;
+        let ignored = b.create_global_param(Some(expected))?;
+        b.add_decoration(ignored, IrOp::FormatDecoration, &[Some(zero)])?;
+        let same = b.create_global_param(Some(expected))?;
+        b.add_decoration(same, IrOp::FormatDecoration, &[Some(one)])?;
+        let single = b.create_global_param(Some(old))?;
+        b.add_decoration(single, IrOp::FormatDecoration, &[Some(format)])?;
+        let f = b.create_func()?;
+        let void = b.get_type(IrOp::VoidType, &[])?;
+        let sig = b.get_func_type(void, &[], None)?;
+        b.set_data_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let extract = b.emit_inst(IrOp::GetElement, Some(old), &[param, zero].map(Some))?;
+        let var = b.emit_var(old, None)?;
+        b.emit_store(var, extract)?;
+        let loaded = b.emit_load_as(Some(old), var)?;
+        let array_var = b.emit_var(array, None)?;
+        b.emit_store(array_var, param)?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(old)])?;
+        let address = b.emit_inst(IrOp::GetElementPtr, Some(ptr), &[array_var, zero].map(Some))?;
+        let indirect = b.emit_load_as(Some(old), address)?;
+        let unchanged = b.emit_inst(IrOp::BitCast, Some(old), &[Some(param)])?;
+        b.emit_return()?;
+        resolve_texture_format(&mut m)?;
+        let full = |id| m.require(id).unwrap().full_type().unwrap();
+        let element = |id| m.require(full(id)).unwrap().operand(0).unwrap();
+        for check in [
+            full(param) == expected_array,
+            full(single) == expected,
+            full(plain) == old,
+            full(ignored) == expected,
+            full(same) == expected,
+            full(extract) == expected,
+            element(var) == expected,
+            full(loaded) == expected,
+            element(array_var) == expected_array,
+            element(address) == expected,
+            full(indirect) == expected,
+            full(unchanged) == old,
+        ] {
+            assert!(check);
+            output.push(b'0' + u8::from(check));
+        }
+        output.push(b'\n');
+        show_function(&m, f, &sources, &mut output);
+    }
+    for op in [IrOp::ConstantBufferType, IrOp::ParameterBlockType] {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let layout = b.get_type(IrOp::DefaultBufferLayoutType, &[])?;
+        let element = b.get_type(IrOp::HLSLStructuredBufferType, &[Some(i)])?;
+        let arity = if op == IrOp::ConstantBufferType { 2 } else { 1 };
+        let group = b.get_type(op, &[Some(element), Some(layout)][..arity])?;
+        let first = b.create_global_param(Some(group))?;
+        let second = b.create_global_param(Some(group))?;
+        let four = b.get_int_value(i, 4)?;
+        let one = b.get_int_value(i, 1)?;
+        let allowed = [
+            i,
+            b.get_vector_type(i, 4)?,
+            b.get_type(IrOp::MatrixType, &[i, four, four, one].map(Some))?,
+            b.create_struct_type()?,
+        ];
+        let mut params = Vec::new();
+        for ty in allowed {
+            let group = b.get_type(op, &[Some(ty), Some(layout)][..arity])?;
+            params.push(b.create_global_param(Some(group))?);
+        }
+        let f = b.create_func()?;
+        let void = b.get_type(IrOp::VoidType, &[])?;
+        let sig = b.get_func_type(void, &[], None)?;
+        b.set_data_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let a = b.emit_load_as(Some(element), first)?;
+        let c = b.emit_load_as(Some(element), second)?;
+        let d = b.emit_load_as(Some(element), first)?;
+        b.emit_return()?;
+        wrap_cbuffer_elements_for_metal(&mut m)?;
+        let full = |id| m.require(id).unwrap().full_type().unwrap();
+        let operand = |id, index| m.require(id).unwrap().operand(index).unwrap();
+        let updated = full(first);
+        let wrapper = operand(updated, 0);
+        let field = operand(operand(a, 0), 1);
+        for check in [
+            updated == full(second),
+            m.require(updated)?.operand_count() as usize == arity
+                && (arity == 1 || operand(updated, 1) == layout),
+            m.require(updated)?.op() == op,
+            m.require(wrapper)?.op() == IrOp::StructType,
+            operand(a, 0) != operand(d, 0),
+            operand(operand(c, 0), 1) == field,
+        ]
+        .into_iter()
+        .chain(
+            params
+                .into_iter()
+                .zip(allowed)
+                .map(|(p, t)| operand(full(p), 0) == t),
+        ) {
+            assert!(check);
+            output.push(b'0' + u8::from(check));
+        }
+        for id in [wrapper, field] {
+            output.push(b'\t');
+            output.extend_from_slice(m.name_hint(id)?.unwrap());
+        }
+        output.push(b'\n');
+        show_function(&m, f, &sources, &mut output);
+    }
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let group = b.get_type(IrOp::ParameterBlockType, &[None])?;
+        let param = b.create_global_param(Some(group))?;
+        wrap_cbuffer_elements_for_metal(&mut m)?;
+        let wrapper = m
+            .require(m.data_type(param)?.unwrap())?
+            .required_operand(0)?;
+        let field = m.children(wrapper)?.next().unwrap();
+        assert_eq!(m.require(field)?.operands().nth(1), Some(None));
+        output.extend_from_slice(m.name_hint(wrapper)?.unwrap());
+        output.extend_from_slice(b"1\n");
+    }
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

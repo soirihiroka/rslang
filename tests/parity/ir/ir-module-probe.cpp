@@ -26,6 +26,7 @@
 #include "slang/ir-passes/slang-ir-missing-return.h"
 #include "slang/ir-passes/slang-ir-operator-shift-overflow.h"
 #include "slang/ir-passes/slang-ir-reachability.h"
+#include "slang/ir-passes/slang-ir-resolve-texture-format.h"
 #include "slang/ir-passes/slang-ir-resolve-varying-input-ref.h"
 #include "slang/ir-passes/slang-ir-specialize-matrix-layout.h"
 #include "slang/ir-passes/slang-ir-specialize-target-switch.h"
@@ -37,6 +38,7 @@
 #include "slang/ir-passes/slang-ir-user-type-hint.h"
 #include "slang/ir-passes/slang-ir-util-hlsl.h"
 #include "slang/ir-passes/slang-ir-vk-invert-y.h"
+#include "slang/ir-passes/slang-ir-wrap-cbuffer-element.h"
 #include "slang/ir-passes/slang-legalize-types.h"
 #include "slang/ir/slang-ir-clone.h"
 #include "slang/ir/slang-ir-insts.h"
@@ -4499,8 +4501,139 @@ static int exerciseHlsl()
     return 0;
 }
 
+static int exerciseResources()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (auto op : {kIROp_ArrayType, kIROp_UnsizedArrayType})
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* i = b.getIntType();
+        auto* zero = b.getIntValue(i, 0);
+        auto* one = b.getIntValue(i, 1);
+        auto* shape = b.getType(kIROp_TextureShape2DType);
+        IRInst* args[] = {i, shape, zero, zero, zero, one, zero, zero, zero};
+        auto* old = b.getType(kIROp_TextureType, 9, args);
+        args[8] = one;
+        auto* expected = b.getType(kIROp_TextureType, 9, args);
+        auto* count = op == kIROp_ArrayType ? b.getIntValue(i, 4) : nullptr;
+        auto* array = b.getArrayTypeBase(op, old, count);
+        auto* expectedArray = b.getArrayTypeBase(op, expected, count);
+        auto* param = b.createGlobalParam(array);
+        // The decoration may be unsigned, but canonical texture format operands are signed.
+        auto* format = b.getIntValue(b.getUIntType(), 1);
+        b.addDecoration(param, kIROp_FormatDecoration, format);
+        auto* plain = b.createGlobalParam(old);
+        auto* ignored = b.createGlobalParam(expected);
+        b.addDecoration(ignored, kIROp_FormatDecoration, zero);
+        auto* same = b.createGlobalParam(expected);
+        b.addDecoration(same, kIROp_FormatDecoration, one);
+        auto* single = b.createGlobalParam(old);
+        b.addDecoration(single, kIROp_FormatDecoration, format);
+        auto* f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, b.getVoidType()));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* indices[] = {param, zero};
+        auto* extract = b.emitIntrinsicInst(old, kIROp_GetElement, 2, indices);
+        auto* var = b.emitVar(old);
+        b.emitStore(var, extract);
+        auto* loaded = b.emitLoad(old, var);
+        auto* arrayVar = b.emitVar(array);
+        b.emitStore(arrayVar, param);
+        IRInst* ptrArgs[] = {arrayVar, zero};
+        auto* address = b.emitIntrinsicInst(b.getPtrType(old), kIROp_GetElementPtr, 2, ptrArgs);
+        auto* indirect = b.emitLoad(old, address);
+        auto* unchanged = b.emitIntrinsicInst(old, kIROp_BitCast, 1, &indices[0]);
+        b.emitReturn();
+        resolveTextureFormat(module);
+        std::cout << (param->getFullType() == expectedArray) << (single->getFullType() == expected)
+                  << (plain->getFullType() == old) << (ignored->getFullType() == expected)
+                  << (same->getFullType() == expected) << (extract->getFullType() == expected)
+                  << (var->getFullType()->getOperand(0) == expected)
+                  << (loaded->getFullType() == expected)
+                  << (arrayVar->getFullType()->getOperand(0) == expectedArray)
+                  << (address->getFullType()->getOperand(0) == expected)
+                  << (indirect->getFullType() == expected) << (unchanged->getFullType() == old)
+                  << '\n';
+        showFunction(f, sources);
+    }
+    for (auto op : {kIROp_ConstantBufferType, kIROp_ParameterBlockType})
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        auto* i = b.getIntType();
+        auto* layout = b.getDefaultBufferLayoutType();
+        auto* element = b.getType(kIROp_HLSLStructuredBufferType, i);
+        IRInst* groupArgs[] = {element, layout};
+        auto arity = op == kIROp_ConstantBufferType ? 2 : 1;
+        auto* group = b.getType(op, arity, groupArgs);
+        auto* first = b.createGlobalParam(group);
+        auto* second = b.createGlobalParam(group);
+        auto* four = b.getIntValue(i, 4);
+        IRInst* dims[] = {i, four, four, b.getIntValue(i, 1)};
+        IRType* allowed[] =
+            {i, b.getVectorType(i, 4), b.getType(kIROp_MatrixType, 4, dims), b.createStructType()};
+        IRInst* params[4];
+        for (int n = 0; n < 4; ++n)
+        {
+            groupArgs[0] = allowed[n];
+            params[n] = b.createGlobalParam(b.getType(op, arity, groupArgs));
+        }
+        auto* f = b.createFunc();
+        f->setFullType(b.getFuncType(0, nullptr, b.getVoidType()));
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto* a = b.emitLoad(element, first);
+        auto* c = b.emitLoad(element, second);
+        auto* d = b.emitLoad(element, first);
+        b.emitReturn();
+        wrapCBufferElementsForMetal(module);
+        auto* updated = first->getFullType();
+        auto* wrapper = updated->getOperand(0);
+        auto* field = a->getOperand(0)->getOperand(1);
+        std::cout << (updated == second->getFullType())
+                  << (updated->getOperandCount() == arity &&
+                      (arity == 1 || updated->getOperand(1) == layout))
+                  << (updated->getOp() == op) << (wrapper->getOp() == kIROp_StructType)
+                  << (a->getOperand(0) != d->getOperand(0))
+                  << (c->getOperand(0)->getOperand(1) == field);
+        for (int n = 0; n < 4; ++n)
+            std::cout << (params[n]->getFullType()->getOperand(0) == allowed[n]);
+        for (auto* inst : {wrapper, field})
+        {
+            auto hint = inst->findDecoration<IRNameHintDecoration>()->getName();
+            std::cout << '\t';
+            std::cout.write(hint.begin(), hint.getLength());
+        }
+        std::cout << '\n';
+        showFunction(f, sources);
+    }
+    {
+        auto module = IRModule::create(session);
+        IRBuilder b(module);
+        b.setInsertInto(module->getModuleInst());
+        IRInst* nullElement[] = {nullptr};
+        auto* param = b.createGlobalParam(b.getType(kIROp_ParameterBlockType, 1, nullElement));
+        wrapCBufferElementsForMetal(module);
+        auto* wrapper = param->getFullType()->getOperand(0);
+        auto* field = wrapper->getFirstChild();
+        auto name = wrapper->findDecoration<IRNameHintDecoration>()->getName();
+        std::cout.write(name.begin(), name.getLength());
+        std::cout << (field->getOperandCount() == 2 && field->getOperand(1) == nullptr) << '\n';
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
+        return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
         return exerciseHlsl();
     if (argc == 2 && std::strcmp(argv[1], "ir-functions") == 0)

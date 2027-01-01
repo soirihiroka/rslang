@@ -2391,19 +2391,26 @@ impl<'a> IrBuilder<'a> {
         })
     }
 
-    pub fn set_data_type(&mut self, id: InstId, ty: InstId) -> Result<(), IrError> {
+    /// Replace the entire type, including any rate, within the current transaction.
+    pub fn set_full_type(&mut self, id: InstId, ty: InstId) -> Result<(), IrError> {
         self.transact(|builder| {
-            let full_type = match builder.module.rate(id)? {
-                Some(rate) => builder.get_rate_qualified_type(rate, ty)?,
-                None => ty,
-            };
             let edge = UseId {
                 user: id,
                 slot: UseSlot::FullType,
             };
             builder
                 .module
-                .set_builder_full_type(edge, full_type, &mut builder.undo)
+                .set_builder_full_type(edge, ty, &mut builder.undo)
+        })
+    }
+
+    pub fn set_data_type(&mut self, id: InstId, ty: InstId) -> Result<(), IrError> {
+        self.transact(|builder| {
+            let full_type = match builder.module.rate(id)? {
+                Some(rate) => builder.get_rate_qualified_type(rate, ty)?,
+                None => ty,
+            };
+            builder.set_full_type(id, full_type)
         })
     }
 }
@@ -10283,13 +10290,7 @@ impl IrBuilder<'_> {
             let ty = builder.module.data_type(id)?;
             let rate = builder.get_type(IrOp::ConstExprRate, &[])?;
             let qualified = builder.get_type(IrOp::RateQualifiedType, &[Some(rate), ty])?;
-            let edge = UseId {
-                user: id,
-                slot: UseSlot::FullType,
-            };
-            builder
-                .module
-                .set_builder_full_type(edge, qualified, &mut builder.undo)
+            builder.set_full_type(id, qualified)
         })
     }
 }

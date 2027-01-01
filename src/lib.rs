@@ -222,6 +222,12 @@ pub mod ir_lower_matrix_swizzle_store;
 #[path = "../source/slang/ir-passes/slang-ir-util-hlsl.rs"]
 pub mod ir_util_hlsl;
 
+#[path = "../source/slang/ir-passes/slang-ir-resolve-texture-format.rs"]
+pub mod ir_resolve_texture_format;
+
+#[path = "../source/slang/ir-passes/slang-ir-wrap-cbuffer-element.rs"]
+pub mod ir_wrap_cbuffer_element;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 

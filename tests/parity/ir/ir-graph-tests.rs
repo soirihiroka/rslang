@@ -3879,3 +3879,63 @@ fn raw_entry_pointer_conversion_restores_signature_and_uses_when_fixup_fails() {
     assert_eq!(m.require(load).unwrap().operand(0), Some(param));
     assert_eq!(m.uses(param).unwrap().count(), 1);
 }
+
+#[test]
+fn texture_format_failure_keeps_dependent_types_retryable() -> Result<(), IrError> {
+    use crate::ir_resolve_texture_format::resolve_texture_format;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let zero = b.get_int_value(i, 0)?;
+    let one = b.get_int_value(i, 1)?;
+    let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+    let texture = b.get_type(
+        IrOp::TextureType,
+        &[i, shape, zero, zero, zero, one, zero, zero, zero].map(Some),
+    )?;
+    let param = b.create_global_param(Some(texture))?;
+    b.add_decoration(param, IrOp::FormatDecoration, &[Some(one)])?;
+    let load = create(&mut m, root, IrOp::Load, None, &[param]);
+    let before = m.children(root)?.collect::<Vec<_>>();
+    assert_eq!(resolve_texture_format(&mut m), Err(IrError::InvalidOperand));
+    assert!(m.children(root)?.eq(before));
+    assert_eq!(m.require(param)?.full_type(), Some(texture));
+    m.set_full_type(load, Some(texture))?;
+    resolve_texture_format(&mut m)?;
+    assert_ne!(m.require(param)?.full_type(), Some(texture));
+    assert_eq!(m.require(param)?.full_type(), m.require(load)?.full_type());
+    Ok(())
+}
+
+#[test]
+fn buffer_wrapping_reverts_earlier_groups_on_policy_error() -> Result<(), IrError> {
+    use crate::ir_wrap_cbuffer_element::wrap_cbuffer_elements;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let int = b.get_type(IrOp::IntType, &[])?;
+    let float = b.get_type(IrOp::FloatType, &[])?;
+    let a = b.get_type(IrOp::ParameterBlockType, &[Some(int)])?;
+    let x = b.create_global_param(Some(a))?;
+    let c = b.get_type(IrOp::ParameterBlockType, &[Some(float)])?;
+    let y = b.create_global_param(Some(c))?;
+    let before = m.children(root)?.collect::<Vec<_>>();
+    let mut visited = 0;
+    let result = wrap_cbuffer_elements(&mut m, |_, _| {
+        visited += 1;
+        if visited == 1 {
+            Ok(true)
+        } else {
+            Err(IrError::InvalidOperand)
+        }
+    });
+    assert_eq!(visited, 2);
+    assert_eq!(result, Err(IrError::InvalidOperand));
+    assert!(m.children(root)?.eq(before));
+    assert_eq!(m.require(x)?.full_type(), Some(a));
+    assert_eq!(m.require(y)?.full_type(), Some(c));
+    Ok(())
+}
