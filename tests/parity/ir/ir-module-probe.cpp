@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-specialize-resource-selections.h"
 #include "slang/emission/slang-emit-hlsl.h"
 #include "slang/ir-passes/slang-ir-obfuscate-loc.h"
 #include "slang/emission/slang-emit-source-writer.h"
@@ -14354,6 +14355,301 @@ static int exerciseHlslPrelude()
     return 0;
 }
 
+static int exerciseResourceSelections()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("resources.slang"),
+        "pick\nuse\n");
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    for (auto format : {CodeGenTarget::SPIRV, CodeGenTarget::GLSL, CodeGenTarget::HLSL})
+        for (int mode = 0; mode < 57; mode++)
+        {
+            DiagnosticSink sink(&sources, nullptr);
+            TargetRequest request(linkage, format);
+            TargetProgram target(program, &request);
+            CodeGenContext::Shared shared(&target, {}, &sink, nullptr);
+            CodeGenContext context(&shared);
+            auto m = IRModule::create(session);
+            IRBuilder b(m);
+            b.setInsertInto(m->getModuleInst());
+            auto emit = [&](IROp op, IRType* ty, std::initializer_list<IRInst*> args)
+            { return b.emitIntrinsicInst(ty, op, UInt(args.size()), args.begin()); };
+            auto pick = [&](IRType* ty, IRInst* cond, IRInst* yes, IRInst* no)
+            { return emit(kIROp_Select, ty, {cond, yes, no}); };
+            IRType* i = b.getIntType();
+            auto u = b.getUIntType();
+            auto flag = b.getBoolType();
+            auto zero = b.getIntValue(0);
+            auto one = b.getIntValue(1);
+            auto s = b.getType(kIROp_SamplerStateType);
+            auto array = b.getArrayType(s, b.getIntValue(8));
+            auto key = b.createStructKey();
+            auto global = [&](IRType* ty, const char* name)
+            {
+                auto g = b.createGlobalParam(ty);
+                b.addNameHintDecoration(g, UnownedStringSlice(name));
+                return g;
+            };
+            IRInst* a = global(s, "a");
+            IRInst* d = global(s, "b");
+            IRInst* e = global(s, "c");
+            auto arr = global(array, "arr");
+            auto other = global(array, "other");
+            IRInst* spec = mode == 56 ? global(ensureSpecConstRate(&b, flag), "spec") : nullptr;
+            auto f = b.createFunc();
+            IRType* params[] = {flag, flag, i, s};
+            f->setFullType(b.getFuncType(4, params, i));
+            b.setInsertInto(f);
+            auto entry = b.emitBlock();
+            auto x = b.emitParam(flag);
+            auto y = b.emitParam(flag);
+            auto n = b.emitParam(i);
+            auto p = b.emitParam(s);
+            auto element = [&](IRInst* base, IRInst* index)
+            { return emit(kIROp_GetElement, s, {base, index}); };
+            auto value = [&](IRInst* r)
+            {
+                auto result = emit(kIROp_BitCast, i, {r});
+                result->sourceLoc = loc + 5;
+                return result;
+            };
+            if ((mode >= 30 && mode <= 39) || (mode >= 51 && mode <= 52))
+            {
+                auto left = b.emitBlock();
+                auto right = b.emitBlock();
+                auto merge = b.emitBlock();
+                b.setInsertInto(entry);
+                if (mode == 37 || mode == 38)
+                {
+                    IRInst* args[] = {n, a};
+                    b.emitLoop(merge, right, left, 2, args);
+                }
+                else if (mode == 39)
+                    b.emitReturn(n);
+                else
+                    b.emitIfElse(x, left, right, merge);
+                b.setInsertInto(merge);
+                auto counter = b.emitParam(i);
+                auto r = b.emitParam(s);
+                r->sourceLoc = loc;
+                b.addNameHintDecoration(r, toSlice("choice"));
+                auto extra = mode >= 51 ? b.emitParam(s) : nullptr;
+                auto consumed = value(r);
+                if (extra)
+                {
+                    auto second = value(extra);
+                    consumed = b.emitAdd(i, consumed, second);
+                }
+                if (mode == 37 || mode == 38)
+                    b.emitIfElse(y, left, right, right);
+                else
+                    b.emitReturn(b.emitAdd(i, counter, consumed));
+                for (auto side : {left, right})
+                {
+                    b.setInsertInto(side);
+                    if (mode == 39)
+                    {
+                        b.emitUnreachable();
+                        continue;
+                    }
+                    if ((mode == 37 || mode == 38) && side == right)
+                    {
+                        b.emitReturn(consumed);
+                        continue;
+                    }
+                    IRInst* arg = side == left ? a : d;
+                    if (mode == 31)
+                        arg = a;
+                    if (mode == 32 || mode == 33)
+                        arg = element(
+                            mode == 33 && side == left ? other : arr,
+                            side == left ? one : zero);
+                    if (mode == 34)
+                        arg = b.emitLoadFromUninitializedMemory(s);
+                    if (mode == 35 && side == left)
+                        arg = pick(s, y, a, e);
+                    if (mode == 36 && side == right)
+                        arg = emit(kIROp_BitCast, s, {n});
+                    if (mode == 37)
+                        arg = pick(s, x, r, d);
+                    if (mode == 38)
+                        arg = r;
+                    IRInst* additional = p;
+                    if (mode == 52)
+                        additional = element(arr, side == left ? one : n);
+                    IRInst* args[] = {one, arg, additional};
+                    auto br = b.emitBranch(merge, mode >= 51 ? 3 : 2, args);
+                    br->sourceLoc = loc;
+                    b.addDecoration(br, kIROp_KeepAliveDecoration);
+                }
+            }
+            else
+            {
+                b.setInsertInto(entry);
+                IRInst* cond = x;
+                if (mode == 1)
+                    d = a;
+                if (mode == 2)
+                    d = p;
+                if (mode == 3)
+                    cond = b.getBoolValue(true);
+                if (mode == 4)
+                    cond = b.emitNot(flag, x);
+                if (mode == 5 || mode == 6 || mode == 7)
+                    a = pick(s, mode == 5 ? x : y, a, mode == 7 ? d : e);
+                if (mode >= 8 && mode <= 19)
+                {
+                    IRInst* index = n;
+                    if (mode == 10)
+                        index = b.getIntValue(u, 2);
+                    if (mode == 11)
+                        index = b.getIntValue(b.getType(kIROp_UInt64Type), 4);
+                    if (mode == 12)
+                        index = one;
+                    a = element(arr, index);
+                    if (mode != 13)
+                        d = element(mode == 9 ? other : arr, one);
+                    if (mode == 14)
+                        d = pick(s, y, d, element(other, zero));
+                    if (mode == 15)
+                        a = pick(s, x, a, d);
+                    if (mode == 16 || mode == 17 || mode == 18 || mode == 19)
+                    {
+                        auto pair = [&](IRInst* t, IRInst* sampler)
+                        { return emit(kIROp_MakeCombinedTextureSampler, s, {t, sampler}); };
+                        a = pair(a, p);
+                        d = pair(d, mode == 16 ? p : e);
+                    }
+                }
+                if (mode == 20 || mode == 21 || mode == 22)
+                {
+                    auto heap = emit(
+                        mode == 20 ? kIROp_SPIRVResourceHeap : kIROp_SPIRVSamplerHeap,
+                        array,
+                        {});
+                    a = emit(
+                        kIROp_SPIRVLoadDescriptorFromHeap,
+                        s,
+                        {mode == 22 ? static_cast<IRInst*>(arr) : heap, n});
+                    d = emit(kIROp_SPIRVLoadDescriptorFromHeap, s, {heap, one});
+                }
+                if (mode == 23)
+                    a = b.getPoison(s);
+                if (mode == 24)
+                {
+                    a = b.emitLoadFromUninitializedMemory(s);
+                    d = b.emitLoadFromUninitializedMemory(s);
+                }
+                if (mode == 25)
+                    a = emit(kIROp_BitCast, s, {n});
+                if (mode == 26)
+                    d = emit(kIROp_CombinedTextureSamplerGetTexture, s, {d});
+                if (mode == 27)
+                    d = emit(kIROp_CombinedTextureSamplerGetSampler, s, {d});
+                if (mode == 56)
+                {
+                    cond = spec;
+                    a = element(arr, zero);
+                    d = element(arr, one);
+                }
+                IRInst* r = mode == 53 ? pick(array, x, arr, other) : pick(s, cond, a, d);
+                r->sourceLoc = loc;
+                b.addNameHintDecoration(r, toSlice("choice"));
+                if (mode == 18 || mode == 19)
+                    r = emit(
+                        mode == 18 ? kIROp_CombinedTextureSamplerGetTexture
+                                   : kIROp_CombinedTextureSamplerGetSampler,
+                        s,
+                        {r});
+                if (mode == 53)
+                {
+                    auto index = value(r);
+                    auto texture = element(r, index);
+                    b.emitReturn(value(texture));
+                }
+                else if (mode == 54)
+                {
+                    value(r);
+                    b.emitGenericAsm(toSlice("opaque"));
+                }
+                else if (mode == 55)
+                {
+                    auto assembly = b.emitSPIRVAsm(i);
+                    assembly->sourceLoc = loc + 5;
+                    b.setInsertInto(assembly);
+                    auto opcode = b.emitSPIRVAsmOperandLiteral(b.getIntValue(207));
+                    auto arg = b.emitSPIRVAsmOperandInst(r);
+                    List<IRInst*> args;
+                    args.add(arg);
+                    b.emitSPIRVAsmInst(opcode, args);
+                    b.setInsertInto(entry);
+                    b.emitReturn(assembly);
+                }
+                else if (mode == 28)
+                    b.emitReturn(r);
+                else if (mode == 29)
+                    b.emitReturn(n);
+                else
+                {
+                    auto ptr = b.getPtrType(i);
+                    if (mode == 40)
+                        r = emit(kIROp_FieldAddress, ptr, {r, key});
+                    if (mode == 41)
+                        r = emit(kIROp_GetElementPtr, ptr, {r, n});
+                    if (mode == 42)
+                        r = emit(kIROp_RWStructuredBufferGetElementPtr, ptr, {r, n});
+                    if (mode == 43)
+                        r = emit(kIROp_ImageSubscript, ptr, {r, n, one});
+                    if (mode == 44)
+                        r = emit(kIROp_ImageTexelPointer, ptr, {r, n, one});
+                    if (mode == 45)
+                        r = emit(kIROp_GetEquivalentStructuredBuffer, s, {r});
+                    if (mode == 46)
+                        r = emit(kIROp_SizedBufferToUnsizedBuffer, s, {r});
+                    if (mode == 47)
+                    {
+                        auto t = pick(s, y, p, e);
+                        auto c = emit(kIROp_Sample, i, {r, t, n});
+                        c->sourceLoc = loc + 5;
+                        b.emitReturn(c);
+                    }
+                    else if (mode == 48)
+                    {
+                        auto v = value(r);
+                        auto t = pick(s, y, element(arr, v), element(arr, n));
+                        b.emitReturn(value(t));
+                    }
+                    else if (mode == 49)
+                    {
+                        auto v = value(r);
+                        auto w = value(r);
+                        b.emitReturn(b.emitAdd(i, v, w));
+                    }
+                    else if (mode == 50)
+                    {
+                        auto v = emit(kIROp_Store, b.getVoidType(), {r, n});
+                        v->sourceLoc = loc + 5;
+                        b.emitReturn(n);
+                    }
+                    else
+                        b.emitReturn(value(r));
+                }
+            }
+            std::cout << "case " << int(format) << " " << mode << "\n" << std::flush;
+            bool changed = specializeResourceSelections(&context, m);
+            std::cout << int(changed) << " " << sink.getErrorCount() << "\n";
+            std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+            showFunction(f, sources);
+        }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -14492,6 +14788,8 @@ int main(int argc, char** argv)
         return exerciseObfuscatedLocs();
     if (argc == 2 && std::strcmp(argv[1], "hlsl-prelude") == 0)
         return exerciseHlslPrelude();
+    if (argc == 2 && std::strcmp(argv[1], "ir-select-resources") == 0)
+        return exerciseResourceSelections();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

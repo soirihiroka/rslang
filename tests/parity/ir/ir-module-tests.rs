@@ -21372,3 +21372,407 @@ fn native_and_rust_match_hlsl_prelude() -> Result<(), crate::ir::IrDiagnosticErr
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_resource_selections() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_layout::LayoutTarget,
+        ir_peephole::PeepholeTarget,
+        ir_specialize_function_call::SpecializationTarget,
+        ir_specialize_resource_selections::specialize_resource_selections,
+        type_text_util::compile_target as t,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"resources.slang".to_vec()),
+        b"pick\nuse\n",
+    );
+    let loc = sources
+        .create_source_view(file, None, SourceLoc::default())
+        .read()
+        .unwrap()
+        .range()
+        .begin;
+    let mut output = Vec::new();
+    for format in [t::SPIRV, t::GLSL, t::HLSL] {
+        let cap: &[u8] = match format {
+            t::SPIRV => b"spirv",
+            t::GLSL => b"glsl",
+            _ => b"hlsl",
+        };
+        let caps = CapabilitySet::from_capability(CapabilityName::lookup(cap));
+        let options = CompilerOptionSet::default();
+        let target = SpecializationTarget {
+            program: PeepholeTarget {
+                layout: LayoutTarget::new(format, &options),
+                emit_spirv_directly: format == t::SPIRV,
+                minimum_optimizations: false,
+            },
+            capabilities: &caps,
+            options: &options,
+        };
+        for mode in 0..57 {
+            let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+            let mut m = IrModule::new();
+            let root = m.root();
+            let mut b = IrBuilder::new(&mut m);
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            macro_rules! emit { ($op:expr,$ty:expr,$($arg:expr),* )=>{b.emit_inst($op,Some($ty),&[$(Some($arg)),*])?} }
+            let i = b.get_type(IrOp::IntType, &[])?;
+            let u = b.get_type(IrOp::UIntType, &[])?;
+            let flag = b.get_type(IrOp::BoolType, &[])?;
+            let zero = b.get_default_int_value(0)?;
+            let one = b.get_default_int_value(1)?;
+            let s = b.get_type(IrOp::SamplerStateType, &[])?;
+            let eight = b.get_default_int_value(8)?;
+            let array = b.get_array_type(s, Some(eight), None)?;
+            macro_rules! pick {
+                ($cond:expr,$yes:expr,$no:expr) => {
+                    emit!(IrOp::Select, s, $cond, $yes, $no)
+                };
+            }
+            let key = b.create_struct_key()?;
+            let mut global = |ty, name: &[u8]| -> Result<_, crate::ir::IrError> {
+                let g = b.create_global_param(Some(ty))?;
+                b.add_name_hint_decoration(g, name)?;
+                Ok(g)
+            };
+            let mut a = global(s, b"a")?;
+            let mut d = global(s, b"b")?;
+            let e = global(s, b"c")?;
+            let arr = global(array, b"arr")?;
+            let other = global(array, b"other")?;
+            let spec = if mode == 56 {
+                let ty = b.ensure_spec_const_rate(flag)?;
+                let g = b.create_global_param(Some(ty))?;
+                b.add_name_hint_decoration(g, b"spec")?;
+                Some(g)
+            } else {
+                None
+            };
+            let f = b.create_func()?;
+            let sig = b.get_func_type(i, &[flag, flag, i, s], None)?;
+            b.set_full_type(f, sig)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            let entry = b.emit_block()?;
+            let x = b.emit_param(Some(flag))?;
+            let y = b.emit_param(Some(flag))?;
+            let n = b.emit_param(Some(i))?;
+            let p = b.emit_param(Some(s))?;
+            macro_rules! element {
+                ($base:expr,$index:expr) => {
+                    emit!(IrOp::GetElement, s, $base, $index)
+                };
+            }
+            macro_rules! value {
+                ($r:expr) => {{
+                    let v = emit!(IrOp::BitCast, i, $r);
+                    b.module_mut().set_source_loc(v, loc.offset(5))?;
+                    v
+                }};
+            }
+            if (30..=39).contains(&mode) || (51..=52).contains(&mode) {
+                let left = b.emit_block()?;
+                let right = b.emit_block()?;
+                let merge = b.emit_block()?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                if mode == 37 || mode == 38 {
+                    b.emit_loop(merge, right, left, &[Some(n), Some(a)])?;
+                } else if mode == 39 {
+                    b.emit_return_value(Some(n))?;
+                } else {
+                    b.emit_if_else(x, left, right, merge)?;
+                }
+                b.set_insert_location(InsertLocation::AtEnd(merge));
+                let counter = b.emit_param(Some(i))?;
+                let r = b.emit_param(Some(s))?;
+                b.module_mut().set_source_loc(r, loc)?;
+                b.add_name_hint_decoration(r, b"choice")?;
+                let extra = if mode >= 51 {
+                    Some(b.emit_param(Some(s))?)
+                } else {
+                    None
+                };
+                let mut consumed = value!(r);
+                if let Some(extra) = extra {
+                    let second = value!(extra);
+                    consumed = b.emit_add(i, consumed, second)?;
+                }
+                if mode == 37 || mode == 38 {
+                    b.emit_if_else(y, left, right, right)?;
+                } else {
+                    let add = b.emit_add(i, counter, consumed)?;
+                    b.emit_return_value(Some(add))?;
+                }
+                for side in [left, right] {
+                    b.set_insert_location(InsertLocation::AtEnd(side));
+                    if mode == 39 {
+                        b.emit_unreachable()?;
+                        continue;
+                    }
+                    if (mode == 37 || mode == 38) && side == right {
+                        b.emit_return_value(Some(consumed))?;
+                        continue;
+                    }
+                    let mut arg = if side == left { a } else { d };
+                    if mode == 31 {
+                        arg = a;
+                    }
+                    if mode == 32 || mode == 33 {
+                        arg = element!(
+                            if mode == 33 && side == left {
+                                other
+                            } else {
+                                arr
+                            },
+                            if side == left { one } else { zero }
+                        );
+                    }
+                    if mode == 34 {
+                        arg = b.emit_load_from_uninitialized_memory(s)?;
+                    }
+                    if mode == 35 && side == left {
+                        arg = pick!(y, a, e);
+                    }
+                    if mode == 36 && side == right {
+                        arg = emit!(IrOp::BitCast, s, n);
+                    }
+                    if mode == 37 {
+                        arg = pick!(x, r, d);
+                    }
+                    if mode == 38 {
+                        arg = r;
+                    }
+                    let additional = if mode == 52 {
+                        element!(arr, if side == left { one } else { n })
+                    } else {
+                        p
+                    };
+                    let args = [Some(one), Some(arg), Some(additional)];
+                    let br = b.emit_branch(merge, &args[..if mode >= 51 { 3 } else { 2 }])?;
+                    b.module_mut().set_source_loc(br, loc)?;
+                    b.add_decoration(br, IrOp::KeepAliveDecoration, &[])?;
+                }
+            } else {
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                let mut cond = x;
+                if mode == 1 {
+                    d = a;
+                }
+                if mode == 2 {
+                    d = p;
+                }
+                if mode == 3 {
+                    cond = b.get_bool_value(true)?;
+                }
+                if mode == 4 {
+                    cond = b.emit_not(flag, x)?;
+                }
+                if (5..=7).contains(&mode) {
+                    a = pick!(
+                        if mode == 5 { x } else { y },
+                        a,
+                        if mode == 7 { d } else { e }
+                    );
+                }
+                if (8..=19).contains(&mode) {
+                    let mut index = n;
+                    if mode == 10 {
+                        index = b.get_int_value(u, 2)?;
+                    }
+                    if mode == 11 {
+                        let u64ty = b.get_type(IrOp::UInt64Type, &[])?;
+                        index = b.get_int_value(u64ty, 4)?;
+                    }
+                    if mode == 12 {
+                        index = one;
+                    }
+                    a = element!(arr, index);
+                    if mode != 13 {
+                        d = element!(if mode == 9 { other } else { arr }, one);
+                    }
+                    if mode == 14 {
+                        let z = element!(other, zero);
+                        d = pick!(y, d, z);
+                    }
+                    if mode == 15 {
+                        a = pick!(x, a, d);
+                    }
+                    if (16..=19).contains(&mode) {
+                        a = emit!(IrOp::MakeCombinedTextureSampler, s, a, p);
+                        d = emit!(
+                            IrOp::MakeCombinedTextureSampler,
+                            s,
+                            d,
+                            if mode == 16 { p } else { e }
+                        );
+                    }
+                }
+
+                if (20..=22).contains(&mode) {
+                    let heap = b.emit_inst(
+                        if mode == 20 {
+                            IrOp::SPIRVResourceHeap
+                        } else {
+                            IrOp::SPIRVSamplerHeap
+                        },
+                        Some(array),
+                        &[],
+                    )?;
+                    a = emit!(
+                        IrOp::SPIRVLoadDescriptorFromHeap,
+                        s,
+                        if mode == 22 { arr } else { heap },
+                        n
+                    );
+                    d = emit!(IrOp::SPIRVLoadDescriptorFromHeap, s, heap, one);
+                }
+                if mode == 23 {
+                    a = b.get_poison(s)?;
+                }
+                if mode == 24 {
+                    a = b.emit_load_from_uninitialized_memory(s)?;
+                    d = b.emit_load_from_uninitialized_memory(s)?;
+                }
+                if mode == 25 {
+                    a = emit!(IrOp::BitCast, s, n);
+                }
+                if mode == 26 {
+                    d = emit!(IrOp::CombinedTextureSamplerGetTexture, s, d);
+                }
+                if mode == 27 {
+                    d = emit!(IrOp::CombinedTextureSamplerGetSampler, s, d);
+                }
+                if let Some(spec) = spec {
+                    cond = spec;
+                    a = element!(arr, zero);
+                    d = element!(arr, one);
+                }
+                let mut r = if mode == 53 {
+                    emit!(IrOp::Select, array, x, arr, other)
+                } else {
+                    pick!(cond, a, d)
+                };
+                b.module_mut().set_source_loc(r, loc)?;
+                b.add_name_hint_decoration(r, b"choice")?;
+                if mode == 18 || mode == 19 {
+                    r = emit!(
+                        if mode == 18 {
+                            IrOp::CombinedTextureSamplerGetTexture
+                        } else {
+                            IrOp::CombinedTextureSamplerGetSampler
+                        },
+                        s,
+                        r
+                    );
+                }
+                if mode == 53 {
+                    let index = value!(r);
+                    let texture = element!(r, index);
+                    let v = value!(texture);
+                    b.emit_return_value(Some(v))?;
+                } else if mode == 54 {
+                    value!(r);
+                    b.emit_generic_asm(b"opaque")?;
+                } else if mode == 55 {
+                    let assembly = b.emit_spirv_asm(Some(i))?;
+                    b.module_mut().set_source_loc(assembly, loc.offset(5))?;
+                    b.set_insert_location(InsertLocation::AtEnd(assembly));
+                    let code = b.get_default_int_value(207)?;
+                    let opcode = b.emit_spirv_asm_operand_literal(code)?;
+                    let arg = b.emit_spirv_asm_operand_inst(r)?;
+                    b.emit_spirv_asm_inst(opcode, &[Some(arg)])?;
+                    b.set_insert_location(InsertLocation::AtEnd(entry));
+                    b.emit_return_value(Some(assembly))?;
+                } else if mode == 28 {
+                    b.emit_return_value(Some(r))?;
+                } else if mode == 29 {
+                    b.emit_return_value(Some(n))?;
+                } else {
+                    let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+                    if mode == 40 {
+                        r = emit!(IrOp::FieldAddress, ptr, r, key);
+                    }
+                    if mode == 41 {
+                        r = emit!(IrOp::GetElementPtr, ptr, r, n);
+                    }
+                    if mode == 42 {
+                        r = emit!(IrOp::RWStructuredBufferGetElementPtr, ptr, r, n);
+                    }
+                    if mode == 43 {
+                        r = emit!(IrOp::ImageSubscript, ptr, r, n, one);
+                    }
+                    if mode == 44 {
+                        r = emit!(IrOp::ImageTexelPointer, ptr, r, n, one);
+                    }
+                    if mode == 45 {
+                        r = emit!(IrOp::GetEquivalentStructuredBuffer, s, r);
+                    }
+                    if mode == 46 {
+                        r = emit!(IrOp::SizedBufferToUnsizedBuffer, s, r);
+                    }
+                    let result = match mode {
+                        47 => {
+                            let t = pick!(y, p, e);
+                            let c = emit!(IrOp::Sample, i, r, t, n);
+                            b.module_mut().set_source_loc(c, loc.offset(5))?;
+                            c
+                        }
+                        48 => {
+                            let v = value!(r);
+                            let m1 = element!(arr, v);
+                            let m2 = element!(arr, n);
+                            let t = pick!(y, m1, m2);
+                            value!(t)
+                        }
+                        49 => {
+                            let v = value!(r);
+                            let w = value!(r);
+                            b.emit_add(i, v, w)?
+                        }
+                        50 => {
+                            let void = b.get_type(IrOp::VoidType, &[])?;
+                            let v = emit!(IrOp::Store, void, r, n);
+                            b.module_mut().set_source_loc(v, loc.offset(5))?;
+                            n
+                        }
+                        _ => value!(r),
+                    };
+                    b.emit_return_value(Some(result))?;
+                }
+            }
+            writeln!(output, "case {format} {mode}").unwrap();
+            let changed = specialize_resource_selections(&mut m, target, &mut sink)
+                .unwrap_or_else(|err| panic!("target {format} mode {mode} {err:?}"));
+            writeln!(output, "{} {}", u8::from(changed), sink.error_count()).unwrap();
+            output.extend_from_slice(sink.output());
+            show_function(&m, f, &sources, &mut output);
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-select-resources")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {} after {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr),
+        String::from_utf8_lossy(&native.stdout).lines().last()
+    );
+    let rust = String::from_utf8(output).unwrap();
+    let cpp = String::from_utf8(native.stdout).unwrap();
+    let mut rows = cpp.split("\ncase ");
+    for graph in rust.split("\ncase ") {
+        assert_eq!(graph, rows.next().unwrap());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}

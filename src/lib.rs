@@ -408,6 +408,9 @@ pub mod ir_restructure_scoping;
 #[path = "../source/slang/ir-passes/slang-ir-obfuscate-loc.rs"]
 pub mod ir_obfuscate_loc;
 
+#[path = "../source/slang/ir-passes/slang-ir-specialize-resource-selections.rs"]
+pub mod ir_specialize_resource_selections;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 
