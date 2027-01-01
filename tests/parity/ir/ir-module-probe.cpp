@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-sccp.h"
 #include "slang/ir-passes/slang-ir-thread-switch-on-constant-phi.h"
 #include "slang/ir-passes/slang-ir-ssa.h"
 #include "slang/ir-passes/slang-ir-defer-buffer-load.h"
@@ -10064,6 +10065,298 @@ static int exerciseSwitchThreading()
     return 0;
 }
 
+
+static int exerciseSCCP()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("fold.slang"),
+        String("return x / 0;\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = SourceLoc::fromRaw(view->getRange().begin.getRaw() + 9);
+    for (int op = 0; op < kIROpCount; op++)
+        if (isEvaluableOpCode(IROp(op)))
+            std::cout << op << " ";
+    std::cout << "\n";
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto boolean = b.getBoolType();
+        auto i = b.getIntType();
+        auto f = b.getFloatType();
+        auto yes = b.getBoolValue(true);
+        auto no = b.getBoolValue(false);
+        auto fn = b.createFunc();
+        b.setInsertInto(fn);
+        b.emitBlock();
+        auto fold = [&](IROp op, IRType* ty, std::initializer_list<IRInst*> operands)
+        {
+            auto expr = b.emitIntrinsicInst(ty, op, UInt(operands.size()), operands.begin());
+            auto folded = tryConstantFoldInst(m, nullptr, expr);
+            std::cout << int(op) << " " << int(folded->getOp()) << " "
+                      << int(folded->getDataType()->getOp());
+            if (auto value = as<IRConstant>(folded))
+                std::cout << " " << uint64_t(value->value.uintVal);
+            std::cout << "\n";
+        };
+        for (auto kind :
+             {kIROp_Int8Type,
+              kIROp_UInt8Type,
+              kIROp_Int16Type,
+              kIROp_UInt16Type,
+              kIROp_IntType,
+              kIROp_UIntType,
+              kIROp_Int64Type,
+              kIROp_UInt64Type,
+              kIROp_IntPtrType,
+              kIROp_UIntPtrType})
+        {
+            auto ty = b.getType(kind);
+            auto x = b.getIntValue(ty, -85);
+            auto y = b.getIntValue(ty, 3);
+            auto neg = b.getIntValue(ty, -1);
+            auto wide = b.getIntValue(ty, 32);
+            for (auto op :
+                 {kIROp_Add,
+                  kIROp_Sub,
+                  kIROp_Mul,
+                  kIROp_Div,
+                  kIROp_IRem,
+                  kIROp_BitAnd,
+                  kIROp_BitOr,
+                  kIROp_BitXor,
+                  kIROp_Lsh,
+                  kIROp_Rsh})
+                fold(op, ty, {x, y});
+            for (auto op : {kIROp_Lsh, kIROp_Rsh})
+            {
+                fold(op, ty, {x, neg});
+                fold(op, ty, {x, wide});
+            }
+            for (auto op : {kIROp_Eql, kIROp_Neq, kIROp_Geq, kIROp_Leq, kIROp_Less, kIROp_Greater})
+                fold(op, boolean, {x, y});
+            fold(kIROp_Neg, ty, {x});
+            fold(kIROp_BitNot, ty, {x});
+            fold(kIROp_IntCast, i, {x});
+            fold(kIROp_CastIntToFloat, f, {x});
+            fold(kIROp_CastFloatToInt, ty, {b.getFloatValue(f, 42.75)});
+            fold(kIROp_CastFloatToInt, ty, {b.getFloatValue(f, 1.0e30)});
+            fold(kIROp_Select, ty, {yes, x, y});
+            fold(kIROp_DefaultConstruct, ty, {});
+            fold(kIROp_BitCast, ty, {b.getFloatValue(f, -0.0)});
+            fold(kIROp_Div, ty, {x, b.getIntValue(ty, 0)});
+        }
+        for (auto kind :
+             {kIROp_FloatType,
+              kIROp_DoubleType,
+              kIROp_HalfType,
+              kIROp_BFloat16Type,
+              kIROp_FloatE4M3Type,
+              kIROp_FloatE5M2Type})
+        {
+            auto ty = b.getType(kind);
+            auto x = b.getFloatValue(ty, -5.5);
+            auto y = b.getFloatValue(ty, 2.0);
+            for (auto op : {kIROp_Add, kIROp_Sub, kIROp_Mul, kIROp_Div, kIROp_FRem})
+                fold(op, ty, {x, y});
+            if (kind == kIROp_FloatType || kind == kIROp_DoubleType || kind == kIROp_HalfType)
+                for (auto op :
+                     {kIROp_Eql, kIROp_Neq, kIROp_Geq, kIROp_Leq, kIROp_Less, kIROp_Greater})
+                    fold(op, boolean, {x, y});
+            fold(kIROp_Neg, ty, {x});
+            fold(kIROp_DefaultConstruct, ty, {});
+            fold(kIROp_BitCast, i, {x});
+            fold(kIROp_FloatCast, f, {x});
+            fold(kIROp_FloatCast, ty, {b.getFloatValue(f, 3.75)});
+            fold(kIROp_CastFloatToInt, boolean, {x});
+        }
+        fold(kIROp_Not, boolean, {no});
+        fold(kIROp_And, boolean, {no, yes});
+        fold(kIROp_Or, boolean, {no, yes});
+        fold(kIROp_BitCast, f, {b.getIntValue(i, 0x7fa12345)});
+        auto big = b.getType(kIROp_Int64Type);
+        auto high = b.getIntValue(b.getType(kIROp_UInt64Type), -1);
+        auto low = b.getIntValue(i, -1);
+        fold(kIROp_Less, boolean, {low, high});
+        fold(kIROp_Eql, boolean, {high, low});
+        auto min = b.getIntValue(big, INT64_MIN);
+        fold(kIROp_Div, big, {min, b.getIntValue(big, -1)});
+        fold(kIROp_IRem, big, {min, b.getIntValue(big, -1)});
+        fold(kIROp_BitCast, b.getType(kIROp_DoubleType), {min});
+    }
+
+    for (int mode = 0; mode < 22; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        IRInst* computed = two;
+        if (mode == 10 || mode == 11)
+        {
+            IRInst* ops[] = {two, one};
+            computed = b.emitIntrinsicInst(i, kIROp_ConstexprShl, 2, ops);
+        }
+        if (mode == 12)
+        {
+            auto generic = b.emitGeneric();
+            b.setInsertInto(generic);
+            b.emitBlock();
+        }
+        auto f = b.createFunc();
+        IRType* param = i;
+        f->setFullType(b.getFuncType(1, &param, i));
+        if (mode == 12)
+            b.emitReturn(f);
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        auto input = b.emitParam(i);
+        IRInst* checkpoint = nullptr;
+        IRInst* address = nullptr;
+        // tests/diagnostics/sccp-div-by-zero.slang after Boolean specialization.
+        if (mode >= 20)
+        {
+            auto flag = b.emitVar(b.getBoolType());
+            auto cond = b.emitLess(mode == 20 ? zero : two, one);
+            auto a = b.emitBlock();
+            auto c = b.emitBlock();
+            auto join = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitIfElse(cond, a, c, join);
+            b.setInsertInto(a);
+            b.emitStore(flag, b.getBoolValue(false));
+            b.emitBranch(join);
+            b.setInsertInto(c);
+            b.emitStore(flag, b.getBoolValue(true));
+            b.emitBranch(join);
+            b.setInsertInto(join);
+            IRInst* value = b.emitLoad(flag);
+            IRInst* args[] = {one, b.emitIntrinsicInst(i, kIROp_IntCast, 1, &value)};
+            auto div = b.emitIntrinsicInst(i, kIROp_Div, 2, args);
+            div->sourceLoc = loc;
+            b.emitReturn(div);
+            if (!constructSSA(m, f))
+                return 1;
+        }
+        else if (mode == 19)
+        {
+            b.emitBlock();
+            address = b.emitVar(i);
+            b.emitReturn(two);
+            b.setInsertInto(entry);
+            checkpoint = b.emitReportCheckpointStore(i, f, address);
+            b.emitReturn(input);
+        }
+        else if (mode == 6 || mode == 7 || mode == 8)
+        {
+            IRInst* args[] = {input, zero};
+            auto bad = b.emitIntrinsicInst(i, mode == 7 ? kIROp_IRem : kIROp_Div, 2, args);
+            bad->sourceLoc = loc;
+            b.emitReturn(bad);
+        }
+        else if (mode == 9 || mode == 10 || mode == 11 || mode == 12 || mode == 13)
+        {
+            auto sum = b.emitAdd(i, computed, one);
+            b.emitReturn(b.emitAdd(i, sum, one));
+            if (mode == 13)
+            {
+                b.emitBlock();
+                b.emitReturn(two);
+            }
+        }
+        else if (mode == 14 || mode == 15)
+        {
+            auto header = b.emitBlock();
+            auto body = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitLoop(header, end, header, 1, &one);
+            b.setInsertInto(header);
+            auto p = b.emitParam(i);
+            auto cond = b.emitLess(p, two);
+            b.emitIfElse(cond, body, end, body);
+            b.setInsertInto(body);
+            IRInst* next = mode == 14 ? one : b.emitAdd(i, p, one);
+            b.emitBranch(header, 1, &next);
+            b.setInsertInto(end);
+            b.emitReturn(p);
+        }
+        else
+        {
+            auto a = b.emitBlock();
+            auto c = b.emitBlock();
+            auto join = b.emitBlock();
+            b.setInsertInto(entry);
+            if (mode == 3 || mode == 4 || mode == 5)
+            {
+                IRInst* cases[] = {one, a, two, c};
+                b.emitSwitch(mode == 3 ? one : mode == 4 ? zero : input, join, c, 4, cases);
+            }
+            else
+            {
+                auto cond = b.emitLess(
+                    mode == 0 || mode == 16 ? zero
+                    : mode == 1             ? two
+                                            : input,
+                    one);
+                b.emitIfElse(cond, a, c, join);
+            }
+            b.setInsertInto(a);
+            IRInst* left = mode == 17 ? one : b.emitAdd(i, one, two);
+            if (mode == 16)
+                b.emitReturn(left);
+            else
+                b.emitBranch(join, 1, &left);
+            b.setInsertInto(c);
+            IRInst* right = mode == 17 ? one : mode == 18 ? b.emitAdd(i, two, one) : two;
+            if (mode == 16)
+                b.emitReturn(right);
+            else
+                b.emitBranch(join, 1, &right);
+            b.setInsertInto(join);
+            if (mode == 16)
+                b.emitUnreachable();
+            else
+                b.emitReturn(b.emitAdd(i, b.emitParam(i), one));
+        }
+        DiagnosticSink sink(&sources, nullptr);
+        bool changed;
+        if (mode == 10)
+            changed = applySparseConditionalConstantPropagationForGlobalScope(m, nullptr, &sink);
+        else if (mode == 9)
+        {
+            auto inst = f->getFirstBlock()->getFirstOrdinaryInst();
+            changed = tryConstantFoldInst(m, nullptr, inst) != inst;
+        }
+        else if (mode == 12 || mode == 11 || mode == 0 || mode == 8)
+            changed = applySparseConditionalConstantPropagation(
+                m.Ptr(),
+                nullptr,
+                mode == 8 ? nullptr : &sink);
+        else
+            changed = applySparseConditionalConstantPropagation((IRInst*)f, nullptr, &sink);
+        bool again = applySparseConditionalConstantPropagation(
+            (IRInst*)f,
+            nullptr,
+            mode == 8 ? nullptr : &sink);
+        std::cout << mode << " " << changed << " " << again << " " << sink.getErrorCount() << "\n";
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        if (checkpoint)
+            std::cout << (checkpoint->getOperand(2) == address) << (!address->getParent())
+                      << (!address->getFullType()) << "\n";
+        else
+            showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -10158,6 +10451,8 @@ int main(int argc, char** argv)
         return exerciseSSA();
     if (argc == 2 && std::strcmp(argv[1], "ir-switch-threading") == 0)
         return exerciseSwitchThreading();
+    if (argc == 2 && std::strcmp(argv[1], "ir-sccp") == 0)
+        return exerciseSCCP();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

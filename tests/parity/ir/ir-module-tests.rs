@@ -15728,3 +15728,470 @@ fn native_and_rust_match_switch_threading() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_sccp() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::{InstPayload, IrBuilder, IrError},
+        ir_sccp::*,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"fold.slang".to_vec()),
+        b"return x / 0;\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(9).unwrap();
+    for n in 0..IrOp::COUNT {
+        if is_evaluable_op_code(IrOp::from_raw(n as i32)) {
+            write!(output, "{n} ").unwrap();
+        }
+    }
+    writeln!(output).unwrap();
+    {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let boolean = b.get_type(IrOp::BoolType, &[])?;
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let f = b.get_type(IrOp::FloatType, &[])?;
+        let yes = b.get_bool_value(true)?;
+        let no = b.get_bool_value(false)?;
+        let func = b.create_func()?;
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block()?;
+        let mut fold =
+            |b: &mut IrBuilder<'_>, op: IrOp, ty, operands: &[InstId]| -> Result<(), IrError> {
+                let args = operands.iter().copied().map(Some).collect::<Vec<_>>();
+                let expr = b.emit_inst(op, Some(ty), &args)?;
+                let folded = fold_in_builder(b, None, expr)?;
+                let m = b.module();
+                let inst = m.require(folded)?;
+                write!(
+                    output,
+                    "{} {} {}",
+                    op.raw(),
+                    inst.op().raw(),
+                    m.require(m.data_type(folded)?.unwrap())?.op().raw()
+                )
+                .unwrap();
+                if let InstPayload::Integer(bits) | InstPayload::Float(bits) = inst.payload() {
+                    write!(output, " {bits}").unwrap();
+                }
+                writeln!(output).unwrap();
+                Ok(())
+            };
+        for kind in [
+            IrOp::Int8Type,
+            IrOp::UInt8Type,
+            IrOp::Int16Type,
+            IrOp::UInt16Type,
+            IrOp::IntType,
+            IrOp::UIntType,
+            IrOp::Int64Type,
+            IrOp::UInt64Type,
+            IrOp::IntPtrType,
+            IrOp::UIntPtrType,
+        ] {
+            let ty = b.get_type(kind, &[])?;
+            let x = b.get_int_value(ty, -85)?;
+            let y = b.get_int_value(ty, 3)?;
+            let neg = b.get_int_value(ty, -1)?;
+            let wide = b.get_int_value(ty, 32)?;
+            for op in [
+                IrOp::Add,
+                IrOp::Sub,
+                IrOp::Mul,
+                IrOp::Div,
+                IrOp::IRem,
+                IrOp::BitAnd,
+                IrOp::BitOr,
+                IrOp::BitXor,
+                IrOp::Lsh,
+                IrOp::Rsh,
+            ] {
+                fold(&mut b, op, ty, &[x, y])?;
+            }
+            for op in [IrOp::Lsh, IrOp::Rsh] {
+                fold(&mut b, op, ty, &[x, neg])?;
+                fold(&mut b, op, ty, &[x, wide])?;
+            }
+            for op in [
+                IrOp::Eql,
+                IrOp::Neq,
+                IrOp::Geq,
+                IrOp::Leq,
+                IrOp::Less,
+                IrOp::Greater,
+            ] {
+                fold(&mut b, op, boolean, &[x, y])?;
+            }
+            fold(&mut b, IrOp::Neg, ty, &[x])?;
+            fold(&mut b, IrOp::BitNot, ty, &[x])?;
+            fold(&mut b, IrOp::IntCast, i, &[x])?;
+            fold(&mut b, IrOp::CastIntToFloat, f, &[x])?;
+            for value in [42.75, 1.0e30] {
+                let float = b.get_float_value(f, value)?;
+                fold(&mut b, IrOp::CastFloatToInt, ty, &[float])?;
+            }
+            fold(&mut b, IrOp::Select, ty, &[yes, x, y])?;
+            fold(&mut b, IrOp::DefaultConstruct, ty, &[])?;
+            let sign = b.get_float_value(f, -0.0)?;
+            fold(&mut b, IrOp::BitCast, ty, &[sign])?;
+            let zero = b.get_int_value(ty, 0)?;
+            fold(&mut b, IrOp::Div, ty, &[x, zero])?;
+        }
+        for kind in [
+            IrOp::FloatType,
+            IrOp::DoubleType,
+            IrOp::HalfType,
+            IrOp::BFloat16Type,
+            IrOp::FloatE4M3Type,
+            IrOp::FloatE5M2Type,
+        ] {
+            let ty = b.get_type(kind, &[])?;
+            let x = b.get_float_value(ty, -5.5)?;
+            let y = b.get_float_value(ty, 2.0)?;
+            for op in [IrOp::Add, IrOp::Sub, IrOp::Mul, IrOp::Div, IrOp::FRem] {
+                fold(&mut b, op, ty, &[x, y])?;
+            }
+            if matches!(kind, IrOp::FloatType | IrOp::DoubleType | IrOp::HalfType) {
+                for op in [
+                    IrOp::Eql,
+                    IrOp::Neq,
+                    IrOp::Geq,
+                    IrOp::Leq,
+                    IrOp::Less,
+                    IrOp::Greater,
+                ] {
+                    fold(&mut b, op, boolean, &[x, y])?;
+                }
+            }
+            fold(&mut b, IrOp::Neg, ty, &[x])?;
+            fold(&mut b, IrOp::DefaultConstruct, ty, &[])?;
+            fold(&mut b, IrOp::BitCast, i, &[x])?;
+            fold(&mut b, IrOp::FloatCast, f, &[x])?;
+            let other = b.get_float_value(f, 3.75)?;
+            fold(&mut b, IrOp::FloatCast, ty, &[other])?;
+            fold(&mut b, IrOp::CastFloatToInt, boolean, &[x])?;
+        }
+        fold(&mut b, IrOp::Not, boolean, &[no])?;
+        fold(&mut b, IrOp::And, boolean, &[no, yes])?;
+        fold(&mut b, IrOp::Or, boolean, &[no, yes])?;
+        let nan = b.get_int_value(i, 0x7fa12345)?;
+        fold(&mut b, IrOp::BitCast, f, &[nan])?;
+        let big = b.get_type(IrOp::Int64Type, &[])?;
+        let uint = b.get_type(IrOp::UInt64Type, &[])?;
+        let high = b.get_int_value(uint, -1)?;
+        let low = b.get_int_value(i, -1)?;
+        fold(&mut b, IrOp::Less, boolean, &[low, high])?;
+        fold(&mut b, IrOp::Eql, boolean, &[high, low])?;
+        let min = b.get_int_value(big, i64::MIN)?;
+        let neg = b.get_int_value(big, -1)?;
+        fold(&mut b, IrOp::Div, big, &[min, neg])?;
+        fold(&mut b, IrOp::IRem, big, &[min, neg])?;
+        let double = b.get_type(IrOp::DoubleType, &[])?;
+        fold(&mut b, IrOp::BitCast, double, &[min])?;
+    }
+
+    for mode in 0..22 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let computed = if mode == 10 || mode == 11 {
+            b.emit_constexpr_shl(i, two, one)?
+        } else {
+            two
+        };
+        if mode == 12 {
+            let generic = b.emit_generic()?;
+            b.set_insert_location(InsertLocation::AtEnd(generic));
+            b.emit_block()?;
+        }
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        if mode == 12 {
+            b.emit_return_value(Some(f))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let input = b.emit_param(Some(i))?;
+        let mut observer = None;
+        if mode >= 20 {
+            let boolean = b.get_type(IrOp::BoolType, &[])?;
+            let flag = b.emit_var(boolean, None)?;
+            let cond = b.emit_less(if mode == 20 { zero } else { two }, one)?;
+            let a = b.emit_block()?;
+            let c = b.emit_block()?;
+            let join = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            b.emit_if_else(cond, a, c, join)?;
+            for (block, value) in [(a, false), (c, true)] {
+                b.set_insert_location(InsertLocation::AtEnd(block));
+                let lit = b.get_bool_value(value)?;
+                b.emit_store(flag, lit)?;
+                b.emit_branch(join, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(join));
+            let value = b.emit_load(flag)?;
+            let cast = b.emit_inst(IrOp::IntCast, Some(i), &[Some(value)])?;
+            let div = b.emit_inst(IrOp::Div, Some(i), &[Some(one), Some(cast)])?;
+            b.set_inst_source_loc(div, loc)?;
+            b.emit_return_value(Some(div))?;
+            assert!(crate::ir_ssa::construct_ssa_for_code(&mut m, f)?);
+        } else if mode == 19 {
+            b.emit_block()?;
+            let address = b.emit_var(i, None)?;
+            b.emit_return_value(Some(two))?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            let checkpoint = b.emit_report_checkpoint_store(i, f, address)?;
+            b.emit_return_value(Some(input))?;
+            observer = Some((checkpoint, address));
+        } else if (6..=8).contains(&mode) {
+            let bad = b.emit_inst(
+                if mode == 7 { IrOp::IRem } else { IrOp::Div },
+                Some(i),
+                &[Some(input), Some(zero)],
+            )?;
+            b.set_inst_source_loc(bad, loc)?;
+            b.emit_return_value(Some(bad))?;
+        } else if (9..=13).contains(&mode) {
+            let sum = b.emit_add(i, computed, one)?;
+            let value = b.emit_add(i, sum, one)?;
+            b.emit_return_value(Some(value))?;
+            if mode == 13 {
+                b.emit_block()?;
+                b.emit_return_value(Some(two))?;
+            }
+        } else if mode == 14 || mode == 15 {
+            let header = b.emit_block()?;
+            let body = b.emit_block()?;
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            b.emit_loop(header, end, header, &[Some(one)])?;
+            b.set_insert_location(InsertLocation::AtEnd(header));
+            let p = b.emit_param(Some(i))?;
+            let cond = b.emit_less(p, two)?;
+            b.emit_if_else(cond, body, end, body)?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            let next = if mode == 14 {
+                one
+            } else {
+                b.emit_add(i, p, one)?
+            };
+            b.emit_branch(header, &[Some(next)])?;
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            b.emit_return_value(Some(p))?;
+        } else {
+            let a = b.emit_block()?;
+            let c = b.emit_block()?;
+            let join = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            if (3..=5).contains(&mode) {
+                b.emit_switch(
+                    match mode {
+                        3 => one,
+                        4 => zero,
+                        _ => input,
+                    },
+                    join,
+                    c,
+                    &[one, a, two, c].map(Some),
+                )?;
+            } else {
+                let cond = b.emit_less(
+                    match mode {
+                        0 | 16 => zero,
+                        1 => two,
+                        _ => input,
+                    },
+                    one,
+                )?;
+                b.emit_if_else(cond, a, c, join)?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(a));
+            let left = if mode == 17 {
+                one
+            } else {
+                b.emit_add(i, one, two)?
+            };
+            if mode == 16 {
+                b.emit_return_value(Some(left))?;
+            } else {
+                b.emit_branch(join, &[Some(left)])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(c));
+            let right = match mode {
+                17 => one,
+                18 => b.emit_add(i, two, one)?,
+                _ => two,
+            };
+            if mode == 16 {
+                b.emit_return_value(Some(right))?;
+            } else {
+                b.emit_branch(join, &[Some(right)])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(join));
+            if mode == 16 {
+                b.emit_unreachable()?;
+            } else {
+                let phi = b.emit_param(Some(i))?;
+                let result = b.emit_add(i, phi, one)?;
+                b.emit_return_value(Some(result))?;
+            }
+        }
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let changed = match mode {
+            10 => apply_sparse_conditional_constant_propagation_for_global_scope(
+                &mut m,
+                None,
+                Some(&mut sink),
+            )?,
+            9 => {
+                let inst = m.first_ordinary_inst(entry)?.unwrap();
+                try_constant_fold_inst(&mut m, None, inst)? != inst
+            }
+            12 | 11 | 0 | 8 => apply_sparse_conditional_constant_propagation(
+                &mut m,
+                None,
+                (mode != 8).then_some(&mut sink),
+            )?,
+            _ => apply_sparse_conditional_constant_propagation_for_inst(
+                &mut m,
+                f,
+                None,
+                Some(&mut sink),
+                None,
+            )?,
+        };
+        let again = apply_sparse_conditional_constant_propagation_for_inst(
+            &mut m,
+            f,
+            None,
+            (mode != 8).then_some(&mut sink),
+            None,
+        )?;
+        writeln!(
+            output,
+            "{mode} {} {} {}",
+            u8::from(changed),
+            u8::from(again),
+            sink.error_count()
+        )
+        .unwrap();
+        output.extend_from_slice(sink.output());
+        if mode >= 20 {
+            assert_eq!(sink.error_count(), i32::from(mode == 20));
+        }
+        if let Some((checkpoint, address)) = observer {
+            assert!(!changed && !again);
+            writeln!(
+                output, "{}{}{}",
+                u8::from(m.require(checkpoint)?.required_operand(2)? == address),
+                u8::from(m.require(address)?.parent().is_none()),
+                u8::from(m.require(address)?.full_type().is_none()),
+            ).unwrap();
+        } else {
+            show_function(&m, f, &sources, &mut output);
+        }
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-sccp")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let actual = String::from_utf8(output).unwrap();
+    let expected = String::from_utf8(native.stdout).unwrap();
+    if actual != expected {
+        for (n, (rust, cpp)) in actual.lines().zip(expected.lines()).enumerate() {
+            assert_eq!(rust, cpp, "output line {}", n + 1);
+        }
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+#[test]
+fn sccp_external_resolution_and_pointer_size() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        ir::{IrBuilder, IrError},
+        ir_layout::LayoutTarget,
+        ir_sccp::*,
+    };
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let global = b.create_global_param(Some(i))?;
+    let other = b.create_global_param(Some(i))?;
+    let one = b.get_default_int_value(1)?;
+    let two = b.get_default_int_value(2)?;
+    let f = b.create_func()?;
+    let sig = b.get_func_type(i, &[], None)?;
+    b.set_full_type(f, sig)?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    b.emit_block()?;
+    let first = b.emit_add(i, one, one)?;
+    let sum = b.emit_add(i, global, first)?;
+    let ret = b.emit_return_value(Some(sum))?;
+    let mut cyclic = |_: &mut IrBuilder<'_>, id| Ok(if id == global { other } else { global });
+    assert!(matches!(
+        apply_sparse_conditional_constant_propagation_for_inst(
+            &mut m,
+            f,
+            None,
+            None,
+            Some(&mut cyclic)
+        ),
+        Err(crate::ir::IrDiagnosticError::Ir(IrError::CyclicDependency))
+    ));
+    assert_eq!(m.require(ret)?.required_operand(0)?, sum);
+    let mut resolve = |_: &mut IrBuilder<'_>, id| {
+        assert_eq!(id, global);
+        Ok(two)
+    };
+    assert!(apply_sparse_conditional_constant_propagation_for_inst(
+        &mut m,
+        f,
+        None,
+        None,
+        Some(&mut resolve)
+    )?);
+    assert_eq!(m.int_value(m.require(ret)?.required_operand(0)?)?, 4);
+
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::Before(ret));
+    let ptr = b.get_type(IrOp::UIntPtrType, &[])?;
+    let wide = b.get_type(IrOp::UInt64Type, &[])?;
+    let x = b.get_int_value(wide, 0x1_ffff_ffff)?;
+    let cast = b.emit_inst(IrOp::BitCast, Some(ptr), &[Some(x)])?;
+    assert_eq!(try_constant_fold_inst(&mut m, None, cast)?, cast);
+    for (pointer_size, expected) in [(4, 0xffff_ffff_i64), (8, 0x1_ffff_ffff_i64)] {
+        let target = LayoutTarget {
+            target: crate::type_text_util::compile_target::CPP_SOURCE,
+            pointer_size,
+            string_layout: None,
+            bindless_texture_nv: false,
+        };
+        let folded = try_constant_fold_inst(&mut m, Some(target), cast)?;
+        assert_eq!(m.int_value(folded)?, expected);
+    }
+    Ok(())
+}

@@ -330,6 +330,9 @@ pub mod ir_ssa;
 #[path = "../source/slang/ir-passes/slang-ir-thread-switch-on-constant-phi.rs"]
 pub mod ir_thread_switch_on_constant_phi;
 
+#[path = "../source/slang/ir-passes/slang-ir-sccp.rs"]
+pub mod ir_sccp;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

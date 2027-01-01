@@ -2753,7 +2753,7 @@ fn is_f32_nan(bits: u32) -> bool {
     bits & 0x7fff_ffff > 0x7f80_0000
 }
 
-fn narrow_f64_bits(value: f64) -> u32 {
+pub(crate) fn narrow_f64_bits(value: f64) -> u32 {
     let bits = value.to_bits();
     if bits & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000 {
         let sign = (bits >> 63) as u32;
@@ -2765,7 +2765,7 @@ fn narrow_f64_bits(value: f64) -> u32 {
     }
 }
 
-fn widen_f32_bits(bits: u32) -> u64 {
+pub(crate) fn widen_f32_bits(bits: u32) -> u64 {
     if is_f32_nan(bits) {
         let sign = u64::from(bits >> 31);
         let fraction = u64::from(bits & 0x007f_ffff);
