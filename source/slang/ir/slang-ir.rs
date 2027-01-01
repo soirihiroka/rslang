@@ -7467,10 +7467,10 @@ impl IrBuilder<'_> {
         &mut self,
         base: InstId,
         accesses: &[Option<InstId>],
-        new_value: InstId,
+        new_value: impl Into<Option<InstId>>,
     ) -> Result<InstId, IrError> {
         let ty = self.module.require(base)?.full_type();
-        let mut args = vec![Some(base), Some(new_value)];
+        let mut args = vec![Some(base), new_value.into()];
         args.extend_from_slice(accesses);
         self.emit_inst(IrOp::UpdateElement, ty, &args)
     }

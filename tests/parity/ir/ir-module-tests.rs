@@ -11317,3 +11317,147 @@ fn native_and_rust_match_matrix_buffer_wrappers() -> Result<(), crate::ir::IrErr
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_autodiff_address_elimination() -> Result<(), crate::ir::IrDiagnosticError>
+{
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_addr_inst_elimination::eliminate_address_insts,
+        type_system_shared::{AccessQualifier, AddressSpace},
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"addr.slang".to_vec()),
+        b"read\nwrite\ncall\nother\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |n| view.read().unwrap().range().loc_at(n).unwrap();
+    for mode in 0..12 {
+        let mut m = IrModule::new();
+        let module = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        b.set_insert_location(InsertLocation::AtEnd(module));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let array = b.get_type(IrOp::ArrayType, &[Some(i), Some(two)])?;
+        let record = b.create_struct_type()?;
+        let key = b.create_struct_key()?;
+        b.create_struct_field(Some(record), key, array)?;
+        if mode == 6 {
+            b.add_decoration(record, IrOp::NonCopyableTypeDecoration, &[])?;
+        }
+        let callee = b.create_func()?;
+        let arg_type = if mode == 2 {
+            b.get_type(IrOp::BorrowInOutParamType, &[Some(i)])?
+        } else {
+            b.get_ref_param_type(i, AccessQualifier::ReadWrite, AddressSpace::Generic)?
+        };
+        let sig = b.get_func_type(v, &[arg_type, arg_type], None)?;
+        b.set_full_type(callee, sig)?;
+        let f = b.create_func()?;
+        let input = match mode {
+            3 => Some(b.get_ref_param_type(
+                record,
+                AccessQualifier::ReadWrite,
+                AddressSpace::Generic,
+            )?),
+            4 => Some(b.get_borrow_in_param_type(record, AddressSpace::Generic, false)?),
+            5 => Some(b.get_type(IrOp::PtrType, &[Some(record)])?),
+            _ => None,
+        };
+        let sig = b.get_func_type(v, input.as_slice(), None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let root = if input.is_some() {
+            b.emit_param(input)?
+        } else {
+            b.emit_var(record, (mode == 7).then_some(AddressSpace::UserPointer))?
+        };
+        if mode == 10 {
+            let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+            let slot = b.emit_var(ptr, None)?;
+            let loaded = b.emit_load(slot)?;
+            b.set_inst_source_loc(loaded, loc(0))?;
+            b.emit_load(loaded)?;
+        } else if mode == 6 || mode == 7 {
+            b.emit_load(root)?;
+            let address = b.emit_get_address(Some(i), root)?;
+            b.set_inst_source_loc(address, loc(16))?;
+        } else {
+            let field = b.emit_field_address(root, key)?;
+            let first = b.emit_element_address(field, zero)?;
+            let other = if mode == 11 {
+                let local = b.emit_var(record, None)?;
+                b.emit_field_address(local, key)?
+            } else {
+                field
+            };
+            let second = b.emit_element_address(other, one)?;
+            match mode {
+                0 | 9 => {
+                    let read = b.emit_load(first)?;
+                    b.set_inst_source_loc(read, loc(0))?;
+                    let store = b.emit_store(second, (mode != 9).then_some(read))?;
+                    b.set_inst_source_loc(store, loc(5))?;
+                }
+                8 => {
+                    let hint = b.get_string_value(b"element")?;
+                    b.add_decoration(first, IrOp::NameHintDecoration, &[Some(hint)])?;
+                    let load = b.emit_load(first)?;
+                    b.set_inst_source_loc(load, loc(0))?;
+                    b.emit_atomic_store(first, one, zero)?;
+                    b.emit_get_offset_ptr(first, one)?;
+                    let address = b.emit_get_address(Some(i), first)?;
+                    b.set_inst_source_loc(address, loc(16))?;
+                }
+                _ => {
+                    let args = [Some(first), Some(second)];
+                    let call = b.emit_call(Some(v), callee, &args)?;
+                    b.set_inst_source_loc(call, loc(11))?;
+                    if mode == 1 {
+                        let call = b.emit_call(Some(v), callee, &args)?;
+                        b.set_inst_source_loc(call, loc(16))?;
+                    }
+                }
+            }
+        }
+        b.emit_return()?;
+        let result = eliminate_address_insts(&mut m, f, &mut sink);
+        writeln!(
+            output,
+            "{} {}",
+            u8::from(result.is_ok()),
+            sink.error_count()
+        )
+        .unwrap();
+        result?;
+        assert_eq!(sink.error_count(), if mode == 8 { 1 } else { 0 });
+        output.extend_from_slice(sink.output());
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-address-elimination")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-addr-inst-elimination.h"
 #include "slang/ir-passes/slang-ir-wrap-structured-buffers.h"
 #include "slang/ir-passes/slang-ir-typeflow-set.h"
 #include "slang/ir-passes/slang-ir-expand-autodiff-parameter-contexts.h"
@@ -6781,6 +6782,106 @@ static int exerciseMatrixBuffers()
     return 0;
 }
 
+static int exerciseAddressElimination()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("addr.slang"),
+        String("read\nwrite\ncall\nother\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int n) { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + n); };
+    for (int mode = 0; mode < 12; ++mode)
+    {
+        auto m = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto v = b.getVoidType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        IRInst* dims[] = {i, b.getIntValue(2)};
+        auto array = b.getType(kIROp_ArrayType, 2, dims);
+        auto record = b.createStructType();
+        auto key = b.createStructKey();
+        b.createStructField(record, key, array);
+        if (mode == 6)
+            b.addDecoration(record, kIROp_NonCopyableTypeDecoration);
+        auto callee = b.createFunc();
+        IRType* argType = mode == 2 ? b.getType(kIROp_BorrowInOutParamType, i)
+                                    : b.getRefParamType(i, AddressSpace::Generic);
+        IRType* params[] = {argType, argType};
+        callee->setFullType(b.getFuncType(2, params, v));
+        auto f = b.createFunc();
+        IRType* input = nullptr;
+        if (mode == 3)
+            input = b.getRefParamType(record, AddressSpace::Generic);
+        if (mode == 4)
+            input = b.getBorrowInParamType(record, AddressSpace::Generic);
+        if (mode == 5)
+            input = b.getPtrType(record);
+        f->setFullType(b.getFuncType(input ? 1 : 0, &input, v));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* root = nullptr;
+        if (input)
+            root = b.emitParam(input);
+        else if (mode == 7)
+            root = b.emitVar(record, AddressSpace::UserPointer);
+        else
+            root = b.emitVar(record);
+        if (mode == 10)
+        {
+            auto slot = b.emitVar(b.getPtrType(i));
+            auto loaded = b.emitLoad(slot);
+            loaded->sourceLoc = loc(0);
+            b.emitLoad(loaded);
+        }
+        else if (mode == 6 || mode == 7)
+        {
+            b.emitLoad(root);
+            b.emitGetAddress(i, root)->sourceLoc = loc(16);
+        }
+        else
+        {
+            auto field = b.emitFieldAddress(root, key);
+            auto first = b.emitElementAddress(field, zero);
+            auto other = mode == 11 ? b.emitFieldAddress(b.emitVar(record), key) : field;
+            auto second = b.emitElementAddress(other, one);
+            if (mode == 0 || mode == 9)
+            {
+                auto read = b.emitLoad(first);
+                read->sourceLoc = loc(0);
+                b.emitStore(second, mode == 9 ? nullptr : read)->sourceLoc = loc(5);
+            }
+            else if (mode == 8)
+            {
+                b.addNameHintDecoration(first, toSlice("element"));
+                b.emitLoad(first)->sourceLoc = loc(0);
+                b.emitAtomicStore(first, one, zero);
+                b.emitGetOffsetPtr(first, one);
+                b.emitGetAddress(i, first)->sourceLoc = loc(16);
+            }
+            else
+            {
+                IRInst* args[] = {first, second};
+                b.emitCallInst(v, callee, 2, args)->sourceLoc = loc(11);
+                if (mode == 1)
+                    b.emitCallInst(v, callee, 2, args)->sourceLoc = loc(16);
+            }
+        }
+        b.emitReturn();
+        auto result = eliminateAddressInsts(f, &sink);
+        std::cout << (result == SLANG_OK) << ' ' << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -6823,6 +6924,8 @@ int main(int argc, char** argv)
         return exerciseUpcasts();
     if (argc == 2 && std::strcmp(argv[1], "ir-matrix-buffers") == 0)
         return exerciseMatrixBuffers();
+    if (argc == 2 && std::strcmp(argv[1], "ir-address-elimination") == 0)
+        return exerciseAddressElimination();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
