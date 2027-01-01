@@ -246,14 +246,16 @@ pub fn marshal_ref_managed_value_to_native_value(
 pub fn marshal_managed_value_to_native_value(
     b: &mut IrBuilder<'_>,
     param: InstId,
-    arg: InstId,
-) -> Result<InstId, IrError> {
-    match b.module().require(param)?.op() {
-        op if reference(op) => marshal_ref_managed_value_to_native_value(b, arg),
-        IrOp::StringType => b.emit_get_native_string(arg),
-        IrOp::InterfaceType => b.emit_get_native_ptr(arg),
-        _ => Ok(arg),
-    }
+    arg: Option<InstId>,
+) -> Result<Option<InstId>, IrError> {
+    let required = || arg.ok_or(IrError::InvalidOperand);
+    let converted = match b.module().require(param)?.op() {
+        op if reference(op) => marshal_ref_managed_value_to_native_value(b, required()?)?,
+        IrOp::StringType => b.emit_get_native_string(required()?)?,
+        IrOp::InterfaceType => b.emit_get_native_ptr(required()?)?,
+        _ => return Ok(arg),
+    };
+    Ok(Some(converted))
 }
 
 pub fn marshal_native_value_to_managed_value(
@@ -372,16 +374,14 @@ pub fn marshal_native_call(
     original_type: InstId,
     native_type: InstId,
     native_func: InstId,
-    original_args: &[InstId],
+    original_args: &[Option<InstId>],
 ) -> Result<InstId, IrError> {
     b.transact(|b| {
         let params = parameter_types(b.module(), original_type)?;
         let mut args = Vec::with_capacity(original_args.len());
         for (index, &value) in original_args.iter().enumerate() {
             let param = *params.get(index).ok_or(IrError::InvalidOperand)?;
-            args.push(Some(marshal_managed_value_to_native_value(
-                b, param, value,
-            )?));
+            args.push(marshal_managed_value_to_native_value(b, param, value)?);
         }
         let result = b.module().require(original_type)?.required_operand(0)?;
         // Import calls reach this pass after error handling has lowered throws.

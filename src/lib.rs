@@ -180,6 +180,12 @@ pub mod ir_dll_import;
 #[path = "../source/slang/ir-passes/slang-ir-dll-export.rs"]
 pub mod ir_dll_export;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-com-methods.rs"]
+pub mod ir_lower_com_methods;
+
+#[path = "../source/slang/ir-passes/slang-ir-com-interface.rs"]
+pub mod ir_com_interface;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

@@ -9202,7 +9202,7 @@ fn native_and_rust_match_dll_signatures_and_wrappers() -> Result<(), crate::ir::
         b.emit_param(Some(out))?,
         b.emit_param(Some(string))?,
     ];
-    let value = marshal_native_call(&mut b, signature, native, callee, &args)?;
+    let value = marshal_native_call(&mut b, signature, native, callee, &args.map(Some))?;
     b.emit_return_value(Some(value))?;
     show_function(&m, caller, &sources, &mut output);
     let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
@@ -9218,5 +9218,165 @@ fn native_and_rust_match_dll_signatures_and_wrappers() -> Result<(), crate::ir::
         String::from_utf8(output).unwrap(),
         String::from_utf8(native.stdout).unwrap()
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_com_methods_and_interface_uses() -> Result<(), crate::ir::IrDiagnosticError>
+{
+    use crate::{
+        artifact_desc_util::ArtifactStyle,
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_com_interface::lower_com_interfaces,
+    };
+    use std::io::Write as _;
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for style in [ArtifactStyle::Host, ArtifactStyle::Kernel] {
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let string = b.get_type(IrOp::StringType, &[])?;
+        let signature = b.get_func_type(i, &[i, string], None)?;
+        let single = b.get_func_type(i, &[i], None)?;
+        let bad = b.get_func_type(string, &[i], None)?;
+        let method = b.create_struct_key()?;
+        let same = b.create_struct_key()?;
+        let rejected = b.create_struct_key()?;
+        let absent = b.create_struct_key()?;
+        let requirements = [
+            b.create_interface_requirement_entry(same, Some(single))?,
+            b.create_interface_requirement_entry(rejected, Some(bad))?,
+            b.create_interface_requirement_entry(method, Some(signature))?,
+        ];
+        let iface = b.create_interface_type(&requirements.map(Some))?;
+        b.add_decoration(iface, IrOp::ComInterfaceDecoration, &[])?;
+        let class = b.create_class_type()?;
+        let table = b.create_witness_table(iface, Some(class))?;
+        let make = |b: &mut IrBuilder<'_>, ty| -> Result<InstId, IrError> {
+            let f = b.create_func()?;
+            b.set_full_type(f, ty)?;
+            Ok(f)
+        };
+        let implementation = make(&mut b, signature)?;
+        let keep = make(&mut b, single)?;
+        let invalid = make(&mut b, bad)?;
+        let name = b.get_string_value(b"invalid")?;
+        b.add_decoration(invalid, IrOp::NameHintDecoration, &[Some(name)])?;
+        let rewrapped = b.create_witness_table_entry(Some(table), method, Some(implementation))?;
+        let unchanged = b.create_witness_table_entry(Some(table), same, Some(keep))?;
+        let skip = b.create_witness_table_entry(Some(table), absent, Some(invalid))?;
+        let reject = b.create_witness_table_entry(Some(table), rejected, Some(invalid))?;
+        let global = b.create_global_param(Some(iface))?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(iface)])?;
+        let pointer = b.create_global_param(Some(ptr))?;
+        let native = b.get_type(IrOp::NativePtrType, &[Some(iface)])?;
+        let managed = b.get_type(IrOp::ComPtrType, &[Some(iface)])?;
+        let rtti = b.get_type(IrOp::RTTIPointerType, &[Some(iface)])?;
+        let other = b.create_interface_type(&[])?;
+        let untouched = b.create_global_param(Some(other))?;
+        let ordinary_table = b.create_witness_table(other, Some(class))?;
+        let caller = make(&mut b, signature)?;
+        b.set_insert_location(InsertLocation::AtEnd(caller));
+        b.emit_block()?;
+        let args = [b.emit_param(Some(i))?, b.emit_param(Some(string))?].map(Some);
+        let direct = b.emit_lookup_interface_method(Some(signature), table, method)?;
+        let table_ty = b.module().require(table)?.full_type();
+        let parent = b.emit_lookup_interface_method(table_ty, table, absent)?;
+        let nested = b.emit_lookup_interface_method(Some(signature), parent, method)?;
+        let ordinary = b.emit_lookup_interface_method(Some(signature), ordinary_table, method)?;
+        let regular_call = b.emit_call(Some(i), ordinary, &args)?;
+        let x = b.emit_call(Some(i), direct, &[None, args[1]])?;
+        let y = b.emit_call(Some(i), nested, &args)?;
+        let sum = b.emit_add(i, x, y)?;
+        b.emit_return_value(Some(sum))?;
+        lower_com_interfaces(&mut m, style, &mut sink)?;
+        write!(output, "{} ", sink.error_count()).unwrap();
+        let operand = |id, slot| m.require(id)?.required_operand(slot);
+        let ty = |id| m.require(id)?.full_type().ok_or(IrError::InvalidOperand);
+        let wrapper = operand(rewrapped, 1)?;
+        let witness = m
+            .find_decoration(class, IrOp::COMWitnessDecoration)?
+            .unwrap();
+        let first = operand(operand(sum, 0)?, 0)?;
+        let second = operand(operand(sum, 1)?, 0)?;
+        for check in [
+            wrapper != implementation,
+            operand(unchanged, 1)? == keep,
+            operand(skip, 1)? == invalid,
+            operand(reject, 1)? == invalid,
+            operand(witness, 0)? == table,
+            operand(requirements[2], 1)? == ty(direct)?,
+            operand(requirements[0], 1)? == single,
+            first == second,
+            operand(first, 0)? == table,
+            ty(global)?
+                == if style == ArtifactStyle::Host {
+                    managed
+                } else {
+                    native
+                },
+            operand(ty(pointer)?, 0)? == ty(global)?,
+            operand(ty(table)?, 0)? == iface,
+            operand(native, 0)? == iface,
+            operand(managed, 0)? == iface,
+            operand(rtti, 0)? == iface,
+            ty(untouched)? == other,
+            operand(regular_call, 0)? == ordinary,
+            ty(ordinary)? == signature,
+            m.require(operand(sum, 0)?)?.checked_operand(1)?.is_none(),
+        ] {
+            write!(output, "{}", u8::from(check)).unwrap();
+        }
+        output.push(b'\n');
+        output.extend_from_slice(sink.output());
+        show_function(&m, caller, &sources, &mut output);
+        show_function(&m, wrapper, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-com-interfaces")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn inst_pass_preserves_pending_order_when_siblings_move() -> Result<(), crate::ir::IrError> {
+    use crate::ir::{IrBuilder, IrError};
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let first = b.create_func()?;
+    let middle = b.create_func()?;
+    let last = b.create_func()?;
+    let mut order = Vec::new();
+    b.transact(|b| {
+        b.process_all_insts(|b, id| -> Result<(), IrError> {
+            if id == first {
+                b.insert_with_undo(last, InsertLocation::AtEnd(first))?;
+            }
+            if [first, middle, last].contains(&id) {
+                order.push(id);
+            }
+            Ok(())
+        })
+    })?;
+    assert_eq!(order, [first, middle, last]);
     Ok(())
 }

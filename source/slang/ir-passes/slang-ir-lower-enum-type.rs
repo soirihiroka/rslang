@@ -101,10 +101,9 @@ pub fn lower_enum_type(
     module: &mut IrModule,
     _sink: Option<&mut DiagnosticSink>,
 ) -> Result<(), IrError> {
-    let mut work = vec![module.root()];
     let mut context = EnumTypeLowering::default();
     IrBuilder::new(module).transact(|b| {
-        while let Some(id) = work.pop() {
+        b.process_all_insts(|b, id| -> Result<(), IrError> {
             match b.module().require(id)?.op() {
                 IrOp::EnumType => {
                     context
@@ -115,26 +114,11 @@ pub fn lower_enum_type(
                     b.with_insert_location(InsertLocation::Before(id), |b| {
                         context.lower_cast(b, id)
                     })?;
-                    continue;
                 }
                 _ => {}
             }
-            // A node with only decorations has no last child. Otherwise
-            // the native previous-sibling chain includes the decorations.
-            let m = b.module();
-            let mut child = m.require(id)?.last_decoration_or_child();
-            if m.match_through_attributed_type(child, |op| {
-                op.is_in(IrOp::FirstDecoration, IrOp::LastDecoration)
-            })?
-            .is_some()
-            {
-                continue;
-            }
-            while let Some(next) = child {
-                work.push(next);
-                child = m.require(next)?.prev();
-            }
-        }
+            Ok(())
+        })?;
         for (ty, tag) in context.lowered {
             if b.module().require(tag)?.op() == IrOp::BoolType {
                 canonicalize_bool_tag_constants(b, ty)?;

@@ -5628,6 +5628,37 @@ pub fn is_simple_decoration(op: IrOp) -> bool {
 }
 
 impl IrBuilder<'_> {
+    /// InstPassBase::processAllInsts from slang-ir-inst-pass-base.h.
+    /// Visit the current instruction before reading its possibly changed children.
+    pub(crate) fn process_all_insts<E: From<IrError>>(
+        &mut self,
+        mut visit: impl FnMut(&mut Self, InstId) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut work = indexmap::IndexSet::from([self.module().root()]);
+        while let Some(id) = work.pop() {
+            visit(self, id)?;
+            if self.module().inst(id).is_none() {
+                continue;
+            }
+            // A node with only decorations has no last child. Otherwise
+            // the native previous-sibling chain includes the decorations.
+            let m = self.module();
+            let mut child = m.require(id)?.last_decoration_or_child();
+            if m.match_through_attributed_type(child, |op| {
+                op.is_in(IrOp::FirstDecoration, IrOp::LastDecoration)
+            })?
+            .is_some()
+            {
+                continue;
+            }
+            while let Some(next) = child {
+                work.insert(next);
+                child = m.require(next)?.prev();
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn replace_uses(&mut self, old: InstId, new: InstId) -> Result<(), IrError> {
         self.module.require(old)?;
         self.module.require(new)?;

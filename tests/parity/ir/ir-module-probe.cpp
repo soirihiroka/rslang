@@ -7,6 +7,8 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-com-methods.h"
+#include "slang/ir-passes/slang-ir-com-interface.h"
 #include "slang/ir-passes/slang-ir-marshal-native-call.h"
 #include "slang/ir-passes/slang-ir-dll-import.h"
 #include "slang/ir-passes/slang-ir-dll-export.h"
@@ -5273,6 +5275,98 @@ static int exerciseNativeCalls()
     return 0;
 }
 
+static int exerciseComInterfaces()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (auto style : {ArtifactStyle::Host, ArtifactStyle::Kernel})
+    {
+        auto module = IRModule::create(session);
+        DiagnosticSink sink(&sources, nullptr);
+        IRBuilder b(module);
+        auto root = module->getModuleInst();
+        b.setInsertInto(root);
+        auto i = b.getIntType();
+        auto str = b.getStringType();
+        IRType* params[] = {i, str};
+        auto signature = b.getFuncType(2, params, i);
+        auto single = b.getFuncType(1, params, i);
+        auto bad = b.getFuncType(1, params, str);
+        auto method = b.createStructKey();
+        auto same = b.createStructKey();
+        auto rejected = b.createStructKey();
+        auto absent = b.createStructKey();
+        IRInst* requirements[] = {
+            b.createInterfaceRequirementEntry(same, single),
+            b.createInterfaceRequirementEntry(rejected, bad),
+            b.createInterfaceRequirementEntry(method, signature)};
+        auto iface = b.createInterfaceType(3, requirements);
+        b.addDecoration(iface, kIROp_ComInterfaceDecoration);
+        auto type = b.createClassType();
+        auto table = b.createWitnessTable(iface, type);
+        auto make = [&](IRType* ty)
+        {
+            auto f = b.createFunc();
+            f->setFullType(ty);
+            return f;
+        };
+        auto impl = make(signature);
+        auto keep = make(single);
+        auto invalid = make(bad);
+        b.addNameHintDecoration(invalid, toSlice("invalid"));
+        auto rewrapped = b.createWitnessTableEntry(table, method, impl);
+        auto unchanged = b.createWitnessTableEntry(table, same, keep);
+        auto skip = b.createWitnessTableEntry(table, absent, invalid);
+        auto reject = b.createWitnessTableEntry(table, rejected, invalid);
+        auto global = b.createGlobalParam(iface);
+        auto pointer = b.createGlobalParam(b.getPtrType(iface));
+        auto nativePtr = b.getNativePtrType(iface);
+        auto managedPtr = b.getComPtrType(iface);
+        auto rtti = b.getType(kIROp_RTTIPointerType, iface);
+        auto other = b.createInterfaceType(0, nullptr);
+        auto untouched = b.createGlobalParam(other);
+        auto ordinaryTable = b.createWitnessTable(other, type);
+        auto caller = make(signature);
+        b.setInsertInto(caller);
+        b.emitBlock();
+        IRInst* args[] = {b.emitParam(i), b.emitParam(str)};
+        auto direct = b.emitLookupInterfaceMethodInst(signature, table, method);
+        auto parent = b.emitLookupInterfaceMethodInst(table->getFullType(), table, absent);
+        auto nested = b.emitLookupInterfaceMethodInst(signature, parent, method);
+        auto ordinary = b.emitLookupInterfaceMethodInst(signature, ordinaryTable, method);
+        auto regularCall = b.emitCallInst(i, ordinary, 2, args);
+        IRInst* nullable[] = {nullptr, args[1]};
+        auto x = b.emitCallInst(i, direct, 2, nullable);
+        auto y = b.emitCallInst(i, nested, 2, args);
+        auto sum = b.emitAdd(i, x, y);
+        b.emitReturn(sum);
+        lowerComInterfaces(module, style, &sink);
+        std::cout << sink.getErrorCount() << ' ' << (rewrapped->getOperand(1) != impl)
+                  << (unchanged->getOperand(1) == keep) << (skip->getOperand(1) == invalid)
+                  << (reject->getOperand(1) == invalid)
+                  << (type->findDecoration<IRCOMWitnessDecoration>()->getOperand(0) == table)
+                  << (requirements[2]->getOperand(1) == direct->getFullType())
+                  << (requirements[0]->getOperand(1) == single)
+                  << (sum->getOperand(0)->getOperand(0) == sum->getOperand(1)->getOperand(0))
+                  << (sum->getOperand(0)->getOperand(0)->getOperand(0) == table)
+                  << (global->getFullType() ==
+                      (style == ArtifactStyle::Host ? (IRType*)managedPtr : (IRType*)nativePtr))
+                  << (pointer->getFullType()->getOperand(0) == global->getFullType())
+                  << (table->getConformanceType() == iface) << (nativePtr->getOperand(0) == iface)
+                  << (managedPtr->getOperand(0) == iface) << (rtti->getOperand(0) == iface)
+                  << (untouched->getFullType() == other)
+                  << (regularCall->getOperand(0) == ordinary)
+                  << (ordinary->getFullType() == signature)
+                  << (sum->getOperand(0)->getOperand(1) == nullptr) << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(caller, sources);
+        showFunction(rewrapped->getOperand(1), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5287,6 +5381,8 @@ int main(int argc, char** argv)
         return exerciseRayLocations();
     if (argc == 2 && std::strcmp(argv[1], "ir-native-calls") == 0)
         return exerciseNativeCalls();
+    if (argc == 2 && std::strcmp(argv[1], "ir-com-interfaces") == 0)
+        return exerciseComInterfaces();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

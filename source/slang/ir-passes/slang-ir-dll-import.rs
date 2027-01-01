@@ -136,7 +136,7 @@ impl DllImportContext {
         let entry = b.emit_block()?;
         let mut args = Vec::new();
         for ty in parameter_types(b.module(), declared)? {
-            args.push(b.emit_param(Some(ty))?);
+            args.push(Some(b.emit_param(Some(ty))?));
         }
         let current = b.emit_load_as(Some(native), address)?;
         let boolean = b.get_type(IrOp::BoolType, &[])?;
