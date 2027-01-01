@@ -184,9 +184,14 @@ pub enum ReadError {
     UnexpectedEnd,
 }
 
+enum PacketWriter<'a> {
+    Borrowed(&'a mut dyn Stream),
+    Owned(Box<dyn Stream + 'a>),
+}
+
 pub struct HttpPacketConnection<'a> {
     reader: BufferedReadStream<'a>,
-    writer: &'a mut dyn Stream,
+    writer: PacketWriter<'a>,
     header: HttpHeader,
     state: ReadState,
     error: ReadError,
@@ -194,6 +199,12 @@ pub struct HttpPacketConnection<'a> {
 }
 impl<'a> HttpPacketConnection<'a> {
     pub fn new(reader: BufferedReadStream<'a>, writer: &'a mut dyn Stream) -> Self {
+        Self::with_writer(reader, PacketWriter::Borrowed(writer))
+    }
+    pub fn owned(reader: BufferedReadStream<'a>, writer: Box<dyn Stream + 'a>) -> Self {
+        Self::with_writer(reader, PacketWriter::Owned(writer))
+    }
+    fn with_writer(reader: BufferedReadStream<'a>, writer: PacketWriter<'a>) -> Self {
         Self {
             reader,
             writer,
@@ -321,11 +332,15 @@ impl<'a> HttpPacketConnection<'a> {
             ..HttpHeader::default()
         }
         .append(&mut header);
-        let status = self.writer.write(header.bytes());
+        let writer: &mut dyn Stream = match &mut self.writer {
+            PacketWriter::Borrowed(writer) => *writer,
+            PacketWriter::Owned(writer) => writer.as_mut(),
+        };
+        let status = writer.write(header.bytes());
         if status < 0 {
             return status;
         }
-        let status = self.writer.write(content);
+        let status = writer.write(content);
         if status < 0 { status } else { OK }
     }
 }

@@ -259,3 +259,36 @@ fn packet_reflect_and_peer_crash() {
         assert!(p.wait_for_termination(5000));
     }
 }
+
+#[test]
+#[ignore = "requires the process-child fixture"]
+fn rpc_connection_uses_std_streams_and_quits_before_termination() {
+    use rslang::{
+        http::HttpPacketConnection,
+        json_rpc_connection::{CallStyle, JsonRpcConnection, ReadError},
+        json_value::JsonValue,
+        stream::BufferedReadStream,
+    };
+    let helper = env::var_os("RSLANG_PROCESS_CHILD").unwrap();
+    let mut child = Process::create(&command(Path::new(&helper), &["rpc"]), 0).unwrap();
+    let reader = BufferedReadStream::new(child.take_stream(Out));
+    let writer = child.take_stream(In).unwrap();
+    let mut rpc = JsonRpcConnection::new(
+        HttpPacketConnection::owned(reader, writer),
+        CallStyle::Default,
+        Some(child),
+    );
+    assert!(rpc.is_active());
+    assert!(rpc.wait_for_result(0).is_err());
+    assert_eq!(rpc.read_error(), ReadError::None);
+    rpc.send_call(b"ping", &JsonValue::integer(5, Default::default()))
+        .unwrap();
+    rpc.wait_for_result(5000).unwrap();
+    let mut value = 0i32;
+    rpc.get_message(&mut value).unwrap();
+    assert_eq!(value, 42);
+    let mut child = rpc.disconnect().unwrap();
+    assert!(child.is_terminated());
+    assert_eq!(child.return_value(), 17);
+    assert!(rpc.disconnect().is_none());
+}

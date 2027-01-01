@@ -7,6 +7,23 @@ use std::{
 };
 fn main() {
     match env::args().nth(1).as_deref().unwrap() {
+        "rpc" => {
+            use rslang::{
+                json_rpc::Call,
+                json_rpc_connection::{CallStyle, JsonRpcConnection},
+            };
+            let mut rpc = JsonRpcConnection::with_std_streams(CallStyle::Default, None).unwrap();
+            for expected in [b"ping".as_slice(), b"quit"] {
+                rpc.wait_for_result(10000).unwrap();
+                let mut call = Call::default();
+                rpc.get_rpc(&mut call).unwrap();
+                assert_eq!(call.method.0, expected);
+                if expected == b"ping" {
+                    rpc.send_result(&42i32, &call.id).unwrap();
+                }
+            }
+            process::exit(17);
+        }
         "emit" => {
             io::stdout().write_all(b"a\r\nb\n\rc\rd\0x").unwrap();
             io::stderr().write_all(b"error\r\n").unwrap();

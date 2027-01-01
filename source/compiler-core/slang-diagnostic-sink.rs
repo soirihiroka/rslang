@@ -479,6 +479,9 @@ impl DiagnosticSink {
     pub fn error_count(&self) -> i32 {
         self.errors
     }
+    pub fn clear_output(&mut self) {
+        self.output.clear();
+    }
     pub fn output(&self) -> &[u8] {
         &self.output
     }

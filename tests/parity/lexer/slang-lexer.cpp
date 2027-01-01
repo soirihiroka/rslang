@@ -19,6 +19,7 @@ void writeSignalCases();
 void writeStrings();
 void writeRtti();
 void writeRpcCases();
+void writeConnectionCases();
 void writeHttp();
 void writeProcessCases(const char* path);
 void writeIncludeCases();
@@ -196,6 +197,11 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == "http")
     {
         writeHttp();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "rpc-connection")
+    {
+        writeConnectionCases();
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "json-rpc")

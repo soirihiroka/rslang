@@ -15,6 +15,7 @@ add_executable(
     io.cpp
     json.cpp
     json-rpc.cpp
+    rpc-connection.cpp
     name-convention.cpp
     numeric.cpp
     offset-container.cpp

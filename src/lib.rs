@@ -258,6 +258,9 @@ pub mod json_parser;
 #[path = "../source/compiler-core/slang-json-rpc.rs"]
 pub mod json_rpc;
 
+#[path = "../source/compiler-core/slang-json-rpc-connection.rs"]
+pub mod json_rpc_connection;
+
 #[path = "../source/compiler-core/slang-test-server-protocol.rs"]
 pub mod test_server_protocol;
 

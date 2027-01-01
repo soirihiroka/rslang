@@ -40,6 +40,18 @@ pub trait NativeJson {
     fn write_json(&self, converter: &mut NativeToJson<'_>) -> Conversion<JsonValue>;
     fn is_json_default(&self, default: FieldDefault) -> bool;
     fn initialize_reflected(&mut self);
+
+    fn record_name(&self) -> Option<&'static [u8]> {
+        None
+    }
+
+    /// Positional argument conversion applies only to reflected records.
+    fn read_args(&mut self, json: &JsonValue, converter: &mut JsonToNative<'_>) -> Conversion {
+        self.read_json(json, converter)
+    }
+    fn write_args(&self, converter: &mut NativeToJson<'_>) -> Conversion<JsonValue> {
+        self.write_json(converter)
+    }
 }
 
 pub struct JsonToNative<'a> {
@@ -304,6 +316,22 @@ pub trait JsonRecord: Sized + 'static {
 }
 
 impl<T: JsonRecord> NativeJson for T {
+    fn record_name(&self) -> Option<&'static [u8]> {
+        Some(Self::json_schema().name)
+    }
+
+    fn read_args(&mut self, json: &JsonValue, converter: &mut JsonToNative<'_>) -> Conversion {
+        if json.kind() == JsonKind::Array {
+            converter.convert_array_to_struct(json, self)
+        } else {
+            self.read_json(json, converter)
+        }
+    }
+
+    fn write_args(&self, converter: &mut NativeToJson<'_>) -> Conversion<JsonValue> {
+        converter.convert_struct_to_array(self)
+    }
+
     fn read_json(&mut self, json: &JsonValue, converter: &mut JsonToNative<'_>) -> Conversion {
         converter.read_record(json, self)
     }
