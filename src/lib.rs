@@ -84,6 +84,9 @@ pub mod diagnostics;
 #[path = "../source/core/slang-file-system.rs"]
 pub mod file_system;
 
+#[path = "../source/core/slang-free-list.rs"]
+pub mod free_list;
+
 #[path = "../source/slang/serialization/slang-fossil.rs"]
 pub mod fossil;
 
@@ -225,6 +228,9 @@ pub mod ir_util;
 #[path = "../source/compiler-core/slang-include-system.rs"]
 pub mod include_system;
 
+#[path = "../source/core/slang-internally-linked-list.rs"]
+pub mod internally_linked_list;
+
 #[path = "../source/core/slang-io.rs"]
 pub mod io;
 
@@ -257,6 +263,9 @@ pub mod lookup_glsl_std_450;
 
 #[path = "../source/core/slang-lz4-compression-system.rs"]
 pub mod lz4_compression_system;
+
+#[path = "../source/core/slang-memory-arena.rs"]
+pub mod memory_arena;
 
 #[path = "../source/core/slang-memory-file-system.rs"]
 pub mod memory_file_system;
@@ -344,6 +353,9 @@ pub mod serialize_source_loc;
 
 #[path = "../source/slang/serialization/slang-serialize-types.rs"]
 pub mod serialize_types;
+
+#[path = "../source/compiler-core/slang-slice-allocator.rs"]
+pub mod slice_allocator;
 
 #[path = "../source/core/slang-shared-library.rs"]
 pub mod shared_library;

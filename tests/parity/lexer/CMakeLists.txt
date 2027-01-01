@@ -33,11 +33,13 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-crypto.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-diagnostic-warning-level.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-file-system.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-free-list.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-io.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-json-native.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-lock-file.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-math-int-ops.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-memory-arena.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-name-convention.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-offset-container.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-path.cpp
@@ -45,6 +47,7 @@ add_executable(
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-riff.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-map.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-semantic-version.cpp
+    ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-slice-allocator.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-embed-util.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-bom.cpp
     ${slang_SOURCE_DIR}/tools/slang-unit-test/unit-test-source-file-set-contents.cpp
@@ -166,6 +169,7 @@ target_link_libraries(rslang-markdown-probe PRIVATE core libcmark-gfm)
 add_library(
     rslang-com-abi-probe SHARED
     builtin-module-cache.cpp
+    com-allocators.cpp
     com-archive-file-system.cpp
     com-artifact.cpp
     com-blob.cpp

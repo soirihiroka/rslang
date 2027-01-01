@@ -10,6 +10,8 @@ The compatibility reference is [Slang commit `3024065830519bee5e45a13599ee5a6051
 
 The [source inventory](PORT_STATUS.md) links each tracked upstream `.cpp` under `source/` to its Rust counterpart or marks it missing. It lists Rust counterparts of generated translation units separately. The counts measure file coverage. GitHub Actions checks behavior with direct comparisons against the pinned C++ build.
 
+One intentional safety difference affects internal allocation. After an individual free, the pinned C++ `FreeList::deallocateAll` can leave a link to a slot in a recycled block and issue the same address twice. Rust clears that link so each live allocation has its own storage.
+
 | Area | Implemented components |
 | --- | --- |
 | Front end | Lexer and literal readers, include resolution, preprocessing, source maps and locations, diagnostic catalogs, sinks, renderers and warning overrides |
@@ -19,7 +21,7 @@ The [source inventory](PORT_STATUS.md) links each tracked upstream `.cpp` under 
 | Targets and options | Capabilities, profiles, language versions, command-line arguments and help, compiler options, HLSL-to-Vulkan binding shifts, SPIR-V grammar, GLSL.std.450 lookup and SPIR-V snippet parsing |
 | Serialization | Binary types, string tables, serialized debug locations and IR modules, fossil codec, relative pointers, aligned blobs, repro validation, RIFF, ZIP, LZ4 and Deflate |
 | Compiler support | Name interning, pretty printing, Markdown extraction, artifact descriptions and representations, temporary files, output names, source embedding, COM blob and castable interfaces, built-in module caching, SHA-1 and persistent blob caches |
-| Core | Character encoding, string utilities and slice indexing, streams, COM writers, performance profiling and COM snapshots, standard channels, hex dumps, primitive types, typed integer arithmetic, deterministic random sequences, integer sets, semantic versions, perfect hashing, bit encoding, relocatable storage, JSON, shared libraries, paths, URIs, file locking, directory collection and OS, relative, archive, cached and in-memory filesystems |
+| Core | Free lists, memory arenas, intrusive lists, terminated string slices, character encoding, string utilities and slice indexing, streams, COM writers, performance profiling and COM snapshots, standard channels, hex dumps, primitive types, typed integer arithmetic, deterministic random sequences, integer sets, semantic versions, perfect hashing, bit encoding, relocatable storage, JSON, shared libraries, paths, URIs, file locking, directory collection and OS, relative, archive, cached and in-memory filesystems |
 
 The IR comparisons use the pinned Linux C++ build. Lazy set IDs depend on the order in which the C++ standard library compares elements. The Rust implementation follows libstdc++ for this build. Other sorting implementations remain unverified. IR dumping accepts a SPIR-V disassembler supplied by the host. Integration with the compiler session and its downstream compilers remains open.
 

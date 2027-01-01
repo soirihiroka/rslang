@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "parity/lexer/allocator-abi.rs"]
+mod allocator_abi;
+
 #[path = "parity/lexer/writer-abi.rs"]
 mod writer_abi;
 
