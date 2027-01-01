@@ -13708,3 +13708,157 @@ fn native_and_rust_match_tuple_lowering() -> Result<(), crate::ir::IrError> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_any_value_inference() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        diagnostic_sink::DiagnosticSink,
+        ir::{IrBuilder, IrError},
+        ir_any_value_inference::{
+            diagnose_circular_conformances, infer_any_value_size_where_necessary,
+        },
+        ir_layout::LayoutTarget,
+        type_text_util::compile_target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"conformance.slang".to_vec()),
+        b"interface\nstruct\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    let site = view.read().unwrap().range().loc_at(10).unwrap();
+    let target = LayoutTarget::new(compile_target::HLSL, &CompilerOptionSet::default());
+    for mode in 0..11 {
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let two = b.get_default_int_value(2)?;
+        let mut make_interface = |name: &[u8]| -> Result<InstId, IrError> {
+            let interface = b.create_interface_type(&[])?;
+            b.add_name_hint_decoration(interface, name)?;
+            b.set_inst_source_loc(interface, loc)?;
+            Ok(interface)
+        };
+        let a = make_interface(b"IA")?;
+        let c = make_interface(b"IC")?;
+        let d = make_interface(b"ID")?;
+        let record =
+            |b: &mut IrBuilder<'_>, name: &[u8], field: InstId| -> Result<InstId, IrError> {
+                let ty = b.create_struct_type()?;
+                b.add_name_hint_decoration(ty, name)?;
+                b.set_inst_source_loc(ty, site)?;
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(ty), key, field)?;
+                Ok(ty)
+            };
+        let plain = record(&mut b, b"Plain", i)?;
+        let aa = record(&mut b, b"Self", a)?;
+        let array = b.get_type(IrOp::ArrayType, &[Some(c), Some(two)])?;
+        let ac = record(&mut b, b"Array", array)?;
+        let cd = record(&mut b, b"Member", d)?;
+        let da = record(&mut b, b"Back", a)?;
+        match mode {
+            0 => {
+                b.create_witness_table(a, Some(ac))?;
+                b.create_witness_table(c, Some(cd))?;
+                b.create_witness_table(d, Some(plain))?;
+            }
+            1 => {
+                b.create_witness_table(a, Some(aa))?;
+                let alt = record(&mut b, b"SelfAlt", a)?;
+                b.create_witness_table(a, Some(alt))?;
+            }
+            2 => {
+                b.create_witness_table(a, Some(plain))?;
+                b.create_witness_table(a, Some(ac))?;
+                b.create_witness_table(c, Some(cd))?;
+                b.create_witness_table(d, Some(da))?;
+            }
+            3 => {
+                b.create_witness_table(a, Some(aa))?;
+                b.create_witness_table(a, Some(plain))?;
+            }
+            4 => {
+                b.add_decoration(a, IrOp::AnyValueSizeDecoration, &[Some(two)])?;
+                b.create_witness_table(a, Some(plain))?;
+                b.create_witness_table(a, Some(aa))?;
+            }
+            5 => {
+                b.add_decoration(a, IrOp::BuiltinDecoration, &[])?;
+                b.add_decoration(c, IrOp::ComInterfaceDecoration, &[])?;
+                b.create_witness_table(a, Some(aa))?;
+                b.create_witness_table(c, Some(ac))?;
+            }
+            6 => {
+                let ptr = b.get_type(IrOp::PtrType, &[Some(a)])?;
+                let indirect = record(&mut b, b"Indirect", ptr)?;
+                b.create_witness_table(a, Some(indirect))?;
+            }
+            7 => {
+                let max = b.get_default_int_value(64)?;
+                b.add_decoration(a, IrOp::AnyValueSizeDecoration, &[Some(max)])?;
+                b.create_witness_table(a, Some(plain))?;
+            }
+            8 => {
+                b.create_witness_table(a, Some(aa))?;
+                b.create_witness_table(c, Some(aa))?;
+                b.create_witness_table(a, Some(plain))?;
+            }
+            9 => {
+                let kind = b.get_type(IrOp::TypeKind, &[])?;
+                let generic = b.emit_generic()?;
+                b.set_insert_location(InsertLocation::AtEnd(generic));
+                b.emit_block()?;
+                let arg = b.emit_param(Some(kind))?;
+                b.emit_return_value(Some(arg))?;
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let spec = b.emit_specialize(Some(kind), generic, &[Some(a)])?;
+                let ty = b.get_type(IrOp::ArrayType, &[Some(spec), Some(two)])?;
+                let nested = record(&mut b, b"Nested", ty)?;
+                b.create_witness_table(a, Some(nested))?;
+            }
+            10 => {
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(cd), key, c)?;
+                b.create_witness_table(a, Some(cd))?;
+                b.create_witness_table(c, Some(plain))?;
+                let other = record(&mut b, b"Other", i)?;
+                b.create_witness_table(d, Some(other))?;
+                let one = b.get_default_int_value(1)?;
+                b.add_decoration(c, IrOp::AnyValueSizeDecoration, &[Some(one)])?;
+                b.add_decoration(d, IrOp::AnyValueSizeDecoration, &[Some(two)])?;
+            }
+            _ => unreachable!(),
+        }
+        diagnose_circular_conformances(&m, &mut sink)?;
+        if !matches!(mode, 1 | 2 | 9) {
+            infer_any_value_size_where_necessary(&mut m, target, &mut sink)?;
+        }
+        writeln!(output, "{} {}", mode, sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-any-value")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

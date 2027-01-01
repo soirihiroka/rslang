@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-any-value-inference.h"
 #include "slang/ir-passes/slang-ir-lower-tuple-types.h"
 #include "slang/ir-passes/slang-ir-loop-inversion.h"
 #include "slang/ir-passes/slang-ir-resource-selection-diagnostics.h"
@@ -8556,6 +8557,132 @@ static int exerciseTuples()
     return 0;
 }
 
+static int exerciseAnyValue()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("conformance.slang"),
+        String("interface\nstruct\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = view->getRange().begin;
+    auto site = SourceLoc::fromRaw(loc.getRaw() + 10);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest req(linkage, CodeGenTarget::HLSL);
+    TargetProgram target(program, &req);
+    for (int mode = 0; mode < 11; mode++)
+    {
+        DiagnosticSink sink(&sources, nullptr);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto two = b.getIntValue(2);
+        auto makeInterface = [&](const char* name)
+        {
+            auto interfaceType = b.createInterfaceType(0, nullptr);
+            b.addNameHintDecoration(interfaceType, UnownedStringSlice(name));
+            interfaceType->sourceLoc = loc;
+            return interfaceType;
+        };
+        auto a = makeInterface("IA");
+        auto c = makeInterface("IC");
+        auto d = makeInterface("ID");
+        auto record = [&](const char* name, IRType* fieldType)
+        {
+            auto type = b.createStructType();
+            b.addNameHintDecoration(type, UnownedStringSlice(name));
+            type->sourceLoc = site;
+            b.createStructField(type, b.createStructKey(), fieldType);
+            return type;
+        };
+        auto plain = record("Plain", i);
+        auto aa = record("Self", a);
+        IRInst* elements[] = {c, two};
+        auto ac = record("Array", b.getType(kIROp_ArrayType, 2, elements));
+        auto cd = record("Member", d);
+        auto da = record("Back", a);
+        switch (mode)
+        {
+        case 0:
+            b.createWitnessTable(a, ac);
+            b.createWitnessTable(c, cd);
+            b.createWitnessTable(d, plain);
+            break;
+        case 1:
+            b.createWitnessTable(a, aa);
+            b.createWitnessTable(a, record("SelfAlt", a));
+            break;
+        case 2:
+            b.createWitnessTable(a, plain);
+            b.createWitnessTable(a, ac);
+            b.createWitnessTable(c, cd);
+            b.createWitnessTable(d, da);
+            break;
+        case 3:
+            b.createWitnessTable(a, aa);
+            b.createWitnessTable(a, plain);
+            break;
+        case 4:
+            b.addAnyValueSizeDecoration(a, 2);
+            b.createWitnessTable(a, plain);
+            b.createWitnessTable(a, aa);
+            break;
+        case 5:
+            b.addDecoration(a, kIROp_BuiltinDecoration);
+            b.addDecoration(c, kIROp_ComInterfaceDecoration);
+            b.createWitnessTable(a, aa);
+            b.createWitnessTable(c, ac);
+            break;
+        case 6:
+            b.createWitnessTable(a, record("Indirect", b.getPtrType(a)));
+            break;
+        case 7:
+            b.addAnyValueSizeDecoration(a, 64);
+            b.createWitnessTable(a, plain);
+            break;
+        case 8:
+            b.createWitnessTable(a, aa);
+            b.createWitnessTable(c, aa);
+            b.createWitnessTable(a, plain);
+            break;
+        case 9:
+            {
+                auto kind = b.getTypeKind();
+                auto generic = b.emitGeneric();
+                b.setInsertInto(generic);
+                b.emitBlock();
+                b.emitReturn(b.emitParam(kind));
+                b.setInsertInto(m->getModuleInst());
+                IRInst* arg = a;
+                auto specialization = b.emitSpecializeInst(kind, generic, 1, &arg);
+                IRInst* dims[] = {specialization, two};
+                auto array = b.getType(kIROp_ArrayType, 2, dims);
+                b.createWitnessTable(a, record("Nested", array));
+                break;
+            }
+        case 10:
+            b.createStructField(cd, b.createStructKey(), c);
+            b.createWitnessTable(a, cd);
+            b.createWitnessTable(c, plain);
+            b.createWitnessTable(d, record("Other", i));
+            b.addAnyValueSizeDecoration(c, 1);
+            b.addAnyValueSizeDecoration(d, 2);
+            break;
+        }
+        diagnoseCircularConformances(m, &sink);
+        if (mode != 1 && mode != 2 && mode != 9)
+            inferAnyValueSizeWhereNecessary(m, &target, &sink);
+        std::cout << mode << ' ' << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -8630,6 +8757,8 @@ int main(int argc, char** argv)
         return exerciseLoopInversion();
     if (argc == 2 && std::strcmp(argv[1], "ir-tuples") == 0)
         return exerciseTuples();
+    if (argc == 2 && std::strcmp(argv[1], "ir-any-value") == 0)
+        return exerciseAnyValue();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
