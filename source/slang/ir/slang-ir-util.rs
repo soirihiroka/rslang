@@ -3898,6 +3898,16 @@ pub fn legalize_def_use(
     target: i32,
     emit_cpu_via_llvm: bool,
 ) -> Result<(), IrError> {
+    legalize_def_use_in_builder(&mut IrBuilder::new(module), func, target, emit_cpu_via_llvm)
+}
+
+pub(crate) fn legalize_def_use_in_builder(
+    builder: &mut IrBuilder<'_>,
+    func: InstId,
+    target: i32,
+    emit_cpu_via_llvm: bool,
+) -> Result<(), IrError> {
+    let module = builder.module();
     let Some(dom) = compute_dominator_tree(module, func)? else {
         return Ok(());
     };
@@ -3908,7 +3918,7 @@ pub fn legalize_def_use(
             loop_headers.insert(block, header);
         }
     }
-    IrBuilder::new(module).transact(|builder| {
+    builder.transact(|builder| {
         loop {
             let mut rerun = false;
             for &block in &blocks {

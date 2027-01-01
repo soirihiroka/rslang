@@ -342,6 +342,9 @@ pub mod ir_ssa_simplification;
 #[path = "../source/slang/ir-passes/slang-ir-loop-unroll.rs"]
 pub mod ir_loop_unroll;
 
+#[path = "../source/slang/ir-passes/slang-ir-eliminate-multilevel-break.rs"]
+pub mod ir_eliminate_multilevel_break;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

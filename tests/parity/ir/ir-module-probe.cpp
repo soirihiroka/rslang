@@ -8,6 +8,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-eliminate-multilevel-break.h"
 #include "slang/ir-passes/slang-ir-loop-unroll.h"
 #include "slang/ir-passes/slang-ir-ssa-simplification.h"
 #include "slang/ir-passes/slang-ir-peephole.h"
@@ -11164,6 +11165,141 @@ static int exerciseLoopUnroll()
     return 0;
 }
 
+static int exerciseMultiLevelBreak()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest request(linkage, CodeGenTarget::HLSL);
+    TargetProgram target(program, &request);
+    for (int mode = 0; mode < 17; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        IRInst* zero = b.getIntValue(0);
+        IRInst* one = b.getIntValue(1);
+        IRType* param = i;
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(1, &param, i));
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        IRInst* x = b.emitParam(i);
+        auto cond = b.emitLess(x, one);
+        if (mode == 0)
+            b.emitReturn(x);
+        else if (mode == 15)
+        {
+            auto head = b.emitBlock();
+            auto body = b.emitBlock();
+            auto latch = b.emitBlock();
+            auto end = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitLoop(head, end, head);
+            b.setInsertInto(head);
+            b.emitIfElse(cond, end, body, end);
+            b.setInsertInto(body);
+            b.emitBranch(cond, end, latch);
+            b.setInsertInto(latch);
+            b.emitBranch(head);
+            b.setInsertInto(end);
+            b.emitReturn(x);
+        }
+        else
+        {
+            bool deep = mode == 8 || mode == 9 || mode == 14;
+            bool special = mode == 6 || mode == 7;
+            auto outer = b.emitBlock();
+            auto mid = deep ? b.emitBlock() : outer;
+            auto inner = b.emitBlock();
+            auto leave = b.emitBlock();
+            auto local = b.emitBlock();
+            auto innerExit = b.emitBlock();
+            auto midExit = deep && mode != 9 ? b.emitBlock() : innerExit;
+            auto cont = special ? b.emitBlock() : outer;
+            auto end = b.emitBlock();
+            b.setInsertInto(entry);
+            if (mode == 4)
+            {
+                IRInst* cases[] = {zero, outer};
+                b.emitSwitch(x, end, end, 2, cases);
+            }
+            else
+                b.emitLoop(outer, end, cont);
+            if (deep)
+            {
+                b.setInsertInto(outer);
+                b.emitLoop(mid, midExit, mid);
+            }
+            b.setInsertInto(mid);
+            if (mode == 5 || mode == 11)
+            {
+                IRInst* cases[] = {zero, inner, one, innerExit};
+                b.emitSwitch(x, innerExit, innerExit, mode == 5 ? 2 : 4, cases);
+            }
+            else
+                b.emitLoop(inner, innerExit, inner);
+            b.setInsertInto(inner);
+            if (mode == 1)
+                b.emitIfElse(cond, end, local, end);
+            else if (mode == 13)
+                b.emitIfElse(cond, leave, innerExit, innerExit);
+            else
+                b.emitIfElse(cond, leave, local, local);
+            b.setInsertInto(leave);
+            IRInst* outgoing = mode == 16 ? b.emitAdd(i, x, one) : x;
+            if (mode == 1 || mode == 12)
+                b.emitBranch(innerExit);
+            else if (mode == 10)
+                b.emitBranch(end, 1, &one);
+            else
+                b.emitBranch(special ? cont : end);
+            b.setInsertInto(local);
+            if (mode == 3 || mode == 9 || mode == 13)
+                b.emitUnreachable();
+            else if (mode == 7)
+                b.emitBranch(end);
+            else if (mode == 14)
+                b.emitBranch(midExit);
+            else
+                b.emitBranch(innerExit);
+            b.setInsertInto(innerExit);
+            if (mode == 3 || mode == 9 || mode == 7)
+                b.emitUnreachable();
+            else if (mode == 10)
+                b.emitBranch(end, 1, &x);
+            else
+                b.emitBranch(mode == 16 ? outer : deep ? midExit : end);
+            if (midExit != innerExit)
+            {
+                b.setInsertInto(midExit);
+                b.emitBranch(end);
+            }
+            if (special)
+            {
+                b.setInsertInto(cont);
+                b.emitBranch(outer);
+            }
+            b.setInsertInto(end);
+            if (mode == 10)
+                b.emitReturn(b.emitParam(i));
+            else
+                b.emitReturn(outgoing);
+        }
+        if (mode % 2 == 0)
+            eliminateMultiLevelBreak(m, &target);
+        else
+            eliminateMultiLevelBreakForFunc(&target, m, f);
+        std::cout << "case " << mode << "\n";
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -11266,6 +11402,8 @@ int main(int argc, char** argv)
         return exerciseSimplification();
     if (argc == 2 && std::strcmp(argv[1], "ir-loop-unroll") == 0)
         return exerciseLoopUnroll();
+    if (argc == 2 && std::strcmp(argv[1], "ir-multilevel-break") == 0)
+        return exerciseMultiLevelBreak();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

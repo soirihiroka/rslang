@@ -16987,3 +16987,153 @@ fn native_and_rust_match_loop_unrolling() -> Result<(), crate::ir::IrDiagnosticE
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_multi_level_break() -> Result<(), crate::ir::IrError> {
+    use crate::{ir::IrBuilder, ir_eliminate_multilevel_break::*, type_text_util::compile_target};
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..17 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let x = b.emit_param(Some(i))?;
+        let cond = b.emit_less(x, one)?;
+        if mode == 0 {
+            b.emit_return_value(Some(x))?;
+        } else if mode == 15 {
+            let head = b.emit_block()?;
+            let body = b.emit_block()?;
+            let latch = b.emit_block()?;
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            b.emit_loop(head, end, head, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(head));
+            b.emit_if_else(cond, end, body, end)?;
+            b.set_insert_location(InsertLocation::AtEnd(body));
+            b.emit_conditional_branch(cond, end, latch)?;
+            b.set_insert_location(InsertLocation::AtEnd(latch));
+            b.emit_branch(head, &[])?;
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            b.emit_return_value(Some(x))?;
+        } else {
+            let deep = matches!(mode, 8 | 9 | 14);
+            let special = matches!(mode, 6 | 7);
+            let outer = b.emit_block()?;
+            let mid = if deep { b.emit_block()? } else { outer };
+            let inner = b.emit_block()?;
+            let leave = b.emit_block()?;
+            let local = b.emit_block()?;
+            let inner_exit = b.emit_block()?;
+            let mid_exit = if deep && mode != 9 {
+                b.emit_block()?
+            } else {
+                inner_exit
+            };
+            let cont = if special { b.emit_block()? } else { outer };
+            let end = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            if mode == 4 {
+                b.emit_switch(x, end, end, &[Some(zero), Some(outer)])?;
+            } else {
+                b.emit_loop(outer, end, cont, &[])?;
+            }
+            if deep {
+                b.set_insert_location(InsertLocation::AtEnd(outer));
+                b.emit_loop(mid, mid_exit, mid, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(mid));
+            if matches!(mode, 5 | 11) {
+                let cases = [Some(zero), Some(inner), Some(one), Some(inner_exit)];
+                b.emit_switch(
+                    x,
+                    inner_exit,
+                    inner_exit,
+                    &cases[..if mode == 5 { 2 } else { 4 }],
+                )?;
+            } else {
+                b.emit_loop(inner, inner_exit, inner, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(inner));
+            match mode {
+                1 => b.emit_if_else(cond, end, local, end)?,
+                13 => b.emit_if_else(cond, leave, inner_exit, inner_exit)?,
+                _ => b.emit_if_else(cond, leave, local, local)?,
+            };
+            b.set_insert_location(InsertLocation::AtEnd(leave));
+            let outgoing = if mode == 16 {
+                b.emit_add(i, x, one)?
+            } else {
+                x
+            };
+            match mode {
+                1 | 12 => b.emit_branch(inner_exit, &[])?,
+                10 => b.emit_branch(end, &[Some(one)])?,
+                _ => b.emit_branch(if special { cont } else { end }, &[])?,
+            };
+            b.set_insert_location(InsertLocation::AtEnd(local));
+            match mode {
+                3 | 9 | 13 => b.emit_unreachable()?,
+                7 => b.emit_branch(end, &[])?,
+                14 => b.emit_branch(mid_exit, &[])?,
+                _ => b.emit_branch(inner_exit, &[])?,
+            };
+            b.set_insert_location(InsertLocation::AtEnd(inner_exit));
+            match mode {
+                3 | 9 | 7 => b.emit_unreachable()?,
+                10 => b.emit_branch(end, &[Some(x)])?,
+                16 => b.emit_branch(outer, &[])?,
+                _ => b.emit_branch(if deep { mid_exit } else { end }, &[])?,
+            };
+            if mid_exit != inner_exit {
+                b.set_insert_location(InsertLocation::AtEnd(mid_exit));
+                b.emit_branch(end, &[])?;
+            }
+            if special {
+                b.set_insert_location(InsertLocation::AtEnd(cont));
+                b.emit_branch(outer, &[])?;
+            }
+            b.set_insert_location(InsertLocation::AtEnd(end));
+            let value = if mode == 10 {
+                b.emit_param(Some(i))?
+            } else {
+                outgoing
+            };
+            b.emit_return_value(Some(value))?;
+        }
+        if mode % 2 == 0 {
+            eliminate_multi_level_break(&mut m, compile_target::HLSL, false)?;
+        } else {
+            eliminate_multi_level_break_for_func(&mut m, f, compile_target::HLSL, false)?;
+        }
+        writeln!(output, "case {mode}").unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-multilevel-break")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

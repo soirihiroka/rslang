@@ -327,7 +327,7 @@ fn update_registers(
     Ok(())
 }
 
-fn process(
+pub(crate) fn eliminate_phis_in_builder(
     b: &mut IrBuilder<'_>,
     func: InstId,
     mode: LivenessMode,
@@ -373,7 +373,7 @@ pub fn eliminate_phis_in_func(
     mode: LivenessMode,
     options: PhiEliminationOptions,
 ) -> Result<(), IrError> {
-    IrBuilder::new(module).transact(|b| process(b, func, mode, options))
+    IrBuilder::new(module).transact(|b| eliminate_phis_in_builder(b, func, mode, options))
 }
 
 /// Replace selected block parameters with storage and parallel assignments.
@@ -386,7 +386,7 @@ pub fn eliminate_phis(
         let mut next = b.module().children(b.module().root())?.next();
         while let Some(id) = next {
             if matches!(b.module().require(id)?.op(), IrOp::Func | IrOp::GlobalVar) {
-                process(b, id, mode, options)?;
+                eliminate_phis_in_builder(b, id, mode, options)?;
             }
             next = b.module().require(id)?.next();
         }

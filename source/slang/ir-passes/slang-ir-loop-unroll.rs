@@ -562,12 +562,17 @@ pub fn eliminate_continue_blocks_in_func(
     module: &mut IrModule,
     func: InstId,
 ) -> Result<(), IrError> {
-    IrBuilder::new(module).transact(|b| {
-        for id in loops(b.module(), func, false, false)? {
-            eliminate_continue(b, id)?;
-        }
-        Ok(())
-    })
+    IrBuilder::new(module).transact(|b| eliminate_continue_blocks_in_builder(b, func))
+}
+
+pub(crate) fn eliminate_continue_blocks_in_builder(
+    b: &mut IrBuilder<'_>,
+    func: InstId,
+) -> Result<(), IrError> {
+    for id in loops(b.module(), func, false, false)? {
+        eliminate_continue(b, id)?;
+    }
+    Ok(())
 }
 
 struct Pass<'a, 'b> {
