@@ -674,14 +674,16 @@ pub(crate) fn natural_layout_in_builder(
     target: LayoutTarget,
     ty: InstId,
 ) -> LayoutResult {
-    b.with_fresh_context(|b| {
-        LayoutContext::new(
-            b,
-            Some(target),
-            TypeLayoutRules::get(Rule::Natural).unwrap(),
-        )
-        .get(ty)
-    })
+    layout_in_builder(b, target, TypeLayoutRules::get(Rule::Natural).unwrap(), ty)
+}
+
+pub(crate) fn layout_in_builder(
+    b: &mut IrBuilder<'_>,
+    target: LayoutTarget,
+    rules: TypeLayoutRules,
+    ty: InstId,
+) -> LayoutResult {
+    b.with_fresh_context(|b| LayoutContext::new(b, Some(target), rules).get(ty))
 }
 
 pub(crate) fn natural_offset_in_builder(

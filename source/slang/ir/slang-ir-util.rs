@@ -4025,6 +4025,15 @@ pub fn emit_pack_like(
     old: InstId,
     elements: &[Option<InstId>],
 ) -> Result<Option<InstId>, IrError> {
+    emit_pack_like_in_builder(&mut IrBuilder::new(module), old, elements)
+}
+
+pub(crate) fn emit_pack_like_in_builder(
+    builder: &mut IrBuilder<'_>,
+    old: InstId,
+    elements: &[Option<InstId>],
+) -> Result<Option<InstId>, IrError> {
+    let module = builder.module();
     let Some(ty) =
         module.match_id_through_attributed_type(module.data_type(old)?, is_ir_type_op)?
     else {
@@ -4032,14 +4041,14 @@ pub fn emit_pack_like(
     };
     let location = module.require(old)?.source_loc;
     let tuple = module.require(ty)?.op() == IrOp::TupleType;
-    let mut builder = IrBuilder::new(module);
-    builder.set_insert_location(InsertLocation::Before(old));
-    builder.with_source_loc(location, |builder| {
-        if tuple {
-            builder.emit_make_tuple(Some(ty), elements).map(Some)
-        } else {
-            builder.emit_make_value_pack(Some(ty), elements).map(Some)
-        }
+    builder.with_insert_location(InsertLocation::Before(old), |builder| {
+        builder.with_source_loc(location, |builder| {
+            if tuple {
+                builder.emit_make_tuple(Some(ty), elements).map(Some)
+            } else {
+                builder.emit_make_value_pack(Some(ty), elements).map(Some)
+            }
+        })
     })
 }
 

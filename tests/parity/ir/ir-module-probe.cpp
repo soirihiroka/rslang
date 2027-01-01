@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-peephole.h"
 #include "slang/ir-passes/slang-ir-sccp.h"
 #include "slang/ir-passes/slang-ir-thread-switch-on-constant-phi.h"
 #include "slang/ir-passes/slang-ir-ssa.h"
@@ -10357,6 +10358,532 @@ static int exerciseSCCP()
     return 0;
 }
 
+static int exercisePeephole()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("simplify.slang"),
+        String("return x;\n"));
+    auto loc = sources.createSourceView(file, nullptr, SourceLoc())->getRange().begin;
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    TargetRequest request(linkage, CodeGenTarget::HLSL);
+    TargetProgram target(program, &request);
+    for (int mode = 0; mode < 97; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto type = [&](IROp op, std::initializer_list<IRInst*> args)
+        { return b.getType(op, UInt(args.size()), args.begin()); };
+        auto emit = [&](IROp op, IRType* ty, std::initializer_list<IRInst*> args)
+        { return b.emitIntrinsicInst(ty, op, UInt(args.size()), args.begin()); };
+        auto i = b.getIntType();
+        auto boolean = b.getBoolType();
+        auto fp = b.getFloatType();
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto three = b.getIntValue(3);
+        auto yes = b.getBoolValue(true);
+        auto no = b.getBoolValue(false);
+        auto fzero = b.getFloatValue(fp, 0.0);
+        auto layout = b.getType(kIROp_Std140BufferLayoutType);
+        auto arr = type(kIROp_ArrayType, {i, two});
+        auto vec = type(kIROp_VectorType, {i, two});
+        auto bigvec = type(kIROp_VectorType, {i, three});
+        auto fvec = type(kIROp_VectorType, {fp, two});
+        auto tuplety = type(kIROp_TupleType, {i, i});
+        auto packty = type(kIROp_TypePack, {i, i});
+        auto single = type(kIROp_TypePack, {i});
+        auto result = type(kIROp_ResultType, {i, i});
+        auto opt = type(kIROp_OptionalType, {i});
+        auto optopt = type(kIROp_OptionalType, {opt});
+        auto ptr = type(kIROp_PtrType, {i});
+        auto mat = type(kIROp_MatrixType, {i, two, two, one});
+        auto bigger = type(kIROp_MatrixType, {i, three, three, one});
+        auto floatmat = type(kIROp_MatrixType, {fp, two, two, one});
+        auto coop = type(kIROp_CoopVectorType, {i, two});
+        auto record = b.createStructType();
+        auto key0 = b.createStructKey();
+        auto key1 = b.createStructKey();
+        b.createStructField(record, key0, mode >= 94 ? arr : i);
+        b.createStructField(record, key1, i);
+        auto poisonptr = b.getPoison(ptr);
+        auto f = b.createFunc();
+        if (mode == 7)
+            b.addFloatingModeOverrideDecoration(f, FloatingPointMode::Fast);
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto x = b.emitParam(i);
+        auto fx = b.emitParam(fp);
+        auto source = b.emitParam(arr);
+        auto recordparam = b.emitParam(record);
+        auto address = b.emitVar(i);
+        auto pack = emit(kIROp_MakeValuePack, packty, {one, two});
+        auto order = emit(kIROp_MakeValuePack, packty, {one, zero});
+        auto duplicate = emit(kIROp_MakeValuePack, packty, {zero, zero});
+        auto witness = emit(kIROp_NonEmptyPackWitness, i, {pack});
+        auto cond = emit(kIROp_Less, boolean, {x, one});
+        auto vecval = emit(kIROp_MakeVector, vec, {x, one});
+        auto constvec = emit(kIROp_MakeVector, vec, {one, two});
+        auto nestedvec = emit(kIROp_MakeVector, bigvec, {one, vecval});
+        auto success = emit(kIROp_MakeResultValue, result, {x});
+        auto failure = emit(kIROp_MakeResultError, result, {one});
+        auto tuple = emit(kIROp_MakeTuple, tuplety, {x, one});
+        auto array = emit(kIROp_MakeArray, arr, {x, two});
+        auto splat = emit(kIROp_MakeArrayFromElement, arr, {one});
+        auto recordval = emit(kIROp_MakeStruct, record, {mode >= 94 ? array : one, two});
+        auto updated = emit(kIROp_UpdateElement, arr, {source, one, zero});
+        auto changedrec = emit(kIROp_UpdateElement, record, {recordparam, mode >= 94 ? source : two, key0});
+        auto present = emit(kIROp_MakeOptionalValue, opt, {x});
+        auto absent = emit(kIROp_MakeOptionalNone, opt, {});
+        auto doublepresent = emit(kIROp_MakeOptionalValue, optopt, {present});
+        auto matrixval = emit(kIROp_MakeMatrix, mat, {one, zero, zero, one});
+        IRInst* candidate = nullptr;
+        switch (mode)
+        {
+        case 0:
+            candidate = emit(kIROp_Add, i, {x, zero});
+            break;
+        case 1:
+            candidate = emit(kIROp_Sub, i, {x, x});
+            break;
+        case 2:
+            candidate = emit(kIROp_Mul, i, {zero, x});
+            break;
+        case 3:
+            candidate = emit(kIROp_Div, i, {x, one});
+            break;
+        case 4:
+            candidate = emit(kIROp_And, boolean, {yes, cond});
+            break;
+        case 5:
+            candidate = emit(kIROp_Or, boolean, {cond, no});
+            break;
+        case 6:
+            candidate = emit(kIROp_Mul, fp, {fx, fzero});
+            break;
+        case 7:
+            candidate = emit(kIROp_Mul, fp, {fx, fzero});
+            break;
+        case 8:
+            candidate = emit(kIROp_Add, vec, {vecval, zero});
+            break;
+        case 9:
+            candidate = emit(kIROp_Mul, vec, {vecval, one});
+            break;
+        case 10:
+            candidate = emit(kIROp_GetResultValue, i, {success});
+            break;
+        case 11:
+            candidate = emit(kIROp_GetResultError, i, {failure});
+            break;
+        case 12:
+            candidate = emit(kIROp_IsResultError, boolean, {success});
+            break;
+        case 13:
+            candidate = emit(kIROp_IsResultError, boolean, {failure});
+            break;
+        case 14:
+            candidate = emit(kIROp_GetTupleElement, i, {tuple, one});
+            break;
+        case 15:
+            candidate = emit(kIROp_GetTupleElement, i, {tuple, two});
+            break;
+        case 16:
+            candidate = emit(kIROp_GetTupleElement, i, {pack, zero});
+            break;
+        case 17:
+            candidate = emit(kIROp_ExtractFirstFromPack, i, {pack, witness});
+            break;
+        case 18:
+            candidate = emit(kIROp_ExtractLastFromPack, i, {pack, witness});
+            break;
+        case 19:
+            candidate = emit(kIROp_TrimFirstOfPack, single, {pack, witness});
+            break;
+        case 20:
+            candidate = emit(kIROp_TrimLastOfPack, single, {pack, witness});
+            break;
+        case 21:
+            candidate = emit(kIROp_ShapeConcat, packty, {pack, pack, one});
+            break;
+        case 22:
+            candidate = emit(kIROp_ShapeConcat, packty, {pack, order, one});
+            break;
+        case 23:
+            candidate = emit(kIROp_ShapePermute, packty, {pack, order});
+            break;
+        case 24:
+            candidate = emit(kIROp_ShapePermute, packty, {pack, duplicate});
+            break;
+        case 25:
+            candidate = emit(kIROp_ShapeSwap, packty, {pack, one, zero});
+            break;
+        case 26:
+            candidate = emit(kIROp_ShapeSwap, packty, {pack, two, two});
+            break;
+        case 27:
+            candidate = emit(kIROp_ShapeReduce, packty, {pack, one});
+            break;
+        case 28:
+            candidate = emit(kIROp_MakeTuple, tuplety, {pack, one});
+            break;
+        case 29:
+            candidate = emit(kIROp_GetArrayLength, i, {array});
+            break;
+        case 30:
+            candidate = emit(kIROp_GetElement, i, {array, zero});
+            break;
+        case 31:
+            candidate = emit(kIROp_GetElement, i, {array, x});
+            break;
+        case 32:
+            candidate = emit(kIROp_GetElement, i, {splat, x});
+            break;
+        case 33:
+            candidate = emit(kIROp_GetElement, i, {vecval, one});
+            break;
+        case 34:
+            candidate = emit(kIROp_GetElement, i, {nestedvec, two});
+            break;
+        case 35:
+            candidate = emit(kIROp_FieldExtract, i, {recordval, key1});
+            break;
+        case 36:
+            candidate = emit(kIROp_UpdateElement, arr, {array, x, zero});
+            break;
+        case 37:
+            candidate = emit(kIROp_UpdateElement, arr, {splat, x, one});
+            break;
+        case 38:
+            candidate = emit(kIROp_UpdateElement, record, {recordval, x, key1});
+            break;
+        case 39:
+            candidate = emit(kIROp_GetElement, i, {updated, zero});
+            break;
+        case 40:
+            candidate = emit(kIROp_GetElement, i, {updated, one});
+            break;
+        case 41:
+            candidate = emit(kIROp_GetElement, i, {updated, x});
+            break;
+        case 42:
+            candidate = emit(kIROp_UpdateElement, arr, {updated, x, one});
+            break;
+        case 43:
+            candidate = emit(kIROp_UpdateElement, arr, {updated, x, zero});
+            break;
+        case 44:
+            candidate = emit(kIROp_UpdateElement, record, {changedrec, x, key1});
+            break;
+        case 45:
+            candidate = emit(kIROp_FieldExtract, i, {changedrec, key0});
+            break;
+        case 46:
+            candidate = emit(kIROp_FieldExtract, i, {changedrec, key1});
+            break;
+        case 47:
+            candidate = emit(kIROp_IntCast, i, {x});
+            break;
+        case 48:
+            candidate = emit(kIROp_CastIntToFloat, fvec, {vecval});
+            break;
+        case 49:
+            candidate = emit(kIROp_CastIntToFloat, fvec, {constvec});
+            break;
+        case 50:
+            candidate = emit(kIROp_BitCast, i, {x});
+            break;
+        case 51:
+            candidate = emit(kIROp_GetOptionalValue, i, {present});
+            break;
+        case 52:
+            candidate = emit(kIROp_OptionalHasValue, boolean, {present});
+            break;
+        case 53:
+            candidate = emit(kIROp_OptionalHasValue, boolean, {absent});
+            break;
+        case 54:
+            candidate = emit(kIROp_OptionalHasValue, boolean, {doublepresent});
+            break;
+        case 55:
+            candidate = emit(kIROp_GetConditionalValue, i, {x});
+            break;
+        case 56:
+            candidate = emit(kIROp_GetConditionalValue, fp, {x});
+            break;
+        case 57:
+            candidate = emit(kIROp_DefaultConstruct, vec, {});
+            break;
+        case 58:
+            candidate = emit(kIROp_BuiltinCast, arr, {vecval});
+            break;
+        case 59:
+            candidate = emit(kIROp_BuiltinCast, vec, {array});
+            break;
+        case 60:
+            candidate = emit(kIROp_VectorReshape, i, {vecval});
+            break;
+        case 61:
+            candidate = emit(kIROp_VectorReshape, bigvec, {vecval});
+            break;
+        case 62:
+            candidate = emit(kIROp_Swizzle, i, {x, zero});
+            break;
+        case 63:
+            candidate = emit(kIROp_Swizzle, vec, {x, zero, zero});
+            break;
+        case 64:
+            candidate = emit(kIROp_Swizzle, vec, {vecval, one, zero});
+            break;
+        case 65:
+            candidate = emit(kIROp_Swizzle, i, {vecval, one});
+            break;
+        case 66:
+            candidate = emit(kIROp_TypeEquals, boolean, {i, fp});
+            break;
+        case 67:
+            candidate = emit(kIROp_TypeEquals, boolean, {x, i});
+            break;
+        case 68:
+            candidate = emit(kIROp_IsInt, boolean, {vecval});
+            break;
+        case 69:
+            candidate = emit(kIROp_IsFloat, boolean, {fx});
+            break;
+        case 70:
+            candidate = emit(kIROp_IsHalf, boolean, {fx});
+            break;
+        case 71:
+            candidate = emit(kIROp_IsUnsignedInt, boolean, {x});
+            break;
+        case 72:
+            candidate = emit(kIROp_IsSignedInt, boolean, {x});
+            break;
+        case 73:
+            candidate = emit(kIROp_IsBool, boolean, {cond});
+            break;
+        case 74:
+            candidate = emit(kIROp_IsVector, boolean, {vecval});
+            break;
+        case 75:
+            candidate = emit(kIROp_IsCoopFloat, boolean, {fx});
+            break;
+        case 76:
+            candidate = emit(kIROp_IsBindlessTextureNVEncodable, boolean, {x});
+            break;
+        case 77:
+            candidate = emit(kIROp_GetNaturalStride, i, {vecval});
+            break;
+        case 78:
+            candidate = emit(kIROp_GetNaturalAlignment, i, {vecval});
+            break;
+        case 79:
+            candidate = emit(kIROp_SizeOf, i, {vec, layout});
+            break;
+        case 80:
+            candidate = emit(kIROp_AlignOf, i, {arr, layout});
+            break;
+        case 81:
+            candidate = emit(kIROp_SizeOf, i, {vec, layout});
+            break;
+        case 82:
+            candidate = emit(kIROp_Load, i, {poisonptr});
+            break;
+        case 83:
+            candidate = emit(kIROp_CastPtrToBool, boolean, {address});
+            break;
+        case 84:
+            candidate = emit(kIROp_GetElement, i, {updated, one});
+            break;
+        case 85:
+            candidate = emit(kIROp_Add, i, {one, two});
+            break;
+        case 86:
+            candidate = emit(kIROp_Add, i, {x, zero});
+            break;
+        case 87:
+            candidate = emit(kIROp_ShapeReduce, packty, {pack, zero});
+            break;
+        case 88:
+            candidate = emit(kIROp_Add, i, {x, zero});
+            break;
+        case 89:
+            candidate = emit(kIROp_GetOptionalValue, i, {present});
+            break;
+        case 90:
+            candidate = emit(kIROp_MatrixReshape, bigger, {matrixval});
+            break;
+        case 91:
+            candidate = emit(kIROp_CastIntToFloat, floatmat, {matrixval});
+            break;
+        case 92:
+            candidate = emit(kIROp_MakeCoopVectorFromValuePack, coop, {pack});
+            break;
+        case 93:
+            candidate = emit(kIROp_MakeCoopVectorFromValuePack, coop, {pack});
+            break;
+        case 96:
+            b.setInsertInto(m->getModuleInst());
+            candidate = b.emitAdd(i, zero, one);
+            b.setInsertInto(f->getFirstBlock());
+            break;
+        case 94:
+        case 95:
+            {
+                auto field = emit(kIROp_FieldExtract, arr, {changedrec, key0});
+                candidate = emit(kIROp_GetElement, i, {field, mode == 94 ? one : x});
+                break;
+            }
+        }
+        candidate->sourceLoc = loc;
+        auto ret = b.emitReturn(candidate);
+        IRType* params[] = {i, fp, arr, record};
+        f->setFullType(b.getFuncType(4, params, candidate->getDataType()));
+        bool changed;
+        auto t = mode == 81 ? nullptr : &target;
+        if (mode == 7 || mode == 6 || mode == 88)
+            changed = peepholeOptimize(t, (IRInst*)f);
+        else if ((mode >= 84 && mode <= 86) || mode == 93)
+            changed = tryReplaceInstUsesWithSimplifiedValue(t, m, candidate);
+        else if (mode == 87 || mode == 96)
+            changed = peepholeOptimizeGlobalScope(t, m);
+        else if (mode == 89)
+            changed = peepholeOptimize(t, m.Ptr(), {});
+        else
+            changed = peepholeOptimizeInst(t, m, candidate);
+        std::cout << "case " << mode << " " << changed << " " << (candidate->getParent() != nullptr)
+                  << " " << int(ret->getOperand(0)->getOp()) << "\n";
+        if (mode == 96 && (!changed || ret->getOperand(0) != one))
+            return 1;
+        showFunction(f, sources);
+    }
+
+    for (int mode = 0; mode < 11; mode++)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto one = b.getIntValue(1);
+        auto two = b.getIntValue(2);
+        auto iface = b.createInterfaceType(0, nullptr);
+        auto table = b.createWitnessTable(iface, i);
+        auto key = b.createStructKey();
+        auto other = b.createStructKey();
+        auto missing = b.createStructKey();
+        b.createWitnessTableEntry(table, other, two);
+        b.createWitnessTableEntry(table, key, one);
+        if (mode == 1 || mode == 2)
+            b.addDecoration(table, kIROp_UserExternDecoration);
+        auto f = b.createFunc();
+        IRType* param = i;
+        f->setFullType(b.getFuncType(1, &param, i));
+        b.setInsertInto(f);
+        auto entry = b.emitBlock();
+        auto x = b.emitParam(i);
+        if (mode < 4)
+        {
+            IRInst* args[] = {table, mode == 3 ? missing : key};
+            b.emitReturn(b.emitIntrinsicInst(i, kIROp_LookupWitnessMethod, 2, args));
+        }
+        else if (mode < 7)
+        {
+            auto v = b.emitVar(i);
+            IRInst* value = mode == 4 ? static_cast<IRInst*>(b.getPoison(i))
+                                      : b.emitLoadFromUninitializedMemory(i);
+            if (mode == 6)
+                b.emitDebugValue(v, value);
+            else
+                b.emitStore(v, value);
+            b.emitReturn(x);
+        }
+        else
+        {
+            auto sum = b.emitAdd(i, x, one);
+            auto cond = b.emitLess(x, two);
+            auto a = b.emitBlock();
+            auto c = b.emitBlock();
+            auto join = b.emitBlock();
+            b.setInsertInto(entry);
+            b.emitIfElse(cond, a, c, join);
+            b.setInsertInto(a);
+            IRInst* value = mode == 7 ? one : sum;
+            b.emitBranch(join, 1, &value);
+            b.setInsertInto(c);
+            if (mode == 10)
+                value = b.getPoison(i);
+            b.emitBranch(join, 1, &value);
+            b.setInsertInto(join);
+            b.emitReturn(b.emitParam(i));
+        }
+        bool changed = peepholeOptimize(
+            mode == 8 ? nullptr : &target,
+            m.Ptr(),
+            mode == 1 ? PeepholeOptimizationOptions::getPrelinking()
+                      : PeepholeOptimizationOptions{});
+        std::cout << "special " << mode << " " << changed << "\n";
+        showFunction(f, sources);
+    }
+
+    for (int mode = 0; mode < 7; mode++)
+    {
+        TargetRequest req(linkage, CodeGenTarget::SPIRV);
+        if (mode == 1)
+            req.getOptionSet().set(CompilerOptionName::EmitSpirvMethod, SLANG_EMIT_SPIRV_VIA_GLSL);
+        TargetProgram spv(program, &req);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto shape = b.getType(kIROp_TextureShape2DType);
+        auto zero = b.getIntValue(0);
+        auto one = b.getIntValue(1);
+        auto flag = b.getIntValue(b.getUIntType(), 1);
+        IRInst* args[] = {i, shape, zero, zero, zero, one, zero, flag, zero};
+        auto combined = b.getType(kIROp_TextureType, 9, args);
+        args[7] = b.getIntValue(b.getUIntType(), 0);
+        auto plain = b.getType(kIROp_TextureType, 9, args);
+        auto sampler = b.getType(kIROp_SamplerStateType);
+        auto f = b.createFunc();
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* value;
+        if (mode <= 2)
+            value = b.emitLoadFromUninitializedMemory(combined);
+        else
+        {
+            IRInst* pair = nullptr;
+            if (mode == 3)
+                pair = b.getPoison(combined);
+            else
+            {
+                auto texture = b.emitLoadFromUninitializedMemory(mode == 6 ? combined : plain);
+                auto state = b.emitLoadFromUninitializedMemory(sampler);
+                pair = b.emitMakeCombinedTextureSampler(combined, texture, state);
+            }
+            value = b.emitIntrinsicInst(
+                mode == 5 ? sampler : plain,
+                mode == 5 ? kIROp_CombinedTextureSamplerGetSampler
+                          : kIROp_CombinedTextureSamplerGetTexture,
+                1,
+                &pair);
+        }
+        IRInst* returned = mode == 2 ? b.getPoison(combined) : value;
+        f->setFullType(b.getFuncType(0, nullptr, returned->getDataType()));
+        b.emitReturn(returned);
+        auto changed = peepholeOptimizeInst(&spv, m, value);
+        std::cout << "texture " << mode << " " << changed << "\n";
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -10453,6 +10980,8 @@ int main(int argc, char** argv)
         return exerciseSwitchThreading();
     if (argc == 2 && std::strcmp(argv[1], "ir-sccp") == 0)
         return exerciseSCCP();
+    if (argc == 2 && std::strcmp(argv[1], "ir-peephole") == 0)
+        return exercisePeephole();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

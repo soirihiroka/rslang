@@ -16195,3 +16195,387 @@ fn sccp_external_resolution_and_pointer_size() -> Result<(), crate::ir::IrDiagno
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_peephole() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        compiler_options::CompilerOptionSet,
+        ir::{IrBuilder, IrError},
+        ir_layout::LayoutTarget,
+        ir_peephole::*,
+        type_text_util::compile_target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"simplify.slang".to_vec()),
+        b"return x;\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    let target = PeepholeTarget {
+        layout: LayoutTarget::new(compile_target::HLSL, &CompilerOptionSet::default()),
+        emit_spirv_directly: false,
+        minimum_optimizations: false,
+    };
+    for mode in 0..97 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let boolean = b.get_type(IrOp::BoolType, &[])?;
+        let fp = b.get_type(IrOp::FloatType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let three = b.get_default_int_value(3)?;
+        let yes = b.get_bool_value(true)?;
+        let no = b.get_bool_value(false)?;
+        let fzero = b.get_float_value(fp, 0.0)?;
+        let layout = b.get_type(IrOp::Std140BufferLayoutType, &[])?;
+        let arr = b.get_type(IrOp::ArrayType, &[i, two].map(Some))?;
+        let vec = b.get_type(IrOp::VectorType, &[i, two].map(Some))?;
+        let bigvec = b.get_type(IrOp::VectorType, &[i, three].map(Some))?;
+        let fvec = b.get_type(IrOp::VectorType, &[fp, two].map(Some))?;
+        let tuplety = b.get_type(IrOp::TupleType, &[i, i].map(Some))?;
+        let packty = b.get_type(IrOp::TypePack, &[i, i].map(Some))?;
+        let single = b.get_type(IrOp::TypePack, &[i].map(Some))?;
+        let result = b.get_type(IrOp::ResultType, &[i, i].map(Some))?;
+        let opt = b.get_type(IrOp::OptionalType, &[i].map(Some))?;
+        let optopt = b.get_type(IrOp::OptionalType, &[opt].map(Some))?;
+        let ptr = b.get_type(IrOp::PtrType, &[i].map(Some))?;
+        let mat = b.get_type(IrOp::MatrixType, &[i, two, two, one].map(Some))?;
+        let bigger = b.get_type(IrOp::MatrixType, &[i, three, three, one].map(Some))?;
+        let floatmat = b.get_type(IrOp::MatrixType, &[fp, two, two, one].map(Some))?;
+        let coop = b.get_type(IrOp::CoopVectorType, &[i, two].map(Some))?;
+        let record = b.create_struct_type()?;
+        let key0 = b.create_struct_key()?;
+        let key1 = b.create_struct_key()?;
+        b.create_struct_field(Some(record), key0, if mode >= 94 { arr } else { i })?;
+        b.create_struct_field(Some(record), key1, i)?;
+        let poisonptr = b.get_poison(ptr)?;
+        let f = b.create_func()?;
+        if mode == 7 {
+            b.add_floating_mode_override_decoration(f, 1)?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let x = b.emit_param(Some(i))?;
+        let fx = b.emit_param(Some(fp))?;
+        let source = b.emit_param(Some(arr))?;
+        let recordparam = b.emit_param(Some(record))?;
+        let address = b.emit_var(i, None)?;
+        let mut emit = |op, ty, values: &[InstId]| -> Result<InstId, IrError> {
+            let args = values.iter().copied().map(Some).collect::<Vec<_>>();
+            b.emit_inst(op, Some(ty), &args)
+        };
+        let pack = emit(IrOp::MakeValuePack, packty, &[one, two])?;
+        let order = emit(IrOp::MakeValuePack, packty, &[one, zero])?;
+        let duplicate = emit(IrOp::MakeValuePack, packty, &[zero, zero])?;
+        let witness = emit(IrOp::NonEmptyPackWitness, i, &[pack])?;
+        let cond = emit(IrOp::Less, boolean, &[x, one])?;
+        let vecval = emit(IrOp::MakeVector, vec, &[x, one])?;
+        let constvec = emit(IrOp::MakeVector, vec, &[one, two])?;
+        let nestedvec = emit(IrOp::MakeVector, bigvec, &[one, vecval])?;
+        let success = emit(IrOp::MakeResultValue, result, &[x])?;
+        let failure = emit(IrOp::MakeResultError, result, &[one])?;
+        let tuple = emit(IrOp::MakeTuple, tuplety, &[x, one])?;
+        let array = emit(IrOp::MakeArray, arr, &[x, two])?;
+        let splat = emit(IrOp::MakeArrayFromElement, arr, &[one])?;
+        let recordval = emit(IrOp::MakeStruct, record, &[if mode >= 94 { array } else { one }, two])?;
+        let updated = emit(IrOp::UpdateElement, arr, &[source, one, zero])?;
+        let changedrec = emit(IrOp::UpdateElement, record, &[recordparam, if mode >= 94 { source } else { two }, key0])?;
+        let present = emit(IrOp::MakeOptionalValue, opt, &[x])?;
+        let absent = emit(IrOp::MakeOptionalNone, opt, &[])?;
+        let doublepresent = emit(IrOp::MakeOptionalValue, optopt, &[present])?;
+        let matrixval = emit(IrOp::MakeMatrix, mat, &[one, zero, zero, one])?;
+        let candidate = match mode {
+            0 => emit(IrOp::Add, i, &[x, zero])?,
+            1 => emit(IrOp::Sub, i, &[x, x])?,
+            2 => emit(IrOp::Mul, i, &[zero, x])?,
+            3 => emit(IrOp::Div, i, &[x, one])?,
+            4 => emit(IrOp::And, boolean, &[yes, cond])?,
+            5 => emit(IrOp::Or, boolean, &[cond, no])?,
+            6 => emit(IrOp::Mul, fp, &[fx, fzero])?,
+            7 => emit(IrOp::Mul, fp, &[fx, fzero])?,
+            8 => emit(IrOp::Add, vec, &[vecval, zero])?,
+            9 => emit(IrOp::Mul, vec, &[vecval, one])?,
+            10 => emit(IrOp::GetResultValue, i, &[success])?,
+            11 => emit(IrOp::GetResultError, i, &[failure])?,
+            12 => emit(IrOp::IsResultError, boolean, &[success])?,
+            13 => emit(IrOp::IsResultError, boolean, &[failure])?,
+            14 => emit(IrOp::GetTupleElement, i, &[tuple, one])?,
+            15 => emit(IrOp::GetTupleElement, i, &[tuple, two])?,
+            16 => emit(IrOp::GetTupleElement, i, &[pack, zero])?,
+            17 => emit(IrOp::ExtractFirstFromPack, i, &[pack, witness])?,
+            18 => emit(IrOp::ExtractLastFromPack, i, &[pack, witness])?,
+            19 => emit(IrOp::TrimFirstOfPack, single, &[pack, witness])?,
+            20 => emit(IrOp::TrimLastOfPack, single, &[pack, witness])?,
+            21 => emit(IrOp::ShapeConcat, packty, &[pack, pack, one])?,
+            22 => emit(IrOp::ShapeConcat, packty, &[pack, order, one])?,
+            23 => emit(IrOp::ShapePermute, packty, &[pack, order])?,
+            24 => emit(IrOp::ShapePermute, packty, &[pack, duplicate])?,
+            25 => emit(IrOp::ShapeSwap, packty, &[pack, one, zero])?,
+            26 => emit(IrOp::ShapeSwap, packty, &[pack, two, two])?,
+            27 => emit(IrOp::ShapeReduce, packty, &[pack, one])?,
+            28 => emit(IrOp::MakeTuple, tuplety, &[pack, one])?,
+            29 => emit(IrOp::GetArrayLength, i, &[array])?,
+            30 => emit(IrOp::GetElement, i, &[array, zero])?,
+            31 => emit(IrOp::GetElement, i, &[array, x])?,
+            32 => emit(IrOp::GetElement, i, &[splat, x])?,
+            33 => emit(IrOp::GetElement, i, &[vecval, one])?,
+            34 => emit(IrOp::GetElement, i, &[nestedvec, two])?,
+            35 => emit(IrOp::FieldExtract, i, &[recordval, key1])?,
+            36 => emit(IrOp::UpdateElement, arr, &[array, x, zero])?,
+            37 => emit(IrOp::UpdateElement, arr, &[splat, x, one])?,
+            38 => emit(IrOp::UpdateElement, record, &[recordval, x, key1])?,
+            39 => emit(IrOp::GetElement, i, &[updated, zero])?,
+            40 => emit(IrOp::GetElement, i, &[updated, one])?,
+            41 => emit(IrOp::GetElement, i, &[updated, x])?,
+            42 => emit(IrOp::UpdateElement, arr, &[updated, x, one])?,
+            43 => emit(IrOp::UpdateElement, arr, &[updated, x, zero])?,
+            44 => emit(IrOp::UpdateElement, record, &[changedrec, x, key1])?,
+            45 => emit(IrOp::FieldExtract, i, &[changedrec, key0])?,
+            46 => emit(IrOp::FieldExtract, i, &[changedrec, key1])?,
+            47 => emit(IrOp::IntCast, i, &[x])?,
+            48 => emit(IrOp::CastIntToFloat, fvec, &[vecval])?,
+            49 => emit(IrOp::CastIntToFloat, fvec, &[constvec])?,
+            50 => emit(IrOp::BitCast, i, &[x])?,
+            51 => emit(IrOp::GetOptionalValue, i, &[present])?,
+            52 => emit(IrOp::OptionalHasValue, boolean, &[present])?,
+            53 => emit(IrOp::OptionalHasValue, boolean, &[absent])?,
+            54 => emit(IrOp::OptionalHasValue, boolean, &[doublepresent])?,
+            55 => emit(IrOp::GetConditionalValue, i, &[x])?,
+            56 => emit(IrOp::GetConditionalValue, fp, &[x])?,
+            57 => emit(IrOp::DefaultConstruct, vec, &[])?,
+            58 => emit(IrOp::BuiltinCast, arr, &[vecval])?,
+            59 => emit(IrOp::BuiltinCast, vec, &[array])?,
+            60 => emit(IrOp::VectorReshape, i, &[vecval])?,
+            61 => emit(IrOp::VectorReshape, bigvec, &[vecval])?,
+            62 => emit(IrOp::Swizzle, i, &[x, zero])?,
+            63 => emit(IrOp::Swizzle, vec, &[x, zero, zero])?,
+            64 => emit(IrOp::Swizzle, vec, &[vecval, one, zero])?,
+            65 => emit(IrOp::Swizzle, i, &[vecval, one])?,
+            66 => emit(IrOp::TypeEquals, boolean, &[i, fp])?,
+            67 => emit(IrOp::TypeEquals, boolean, &[x, i])?,
+            68 => emit(IrOp::IsInt, boolean, &[vecval])?,
+            69 => emit(IrOp::IsFloat, boolean, &[fx])?,
+            70 => emit(IrOp::IsHalf, boolean, &[fx])?,
+            71 => emit(IrOp::IsUnsignedInt, boolean, &[x])?,
+            72 => emit(IrOp::IsSignedInt, boolean, &[x])?,
+            73 => emit(IrOp::IsBool, boolean, &[cond])?,
+            74 => emit(IrOp::IsVector, boolean, &[vecval])?,
+            75 => emit(IrOp::IsCoopFloat, boolean, &[fx])?,
+            76 => emit(IrOp::IsBindlessTextureNVEncodable, boolean, &[x])?,
+            77 => emit(IrOp::GetNaturalStride, i, &[vecval])?,
+            78 => emit(IrOp::GetNaturalAlignment, i, &[vecval])?,
+            79 => emit(IrOp::SizeOf, i, &[vec, layout])?,
+            80 => emit(IrOp::AlignOf, i, &[arr, layout])?,
+            81 => emit(IrOp::SizeOf, i, &[vec, layout])?,
+            82 => emit(IrOp::Load, i, &[poisonptr])?,
+            83 => emit(IrOp::CastPtrToBool, boolean, &[address])?,
+            84 => emit(IrOp::GetElement, i, &[updated, one])?,
+            85 => emit(IrOp::Add, i, &[one, two])?,
+            86 => emit(IrOp::Add, i, &[x, zero])?,
+            87 => emit(IrOp::ShapeReduce, packty, &[pack, zero])?,
+            88 => emit(IrOp::Add, i, &[x, zero])?,
+            89 => emit(IrOp::GetOptionalValue, i, &[present])?,
+            90 => emit(IrOp::MatrixReshape, bigger, &[matrixval])?,
+            91 => emit(IrOp::CastIntToFloat, floatmat, &[matrixval])?,
+            92 => emit(IrOp::MakeCoopVectorFromValuePack, coop, &[pack])?,
+            93 => emit(IrOp::MakeCoopVectorFromValuePack, coop, &[pack])?,
+            94 | 95 => {
+                let field = emit(IrOp::FieldExtract, arr, &[changedrec, key0])?;
+                emit(IrOp::GetElement, i, &[field, if mode == 94 { one } else { x }])?
+            }
+            96 => {
+                b.set_insert_location(InsertLocation::AtEnd(root));
+                let global = b.emit_add(i, zero, one)?;
+                b.set_insert_location(InsertLocation::AtEnd(entry));
+                global
+            }
+            _ => unreachable!(),
+        };
+        b.set_inst_source_loc(candidate, loc)?;
+        let ret = b.emit_return_value(Some(candidate))?;
+        let ty = b.module().data_type(candidate)?.unwrap();
+        let sig = b.get_func_type(ty, &[i, fp, arr, record], None)?;
+        b.set_full_type(f, sig)?;
+        let t = (mode != 81).then_some(target);
+        let changed = match mode {
+            7 | 6 | 88 => peephole_optimize_for_func(&mut m, t, f)?,
+            84..=86 | 93 => try_replace_inst_uses_with_simplified_value(&mut m, t, candidate)?,
+            87 | 96 => peephole_optimize_global_scope(&mut m, t)?,
+            89 => peephole_optimize(&mut m, t, Default::default())?,
+            _ => peephole_optimize_inst(&mut m, t, candidate)?,
+        };
+        let parent = m.inst(candidate).and_then(|v| v.parent());
+        let value = m.require(ret)?.required_operand(0)?;
+        writeln!(
+            output,
+            "case {mode} {} {} {}",
+            u8::from(changed),
+            u8::from(parent.is_some()),
+            m.require(value)?.op().raw()
+        )
+        .unwrap();
+        if mode == 96 {
+            assert!(changed);
+            assert_eq!(value, one);
+        }
+        show_function(&m, f, &sources, &mut output);
+    }
+
+    for mode in 0..11 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let two = b.get_default_int_value(2)?;
+        let iface = b.create_interface_type(&[])?;
+        let table = b.create_witness_table(iface, Some(i))?;
+        let key = b.create_struct_key()?;
+        let other = b.create_struct_key()?;
+        let missing = b.create_struct_key()?;
+        b.create_witness_table_entry(Some(table), other, Some(two))?;
+        b.create_witness_table_entry(Some(table), key, Some(one))?;
+        if mode == 1 || mode == 2 {
+            b.add_decoration(table, IrOp::UserExternDecoration, &[])?;
+        }
+        let f = b.create_func()?;
+        let sig = b.get_func_type(i, &[i], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        let entry = b.emit_block()?;
+        let x = b.emit_param(Some(i))?;
+        if mode < 4 {
+            let args = [table, if mode == 3 { missing } else { key }].map(Some);
+            let lookup = b.emit_inst(IrOp::LookupWitnessMethod, Some(i), &args)?;
+            b.emit_return_value(Some(lookup))?;
+        } else if mode < 7 {
+            let v = b.emit_var(i, None)?;
+            let value = if mode == 4 {
+                b.get_poison(i)?
+            } else {
+                b.emit_load_from_uninitialized_memory(i)?
+            };
+            if mode == 6 {
+                b.emit_debug_value(v, value)?;
+            } else {
+                b.emit_store(v, value)?;
+            }
+            b.emit_return_value(Some(x))?;
+        } else {
+            let sum = b.emit_add(i, x, one)?;
+            let cond = b.emit_less(x, two)?;
+            let a = b.emit_block()?;
+            let c = b.emit_block()?;
+            let join = b.emit_block()?;
+            b.set_insert_location(InsertLocation::AtEnd(entry));
+            b.emit_if_else(cond, a, c, join)?;
+            b.set_insert_location(InsertLocation::AtEnd(a));
+            let value = if mode == 7 { one } else { sum };
+            b.emit_branch(join, &[Some(value)])?;
+            b.set_insert_location(InsertLocation::AtEnd(c));
+            let value = if mode == 10 { b.get_poison(i)? } else { value };
+            b.emit_branch(join, &[Some(value)])?;
+            b.set_insert_location(InsertLocation::AtEnd(join));
+            let param = b.emit_param(Some(i))?;
+            b.emit_return_value(Some(param))?;
+        }
+        let opts = if mode == 1 {
+            PeepholeOptimizationOptions::prelinking()
+        } else {
+            Default::default()
+        };
+        let changed = peephole_optimize(&mut m, (mode != 8).then_some(target), opts)?;
+        writeln!(output, "special {mode} {}", u8::from(changed)).unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+
+    for mode in 0..7 {
+        let spv = PeepholeTarget {
+            layout: LayoutTarget::new(compile_target::SPIRV, &CompilerOptionSet::default()),
+            emit_spirv_directly: mode != 1,
+            minimum_optimizations: false,
+        };
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let shape = b.get_type(IrOp::TextureShape2DType, &[])?;
+        let zero = b.get_default_int_value(0)?;
+        let one = b.get_default_int_value(1)?;
+        let uint = b.get_type(IrOp::UIntType, &[])?;
+        let flag = b.get_int_value(uint, 1)?;
+        let mut args = [i, shape, zero, zero, zero, one, zero, flag, zero].map(Some);
+        let combined = b.get_type(IrOp::TextureType, &args)?;
+        args[7] = Some(b.get_int_value(uint, 0)?);
+        let plain = b.get_type(IrOp::TextureType, &args)?;
+        let sampler = b.get_type(IrOp::SamplerStateType, &[])?;
+        let f = b.create_func()?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let value = if mode <= 2 {
+            b.emit_load_from_uninitialized_memory(combined)?
+        } else {
+            let pair = if mode == 3 {
+                b.get_poison(combined)?
+            } else {
+                let texture = b.emit_load_from_uninitialized_memory(if mode == 6 {
+                    combined
+                } else {
+                    plain
+                })?;
+                let state = b.emit_load_from_uninitialized_memory(sampler)?;
+                b.emit_make_combined_texture_sampler(combined, texture, state)?
+            };
+            let (op, ty) = if mode == 5 {
+                (IrOp::CombinedTextureSamplerGetSampler, sampler)
+            } else {
+                (IrOp::CombinedTextureSamplerGetTexture, plain)
+            };
+            b.emit_inst(op, Some(ty), &[Some(pair)])?
+        };
+        let returned = if mode == 2 {
+            b.get_poison(combined)?
+        } else {
+            value
+        };
+        let result = b.module().data_type(returned)?.unwrap();
+        let sig = b.get_func_type(result, &[], None)?;
+        b.set_full_type(f, sig)?;
+        b.emit_return_value(Some(returned))?;
+        let changed = peephole_optimize_inst(&mut m, Some(spv), value)?;
+        writeln!(output, "texture {mode} {}", u8::from(changed)).unwrap();
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-peephole")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let actual = String::from_utf8(output).unwrap();
+    let expected = String::from_utf8(native.stdout).unwrap();
+    let mut context = "";
+    for (n, (rust, cpp)) in actual.lines().zip(expected.lines()).enumerate() {
+        if cpp.starts_with("case ") || cpp.starts_with("special ") || cpp.starts_with("texture ") {
+            context = cpp;
+        }
+        assert_eq!(rust, cpp, "{context}, line {}", n + 1);
+    }
+    assert_eq!(actual, expected);
+    Ok(())
+}
