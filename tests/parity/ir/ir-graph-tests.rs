@@ -3653,3 +3653,61 @@ fn insertion_validation_restores_the_outer_policy_after_unwinding() {
     assert!(failed.is_err());
     insert(&mut m);
 }
+
+#[test]
+fn reachability_propagates_loop_origins_across_bitset_words() {
+    use crate::ir_reachability::ReachabilityContext;
+    let mut m = IrModule::new();
+    let root = m.root();
+    let func = create(&mut m, root, IrOp::Func, None, &[]);
+    let empty = ReachabilityContext::new(&m, func).unwrap();
+    let blocks: [InstId; 130] =
+        std::array::from_fn(|_| create(&mut m, func, IrOp::Block, None, &[]));
+    for pair in blocks.windows(2) {
+        create(&mut m, pair[0], IrOp::UnconditionalBranch, None, &[pair[1]]);
+    }
+    create(
+        &mut m,
+        blocks[129],
+        IrOp::UnconditionalBranch,
+        None,
+        &[blocks[63]],
+    );
+    assert!(empty.is_block_reachable(Some(blocks[129]), Some(blocks[0])));
+    let reach = ReachabilityContext::new(&m, func).unwrap();
+    for (src, &from) in blocks.iter().enumerate() {
+        for (dst, &to) in blocks.iter().enumerate() {
+            assert_eq!(
+                reach.is_block_reachable(Some(from), Some(to)),
+                src < dst || dst >= 63,
+                "{src} -> {dst}"
+            );
+        }
+    }
+}
+
+#[test]
+fn recursion_stops_each_frame_before_a_malformed_tail() {
+    use crate::{ir_check_recursion::*, type_text_util::compile_target};
+    let mut m = IrModule::new();
+    let root = m.root();
+    let structure = create(&mut m, root, IrOp::StructType, None, &[]);
+    let key = create(&mut m, root, IrOp::StructKey, None, &[]);
+    create(
+        &mut m,
+        structure,
+        IrOp::StructField,
+        None,
+        &[key, structure],
+    );
+    create(&mut m, structure, IrOp::StructField, None, &[key]);
+    assert_eq!(is_type_recursive(&m, structure), Ok(true));
+    let func = create(&mut m, root, IrOp::Func, None, &[]);
+    let block = create(&mut m, func, IrOp::Block, None, &[]);
+    create(&mut m, block, IrOp::Call, None, &[func]);
+    create(&mut m, block, IrOp::Call, None, &[]);
+    let mut sink = DiagnosticSink::default();
+    check_for_recursive_types(&m, &mut sink).unwrap();
+    check_for_recursive_functions(&m, compile_target::SPIRV, &mut sink).unwrap();
+    assert_eq!(sink.error_count(), 2);
+}

@@ -4,10 +4,13 @@
 #include "core/slang-riff.h"
 #include "core/slang-writer.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-call-graph.h"
 #include "slang/ir-passes/slang-ir-check-optional-none-usage.h"
+#include "slang/ir-passes/slang-ir-check-recursion.h"
 #include "slang/ir-passes/slang-ir-dce.h"
 #include "slang/ir-passes/slang-ir-dominators.h"
 #include "slang/ir-passes/slang-ir-missing-return.h"
+#include "slang/ir-passes/slang-ir-reachability.h"
 #include "slang/ir-passes/slang-ir-strip-debug-info.h"
 #include "slang/ir-passes/slang-ir-strip-legalization-insts.h"
 #include "slang/ir-passes/slang-ir-strip.h"
@@ -3174,8 +3177,164 @@ static int exerciseValidate()
     return 0;
 }
 
+static int exerciseFlow()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto* linkage = session->getBuiltinLinkage();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto* file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("flow.slang"),
+        String("a\nb\nc\nd\ne\nf\ng\nh\n"));
+    auto* view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto loc = [&](int line)
+    { return SourceLoc::fromRaw(view->getRange().begin.getRaw() + 2 * line); };
+    auto module = IRModule::create(session);
+    IRBuilder b(module);
+    auto* root = module->getModuleInst();
+    b.setInsertInto(root);
+    auto* i = b.getIntType();
+    auto* v = b.getVoidType();
+    auto* one = b.getIntValue(i, 1);
+    auto* direct = b.createStructType();
+    auto* outer = b.createStructType();
+    auto* inner = b.createStructType();
+    auto* linked = b.createStructType();
+    b.addNameHintDecoration(direct, toSlice("Direct"));
+    b.addNameHintDecoration(outer, toSlice("Outer"));
+    b.addNameHintDecoration(inner, toSlice("Inner"));
+    b.createStructField(direct, b.createStructKey(), direct)->sourceLoc = loc(0);
+    b.createStructField(direct, b.createStructKey(), direct)->sourceLoc = loc(1);
+    b.createStructField(outer, b.createStructKey(), inner)->sourceLoc = loc(2);
+    b.createStructField(inner, b.createStructKey(), b.getArrayTypeBase(kIROp_ArrayType, outer, one))
+        ->sourceLoc = loc(3);
+    b.createStructField(linked, b.createStructKey(), b.getPtrType(linked))->sourceLoc = loc(4);
+    for (auto* ty : {direct, outer, inner, linked})
+        std::cout << isTypeRecursive(ty);
+    std::cout << '\n';
+    auto* entry = b.createFunc();
+    auto* kernel = b.createFunc();
+    auto* helper = b.createFunc();
+    auto* other = b.createFunc();
+    auto* unused = b.createFunc();
+    b.addNameHintDecoration(helper, toSlice("helper"));
+    b.addNameHintDecoration(unused, toSlice("unused"));
+    b.addDecoration(
+        entry,
+        kIROp_EntryPointDecoration,
+        one,
+        b.getStringValue(toSlice("main")),
+        b.getStringValue(toSlice("flow")));
+    b.addCudaKernelDecoration(kernel);
+    auto* param = b.createGlobalParam(i);
+    auto* unreferenced = b.createGlobalParam(i);
+    auto* storage = b.createGlobalVar(i);
+    auto* heap = b.emitSPIRVResourceDescriptorHeap();
+    auto* samplers = b.emitSPIRVSamplerDescriptorHeap();
+    b.setInsertInto(entry);
+    auto* start = b.emitBlock();
+    auto* head = b.emitBlock();
+    auto* body = b.emitBlock();
+    auto* done = b.emitBlock();
+    auto* dead = b.emitBlock();
+    b.setInsertInto(start);
+    auto* first = b.emitCallInst(v, helper, 0, nullptr);
+    auto* assembly = b.emitSPIRVAsm(v);
+    b.setInsertInto(assembly);
+    auto* ref = b.emitSPIRVAsmOperandInst(samplers);
+    b.setInsertInto(start);
+    b.emitBranch(head);
+    b.setInsertInto(head);
+    b.emitBranch(one, body, done);
+    b.setInsertInto(body);
+    auto* back = b.emitBranch(head);
+    b.setInsertInto(done);
+    auto* last = b.emitReturn();
+    b.setInsertInto(dead);
+    b.emitBranch(dead);
+    b.setInsertInto(kernel);
+    auto* outside = b.emitBlock();
+    b.emitCallInst(v, helper, 0, nullptr);
+    b.emitReturn();
+    b.setInsertInto(helper);
+    b.emitBlock();
+    IRInst* args[] = {param, storage, heap};
+    b.emitCallInst(v, other, 3, args);
+    b.emitCallInst(v, helper, 0, nullptr)->sourceLoc = loc(6);
+    b.emitReturn();
+    b.setInsertInto(other);
+    b.emitBlock();
+    b.emitCallInst(v, helper, 0, nullptr)->sourceLoc = loc(5);
+    b.emitReturn();
+    b.setInsertInto(unused);
+    b.emitBlock();
+    b.emitCallInst(v, unused, 0, nullptr)->sourceLoc = loc(7);
+    b.emitReturn();
+    ReachabilityContext reach(entry);
+    IRBlock* blocks[] = {start, head, body, done, dead, outside, nullptr};
+    for (auto* from : blocks)
+    {
+        for (auto* to : blocks)
+            std::cout << reach.isBlockReachable(from, to);
+        std::cout << '\n';
+    }
+    IRInst* insts[] = {first, assembly, ref, back, last};
+    for (auto* from : insts)
+    {
+        for (auto* to : insts)
+            std::cout << reach.isInstReachable(from, to);
+        std::cout << '\n';
+    }
+    Dictionary<IRInst*, HashSet<IRFunc*>> graph;
+    HashSet<IRFunc*> prior;
+    prior.add(kernel);
+    graph.add(entry, _Move(prior));
+    buildEntryPointReferenceGraph(graph, module);
+    buildEntryPointReferenceGraph(graph, module);
+    IRInst* nodes[] = {
+        entry,
+        kernel,
+        helper,
+        other,
+        unused,
+        param,
+        unreferenced,
+        storage,
+        heap,
+        samplers,
+        assembly,
+        ref};
+    for (auto* node : nodes)
+    {
+        auto* callers = getReferencingEntryPoints(graph, node);
+        std::cout << (callers != nullptr) << (callers ? callers->getCount() : 0)
+                  << (callers && callers->contains(entry)) << (callers && callers->contains(kernel))
+                  << '\n';
+    }
+    auto report = [&](DiagnosticSink& sink)
+    {
+        std::cout << "errors\t" << sink.getErrorCount() << '\n';
+        auto text = sink.outputBuffer.getUnownedSlice();
+        std::cout.write(text.begin(), std::streamsize(text.getLength()));
+    };
+    DiagnosticSink types(&sources, nullptr);
+    checkForRecursiveTypes(module, &types);
+    report(types);
+    for (auto target : {CodeGenTarget::SPIRV, CodeGenTarget::CPPSource})
+    {
+        TargetRequest req(linkage, target);
+        DiagnosticSink funcs(&sources, nullptr);
+        checkForRecursiveFunctions(module, &req, &funcs);
+        report(funcs);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "ir-flow") == 0)
+        return exerciseFlow();
     if (argc == 2 && std::strcmp(argv[1], "ir-validate") == 0)
         return exerciseValidate();
     if (argc == 2 && std::strcmp(argv[1], "ir-checks") == 0)

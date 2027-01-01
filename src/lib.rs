@@ -135,6 +135,15 @@ pub mod ir_missing_return;
 #[path = "../source/slang/ir/slang-ir-validate.rs"]
 pub mod ir_validate;
 
+#[path = "../source/slang/ir-passes/slang-ir-call-graph.rs"]
+pub mod ir_call_graph;
+
+#[path = "../source/slang/ir-passes/slang-ir-check-recursion.rs"]
+pub mod ir_check_recursion;
+
+#[path = "../source/slang/ir-passes/slang-ir-reachability.rs"]
+pub mod ir_reachability;
+
 #[path = "../source/slang/ir/slang-ir-util.rs"]
 pub mod ir_util;
 

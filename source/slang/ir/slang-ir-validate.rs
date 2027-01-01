@@ -777,7 +777,7 @@ impl StructuredBufferValidationContext<'_> {
         let mut visited = HashSet::new();
         while let Some(id) = ty {
             if !visited.insert(id) {
-                return Err(IrError::CyclicDependency);
+                return Err(IrError::CyclicDependency.into());
             }
             if let Some(buffer) = m.structured_buffer_type(ty)? {
                 let Some(element) = buffer.operands().next().ok_or(IrError::InvalidOperand)? else {

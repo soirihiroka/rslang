@@ -6384,3 +6384,202 @@ fn native_and_rust_match_ir_validation_and_address_rewriting() {
     validate(&module, false);
     assert_eq!(output, String::from_utf8(native.stdout).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_reachability_entry_point_references_and_recursion() {
+    use crate::{
+        diagnostic_sink::DiagnosticSink, ir::IrBuilder, ir_call_graph::*, ir_check_recursion::*,
+        ir_reachability::ReachabilityContext, type_text_util::compile_target as target,
+    };
+    use std::{env, process::Command};
+    let native = Command::new(env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-flow")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"flow.slang".to_vec()),
+        b"a\nb\nc\nd\ne\nf\ng\nh\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |line: u32| view.read().unwrap().range().loc_at(2 * line).unwrap();
+    let mut output = String::new();
+    let mut module = IrModule::new();
+    let root = module.root();
+    let mut b = IrBuilder::new(&mut module);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[]).unwrap();
+    let v = b.get_type(IrOp::VoidType, &[]).unwrap();
+    let one = b.get_int_value(i, 1).unwrap();
+    let [direct, outer, inner, linked] = std::array::from_fn(|_| b.create_struct_type().unwrap());
+    let name = |b: &mut IrBuilder<'_>, id, text: &[u8]| {
+        let hint = b.get_string_value(text).unwrap();
+        b.add_decoration(id, IrOp::NameHintDecoration, &[Some(hint)])
+            .unwrap();
+    };
+    name(&mut b, direct, b"Direct");
+    name(&mut b, outer, b"Outer");
+    name(&mut b, inner, b"Inner");
+    let array = b
+        .get_array_type_base(IrOp::ArrayType, outer, Some(one), None)
+        .unwrap();
+    let link = b.get_type(IrOp::PtrType, &[Some(linked)]).unwrap();
+    for (line, (owner, ty)) in [
+        (direct, direct),
+        (direct, direct),
+        (outer, inner),
+        (inner, array),
+        (linked, link),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = b.create_struct_key().unwrap();
+        let field = b.create_struct_field(Some(owner), key, ty).unwrap();
+        b.module_mut()
+            .set_source_loc(field, loc(line as u32))
+            .unwrap();
+    }
+    for ty in [direct, outer, inner, linked] {
+        write!(
+            output,
+            "{}",
+            u8::from(is_type_recursive(b.module(), ty).unwrap())
+        )
+        .unwrap();
+    }
+    assert_eq!(output, "1000");
+    output.push('\n');
+    let [entry, kernel, helper, other, unused] = std::array::from_fn(|_| b.create_func().unwrap());
+    name(&mut b, helper, b"helper");
+    name(&mut b, unused, b"unused");
+    let main = b.get_string_value(b"main").unwrap();
+    let flow = b.get_string_value(b"flow").unwrap();
+    b.add_decoration(
+        entry,
+        IrOp::EntryPointDecoration,
+        &[one, main, flow].map(Some),
+    )
+    .unwrap();
+    b.add_decoration(kernel, IrOp::CudaKernelDecoration, &[])
+        .unwrap();
+    let param = b.create_global_param(Some(i)).unwrap();
+    let unreferenced = b.create_global_param(Some(i)).unwrap();
+    let storage = b.create_global_var(i, None).unwrap();
+    let heap = b.emit_spirv_resource_descriptor_heap().unwrap();
+    let samplers = b.emit_spirv_sampler_descriptor_heap().unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(entry));
+    let [start, head, body, done, dead] = std::array::from_fn(|_| b.emit_block().unwrap());
+    b.set_insert_location(InsertLocation::AtEnd(start));
+    let first = b.emit_call(Some(v), helper, &[]).unwrap();
+    let assembly = b.emit_spirv_asm(Some(v)).unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(assembly));
+    let reference = b.emit_spirv_asm_operand_inst(samplers).unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(start));
+    b.emit_branch(head, &[]).unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(head));
+    b.emit_conditional_branch(one, body, done).unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(body));
+    let back = b.emit_branch(head, &[]).unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(done));
+    let last = b.emit_return().unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(dead));
+    b.emit_branch(dead, &[]).unwrap();
+    b.set_insert_location(InsertLocation::AtEnd(kernel));
+    let outside = b.emit_block().unwrap();
+    b.emit_call(Some(v), helper, &[]).unwrap();
+    b.emit_return().unwrap();
+    for (func, callee, line) in [(helper, helper, 6), (other, helper, 5), (unused, unused, 7)] {
+        b.set_insert_location(InsertLocation::AtEnd(func));
+        b.emit_block().unwrap();
+        if func == helper {
+            b.emit_call(Some(v), other, &[param, storage, heap].map(Some))
+                .unwrap();
+        }
+        let call = b.emit_call(Some(v), callee, &[]).unwrap();
+        b.module_mut().set_source_loc(call, loc(line)).unwrap();
+        b.emit_return().unwrap();
+    }
+    let reach = ReachabilityContext::new(&module, entry).unwrap();
+    let blocks = [
+        Some(start),
+        Some(head),
+        Some(body),
+        Some(done),
+        Some(dead),
+        Some(outside),
+        None,
+    ];
+    for from in blocks {
+        for to in blocks {
+            write!(output, "{}", u8::from(reach.is_block_reachable(from, to))).unwrap();
+        }
+        output.push('\n');
+    }
+    let insts = [first, assembly, reference, back, last];
+    for from in insts {
+        for to in insts {
+            write!(
+                output,
+                "{}",
+                u8::from(reach.is_inst_reachable(&module, from, to).unwrap())
+            )
+            .unwrap();
+        }
+        output.push('\n');
+    }
+    let mut graph = EntryPointReferenceGraph::default();
+    graph.entry(entry).or_default().insert(kernel);
+    build_entry_point_reference_graph(&mut graph, &module).unwrap();
+    build_entry_point_reference_graph(&mut graph, &module).unwrap();
+    for node in [
+        entry,
+        kernel,
+        helper,
+        other,
+        unused,
+        param,
+        unreferenced,
+        storage,
+        heap,
+        samplers,
+        assembly,
+        reference,
+    ] {
+        let callers = get_referencing_entry_points(&graph, node);
+        writeln!(
+            output,
+            "{}{}{}{}",
+            u8::from(callers.is_some()),
+            callers.map_or(0, |set| set.len()),
+            u8::from(callers.is_some_and(|s| s.contains(&entry))),
+            u8::from(callers.is_some_and(|s| s.contains(&kernel)))
+        )
+        .unwrap();
+    }
+    let mut report = |sink: &DiagnosticSink| {
+        writeln!(output, "errors\t{}", sink.error_count()).unwrap();
+        output.push_str(std::str::from_utf8(sink.output()).unwrap());
+    };
+    let mut types = DiagnosticSink::new(Some(sources.clone()), None);
+    check_for_recursive_types(&module, &mut types).unwrap();
+    assert_eq!(types.error_count(), 2);
+    report(&types);
+    for target in [target::SPIRV, target::CPP_SOURCE] {
+        let mut funcs = DiagnosticSink::new(Some(sources.clone()), None);
+        check_for_recursive_functions(&module, target, &mut funcs).unwrap();
+        assert_eq!(
+            funcs.error_count(),
+            if target == target::SPIRV { 3 } else { 0 }
+        );
+        report(&funcs);
+    }
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+}
