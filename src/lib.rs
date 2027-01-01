@@ -282,6 +282,9 @@ pub mod ir_eliminate_phis;
 #[path = "../source/slang/ir-passes/slang-ir-extract-value-from-type.rs"]
 pub mod ir_extract_value_from_type;
 
+#[path = "../source/slang/ir-passes/slang-ir-lower-bit-cast.rs"]
+pub mod ir_lower_bit_cast;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

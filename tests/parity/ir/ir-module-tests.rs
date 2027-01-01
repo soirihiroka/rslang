@@ -12728,3 +12728,201 @@ fn extraction_rollback_includes_layout_cache() -> Result<(), crate::ir_layout::L
     assert!(extract_value_at_offset(&mut b, layout, src, 1, 2)?.is_some());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_bit_cast_lowering() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        capability::{CapabilityName, CapabilitySet},
+        compiler_options::{CompilerOptionName, CompilerOptionSet, EMIT_SPIRV_VIA_GLSL},
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_layout::LayoutTarget,
+        ir_lower_bit_cast::lower_bit_cast,
+        type_system_shared::{AccessQualifier, AddressSpace},
+        type_text_util::compile_target as target,
+    };
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"bitcast.slang".to_vec()),
+        b"bit_cast\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = view.read().unwrap().range().loc_at(0).unwrap();
+    for (mode, format) in [
+        target::HLSL,
+        target::WGSL,
+        target::SPIRV,
+        target::SPIRV_ASM,
+        target::SPIRV,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+        let mut options = CompilerOptionSet::default();
+        let caps = match mode {
+            2 => CapabilitySet::from_capability(CapabilityName::lookup(b"spirv_1_4")),
+            3 => CapabilitySet::from_capability(CapabilityName::lookup(b"spirv_1_5")),
+            _ => CapabilitySet::make_empty(),
+        };
+        if mode == 4 {
+            options.set(CompilerOptionName::EmitSpirvMethod, EMIT_SPIRV_VIA_GLSL);
+        }
+        let layout = LayoutTarget::new(format, &options);
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let fp = b.get_type(IrOp::FloatType, &[])?;
+        let h = b.get_type(IrOp::HalfType, &[])?;
+        let byte = b.get_type(IrOp::UInt8Type, &[])?;
+        let wide = b.get_type(IrOp::UInt64Type, &[])?;
+        let small = b.get_type(IrOp::UInt16Type, &[])?;
+        let sampler = b.get_type(IrOp::SamplerStateType, &[])?;
+        let raw = b.get_type(IrOp::RawPointerType, &[])?;
+        let word = b.get_type(IrOp::IntPtrType, &[])?;
+        let flag = b.get_type(IrOp::BoolType, &[])?;
+        let bf = b.get_type(IrOp::BFloat16Type, &[])?;
+        let e4 = b.get_type(IrOp::FloatE4M3Type, &[])?;
+        let e5 = b.get_type(IrOp::FloatE5M2Type, &[])?;
+        let dbl = b.get_type(IrOp::DoubleType, &[])?;
+        let s8 = b.get_type(IrOp::Int8Type, &[])?;
+        let s16 = b.get_type(IrOp::Int16Type, &[])?;
+        let s64 = b.get_type(IrOp::Int64Type, &[])?;
+        let uw = b.get_type(IrOp::UIntPtrType, &[])?;
+        let half2 = b.get_vector_type(h, 2)?;
+        let half4 = b.get_vector_type(h, 4)?;
+        let uint2 = b.get_vector_type(u, 2)?;
+        let float2 = b.get_vector_type(fp, 2)?;
+        let quad = b.get_vector_type(byte, 4)?;
+        let small4 = b.get_vector_type(small, 4)?;
+        let vector = b.get_vector_type(fp, 6)?;
+        let bfpair = b.get_vector_type(bf, 2)?;
+        let mut structure = |fields: &[InstId]| -> Result<InstId, crate::ir::IrError> {
+            let s = b.create_struct_type()?;
+            for &ty in fields {
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(s), key, ty)?;
+            }
+            Ok(s)
+        };
+        let record = structure(&[half2, fp])?;
+        let fp8pair = structure(&[e4, e5, small])?;
+        let ints = structure(&[s8, s16])?;
+        let three = b.get_default_int_value(3)?;
+        let arr = b.get_array_type_base(IrOp::ArrayType, float2, Some(three), None)?;
+        let two = b.get_default_int_value(2)?;
+        let one = b.get_default_int_value(1)?;
+        let matrix = b.get_type(IrOp::MatrixType, &[fp, two, three, one].map(Some))?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(i)])?;
+        let floatptr = b.get_type(IrOp::PtrType, &[Some(fp)])?;
+        let untyped = b.get_type(IrOp::PtrType, &[None])?;
+        let atomic_null = b.get_type(IrOp::AtomicType, &[None])?;
+        let atomic_untyped = b.get_type(IrOp::PtrType, &[Some(atomic_null)])?;
+        let atomic = b.get_type(IrOp::AtomicType, &[Some(i)])?;
+        let atomicptr = b.get_type(IrOp::PtrType, &[Some(atomic)])?;
+        let default_layout = b.get_type(IrOp::DefaultBufferLayoutType, &[])?;
+        let storage = b.get_pointer_type(
+            IrOp::PtrType,
+            i,
+            AccessQualifier::ReadWrite,
+            AddressSpace::StorageBuffer,
+            Some(default_layout),
+        )?;
+        let structured = b.get_type(IrOp::HLSLStructuredBufferType, &[Some(i)])?;
+        let constant = b.get_type(IrOp::ConstantBufferType, &[Some(i)])?;
+        let sig = b.get_func_type(i, &[], None)?;
+        for (from, to) in [
+            (u, fp),
+            (u, wide),
+            (u, half2),
+            (half2, i),
+            (fp, half2),
+            (half4, uint2),
+            (float2, half4),
+            (half4, wide),
+            (wide, half4),
+            (uint2, float2),
+            (uint2, uint2),
+            (uint2, record),
+            (record, wide),
+            (record, float2),
+            (arr, matrix),
+            (matrix, arr),
+            (matrix, vector),
+            (vector, matrix),
+            (quad, u),
+            (u, quad),
+            (u, float2),
+            (float2, i),
+            (small4, ptr),
+            (ptr, small4),
+            (ptr, uint2),
+            (uint2, ptr),
+            (ptr, wide),
+            (wide, ptr),
+            (ptr, floatptr),
+            (untyped, floatptr),
+            (atomic_untyped, untyped),
+            (ptr, atomicptr),
+            (atomicptr, floatptr),
+            (ptr, storage),
+            (sampler, u),
+            (u, structured),
+            (constant, wide),
+            (uint2, raw),
+            (uint2, word),
+            (uint2, uw),
+            (quad, flag),
+            (quad, bfpair),
+            (quad, fp8pair),
+            (quad, ints),
+            (uint2, dbl),
+            (uint2, s64),
+            (uint2, sig),
+            (sig, uint2),
+        ] {
+            b.set_insert_location(InsertLocation::AtEnd(root));
+            let ty = b.get_func_type(to, &[from], None)?;
+            let f = b.create_func()?;
+            b.set_full_type(f, ty)?;
+            b.set_insert_location(InsertLocation::AtEnd(f));
+            b.emit_block()?;
+            let param = b.emit_param(Some(from))?;
+            let value = b.emit_bit_cast(to, param)?;
+            b.set_inst_source_loc(value, loc)?;
+            b.emit_return_value(Some(value))?;
+        }
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let generic = b.emit_generic()?;
+        b.set_insert_location(InsertLocation::AtEnd(generic));
+        b.emit_block()?;
+        let param = b.emit_param(Some(wide))?;
+        let cast = b.emit_bit_cast(half4, param)?;
+        b.emit_return_value(Some(cast))?;
+        lower_bit_cast(&mut m, layout, &options, &caps, &mut sink)?;
+        writeln!(output, "{}", sink.error_count()).unwrap();
+        output.extend_from_slice(sink.output());
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-bit-casts")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

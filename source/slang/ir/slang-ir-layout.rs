@@ -335,9 +335,11 @@ impl<'a, 'm> LayoutContext<'a, 'm> {
             let b = &mut *self.b;
             let int = b.get_type(IrOp::IntType, &[])?;
             let wide = b.get_type(IrOp::Int64Type, &[])?;
-            let key = b.get_int_value(int, rule as i64)?;
-            let size = b.get_int_value(wide, result.size)?;
+            // The pinned Linux build evaluates addDecoration arguments right to
+            // left. Creation order is visible in the module's hoisted constants.
             let alignment = b.get_int_value(int, i64::from(result.alignment))?;
+            let size = b.get_int_value(wide, result.size)?;
+            let key = b.get_int_value(int, rule as i64)?;
             b.add_decoration(
                 ty,
                 IrOp::SizeAndAlignmentDecoration,
@@ -430,8 +432,8 @@ impl<'a, 'm> LayoutContext<'a, 'm> {
                 && self.b.module().reaches_ancestor(ty, self.b.module().root())
             {
                 let b = &mut *self.b;
-                let name = b.get_default_int_value(self.rules.rule_name as i64)?;
                 let offset = b.get_default_int_value(layout.size)?;
+                let name = b.get_default_int_value(self.rules.rule_name as i64)?;
                 b.add_decoration(field, IrOp::OffsetDecoration, &[Some(name), Some(offset)])?;
             }
             if !final_array {

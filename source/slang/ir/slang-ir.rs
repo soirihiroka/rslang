@@ -4873,14 +4873,14 @@ impl IrBuilder<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct VectorShape {
+pub(crate) struct VectorShape {
     ty: InstId,
-    element: InstId,
-    count: Option<InstId>,
+    pub(crate) element: InstId,
+    pub(crate) count: Option<InstId>,
 }
 
 impl IrModule {
-    fn vector_shape(&self, ty: Option<InstId>) -> Result<Option<VectorShape>, IrError> {
+    pub(crate) fn vector_shape(&self, ty: Option<InstId>) -> Result<Option<VectorShape>, IrError> {
         let Some(ty) =
             self.match_id_through_attributed_type(ty, |op| op.main_op() == IrOp::VectorType)?
         else {

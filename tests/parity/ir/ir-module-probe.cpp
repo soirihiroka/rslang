@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-lower-bit-cast.h"
 #include "slang/ir-passes/slang-ir-extract-value-from-type.h"
 #include "slang/ir-passes/slang-ir-ssa-register-allocate.h"
 #include "slang/ir-passes/slang-ir-eliminate-phis.h"
@@ -7772,6 +7773,162 @@ static int exerciseValueExtraction()
     return 0;
 }
 
+static int exerciseBitCasts()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("bitcast.slang"),
+        String("bit_cast\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    auto linkage = session->getBuiltinLinkage();
+    auto program = CompositeComponentType::create(linkage, {});
+    int mode = 0;
+    for (auto format :
+         {CodeGenTarget::HLSL,
+          CodeGenTarget::WGSL,
+          CodeGenTarget::SPIRV,
+          CodeGenTarget::SPIRVAssembly,
+          CodeGenTarget::SPIRV})
+    {
+        DiagnosticSink sink(&sources, nullptr);
+        TargetRequest req(linkage, format);
+        if (mode == 2)
+            req.getOptionSet().setProfile(Profile::SPIRV_LIB_1_4);
+        if (mode == 3)
+            req.getOptionSet().setProfile(Profile::SPIRV_LIB_1_5);
+        if (mode == 4)
+            req.getOptionSet().set(CompilerOptionName::EmitSpirvMethod, SLANG_EMIT_SPIRV_VIA_GLSL);
+        TargetProgram target(program, &req);
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getType(kIROp_IntType);
+        auto u = b.getType(kIROp_UIntType);
+        auto fp = b.getType(kIROp_FloatType);
+        auto h = b.getType(kIROp_HalfType);
+        auto byte = b.getType(kIROp_UInt8Type);
+        auto wide = b.getType(kIROp_UInt64Type);
+        auto small = b.getType(kIROp_UInt16Type);
+        auto sampler = b.getType(kIROp_SamplerStateType);
+        auto raw = b.getType(kIROp_RawPointerType);
+        auto word = b.getType(kIROp_IntPtrType);
+        auto flag = b.getType(kIROp_BoolType);
+        auto bf = b.getType(kIROp_BFloat16Type);
+        auto e4 = b.getType(kIROp_FloatE4M3Type);
+        auto e5 = b.getType(kIROp_FloatE5M2Type);
+        auto dbl = b.getType(kIROp_DoubleType);
+        auto s8 = b.getType(kIROp_Int8Type);
+        auto s16 = b.getType(kIROp_Int16Type);
+        auto s64 = b.getType(kIROp_Int64Type);
+        auto uw = b.getType(kIROp_UIntPtrType);
+        auto half2 = b.getVectorType(h, 2);
+        auto half4 = b.getVectorType(h, 4);
+        auto uint2 = b.getVectorType(u, 2);
+        auto float2 = b.getVectorType(fp, 2);
+        auto quad = b.getVectorType(byte, 4);
+        auto small4 = b.getVectorType(small, 4);
+        auto vector = b.getVectorType(fp, 6);
+        auto bfpair = b.getVectorType(bf, 2);
+        auto record = b.createStructType();
+        b.createStructField(record, b.createStructKey(), half2);
+        b.createStructField(record, b.createStructKey(), fp);
+        auto fp8pair = b.createStructType();
+        b.createStructField(fp8pair, b.createStructKey(), e4);
+        b.createStructField(fp8pair, b.createStructKey(), e5);
+        b.createStructField(fp8pair, b.createStructKey(), small);
+        auto ints = b.createStructType();
+        b.createStructField(ints, b.createStructKey(), s8);
+        b.createStructField(ints, b.createStructKey(), s16);
+        auto arr = b.getArrayTypeBase(kIROp_ArrayType, float2, b.getIntValue(3));
+        IRInst* dims[] = {fp, b.getIntValue(2), b.getIntValue(3), b.getIntValue(1)};
+        auto matrix = b.getType(kIROp_MatrixType, 4, dims);
+        auto ptr = b.getType(kIROp_PtrType, i);
+        auto floatptr = b.getType(kIROp_PtrType, fp);
+        auto untyped = b.getType(kIROp_PtrType, (IRInst*)nullptr);
+        auto atomicNull = b.getType(kIROp_AtomicType, (IRInst*)nullptr);
+        auto atomicUntyped = b.getType(kIROp_PtrType, atomicNull);
+        auto atomicptr = b.getType(kIROp_PtrType, b.getType(kIROp_AtomicType, i));
+        auto storage = b.getPtrType(i, AddressSpace::StorageBuffer);
+        auto structured = b.getType(kIROp_HLSLStructuredBufferType, i);
+        auto constant = b.getType(kIROp_ConstantBufferType, i);
+        auto sig = b.getFuncType(0, nullptr, i);
+        auto run = [&](IRType* from, IRType* to)
+        {
+            b.setInsertInto(m->getModuleInst());
+            auto funcTy = b.getFuncType(1, &from, to);
+            auto f = b.createFunc();
+            f->setFullType(funcTy);
+            b.setInsertInto(f);
+            b.emitBlock();
+            auto value = b.emitBitCast(to, b.emitParam(from));
+            value->sourceLoc = view->getRange().begin;
+            b.emitReturn(value);
+        };
+        run(u, fp);
+        run(u, wide);
+        run(u, half2);
+        run(half2, i);
+        run(fp, half2);
+        run(half4, uint2);
+        run(float2, half4);
+        run(half4, wide);
+        run(wide, half4);
+        run(uint2, float2);
+        run(uint2, uint2);
+        run(uint2, record);
+        run(record, wide);
+        run(record, float2);
+        run(arr, matrix);
+        run(matrix, arr);
+        run(matrix, vector);
+        run(vector, matrix);
+        run(quad, u);
+        run(u, quad);
+        run(u, float2);
+        run(float2, i);
+        run(small4, ptr);
+        run(ptr, small4);
+        run(ptr, uint2);
+        run(uint2, ptr);
+        run(ptr, wide);
+        run(wide, ptr);
+        run(ptr, floatptr);
+        run(untyped, floatptr);
+        run(atomicUntyped, untyped);
+        run(ptr, atomicptr);
+        run(atomicptr, floatptr);
+        run(ptr, storage);
+        run(sampler, u);
+        run(u, structured);
+        run(constant, wide);
+        run(uint2, raw);
+        run(uint2, word);
+        run(uint2, uw);
+        run(quad, flag);
+        run(quad, bfpair);
+        run(quad, fp8pair);
+        run(quad, ints);
+        run(uint2, dbl);
+        run(uint2, s64);
+        run(uint2, sig);
+        run(sig, uint2);
+        b.setInsertInto(m->getModuleInst());
+        auto generic = b.emitGeneric();
+        b.setInsertInto(generic);
+        b.emitBlock();
+        b.emitReturn(b.emitBitCast(half4, b.emitParam(wide)));
+        lowerBitCast(m, &target, &sink);
+        std::cout << sink.getErrorCount() << '\n';
+        std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+        showFunction(m->getModuleInst(), sources);
+        ++mode;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -7834,6 +7991,8 @@ int main(int argc, char** argv)
         return exercisePhiAllocation();
     if (argc == 2 && std::strcmp(argv[1], "ir-value-extraction") == 0)
         return exerciseValueExtraction();
+    if (argc == 2 && std::strcmp(argv[1], "ir-bit-casts") == 0)
+        return exerciseBitCasts();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
