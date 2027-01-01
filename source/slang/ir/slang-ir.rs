@@ -6904,7 +6904,7 @@ impl IrBuilder<'_> {
 
     pub fn emit_if_else(
         &mut self,
-        condition: InstId,
+        condition: impl Into<Option<InstId>>,
         yes: InstId,
         no: InstId,
         after: InstId,
@@ -6912,7 +6912,7 @@ impl IrBuilder<'_> {
         self.emit_inst(
             IrOp::IfElse,
             None,
-            &[Some(condition), Some(yes), Some(no), Some(after)],
+            &[condition.into(), Some(yes), Some(no), Some(after)],
         )
     }
 
@@ -6920,7 +6920,7 @@ impl IrBuilder<'_> {
     /// is true, merge, false, matching the builder's allocation and append order.
     pub fn emit_if_else_with_blocks(
         &mut self,
-        condition: InstId,
+        condition: impl Into<Option<InstId>>,
     ) -> Result<(InstId, InstId, InstId, InstId), IrError> {
         self.transact(|builder| {
             let yes = builder.create_block()?;

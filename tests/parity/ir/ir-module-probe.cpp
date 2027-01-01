@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-legalize-composite-select.h"
 #include "slang/ir-passes/slang-ir-lower-dynamic-resource-heap.h"
 #include "slang/layout-and-binding/slang-type-layout.h"
 #include "slang/slang-linkable-impls.h"
@@ -5655,6 +5656,71 @@ static int exerciseResourceHeap()
     return 0;
 }
 
+// The pinned module walker never sets its insertion point for a matching select.
+// Exercise its implementation helper with the enclosing block selected.
+namespace Slang
+{
+void legalizeCompositeSelect(IRBuilder&, IRSelect*);
+}
+static int exerciseCompositeSelect()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 5; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto boolean = b.getBoolType();
+        auto n = b.getIntValue(2);
+        auto layout = b.getIntValue(b.getUIntType(), 0);
+        IRInst* shape[] = {i, n, n, layout};
+        IRType* ty = i;
+        if (mode == 1)
+            ty = b.getType(kIROp_VectorType, 2, shape);
+        if (mode == 2)
+            ty = b.getType(kIROp_MatrixType, 4, shape);
+        if (mode == 3)
+            ty = b.getType(kIROp_ArrayType, 2, shape);
+        if (mode == 4)
+        {
+            auto record = b.createStructType();
+            b.createStructField(record, b.createStructKey(), i);
+            ty = record;
+        }
+        IRType* params[] = {boolean, ty, ty};
+        auto f = b.createFunc();
+        f->setFullType(b.getFuncType(3, params, ty));
+        b.setInsertInto(f);
+        b.emitBlock();
+        IRInst* args[] = {b.emitParam(boolean), b.emitParam(ty), b.emitParam(ty)};
+        auto first = cast<IRSelect>(b.emitIntrinsicInst(ty, kIROp_Select, 3, args));
+        args[2] = first;
+        auto second = cast<IRSelect>(b.emitIntrinsicInst(ty, kIROp_Select, 3, args));
+        auto other = b.createBlock();
+        b.emitBranch(other);
+        b.insertBlock(other);
+        args[2] = second;
+        if (mode == 4)
+            args[0] = nullptr;
+        auto third = cast<IRSelect>(b.emitIntrinsicInst(ty, kIROp_Select, 3, args));
+        b.emitReturn(third);
+        if (mode < 3)
+            legalizeNonVectorCompositeSelect(m);
+        else
+            for (auto select : {first, third, second})
+            {
+                b.setInsertBefore(select);
+                legalizeCompositeSelect(b, select);
+            }
+        showFunction(f, sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5677,6 +5743,8 @@ int main(int argc, char** argv)
         return exerciseConditionalAndErrors();
     if (argc == 2 && std::strcmp(argv[1], "ir-resource-heap") == 0)
         return exerciseResourceHeap();
+    if (argc == 2 && std::strcmp(argv[1], "ir-composite-select") == 0)
+        return exerciseCompositeSelect();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

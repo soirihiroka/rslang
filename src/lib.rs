@@ -201,6 +201,9 @@ pub mod ir_lower_error_handling;
 #[path = "../source/slang/ir-passes/slang-ir-lower-dynamic-resource-heap.rs"]
 pub mod ir_lower_dynamic_resource_heap;
 
+#[path = "../source/slang/ir-passes/slang-ir-legalize-composite-select.rs"]
+pub mod ir_legalize_composite_select;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

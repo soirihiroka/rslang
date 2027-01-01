@@ -9785,3 +9785,77 @@ fn native_and_rust_match_dynamic_resource_heaps() -> Result<(), crate::ir::IrDia
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_composite_selects() -> Result<(), crate::ir::IrError> {
+    use crate::{
+        ir::IrBuilder, ir_legalize_composite_select::legalize_non_vector_composite_select,
+    };
+    let sources = SourceManager::default();
+    let mut output = Vec::new();
+    for mode in 0..5 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let boolean = b.get_type(IrOp::BoolType, &[])?;
+        let n = b.get_default_int_value(2)?;
+        let u = b.get_type(IrOp::UIntType, &[])?;
+        let layout = b.get_int_value(u, 0)?;
+        let shape = [i, n, n, layout].map(Some);
+        let ty = match mode {
+            0 => i,
+            1 => b.get_type(IrOp::VectorType, &shape[..2])?,
+            2 => b.get_type(IrOp::MatrixType, &shape)?,
+            3 => b.get_type(IrOp::ArrayType, &shape[..2])?,
+            _ => {
+                let record = b.create_struct_type()?;
+                let key = b.create_struct_key()?;
+                b.create_struct_field(Some(record), key, i)?;
+                record
+            }
+        };
+        let f = b.create_func()?;
+        let sig = b.get_func_type(ty, &[boolean, ty, ty], None)?;
+        b.set_full_type(f, sig)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let mut args = [
+            b.emit_param(Some(boolean))?,
+            b.emit_param(Some(ty))?,
+            b.emit_param(Some(ty))?,
+        ]
+        .map(Some);
+        let first = b.emit_inst(IrOp::Select, Some(ty), &args)?;
+        args[2] = Some(first);
+        let second = b.emit_inst(IrOp::Select, Some(ty), &args)?;
+        let other = b.create_block()?;
+        b.emit_branch(other, &[])?;
+        b.insert_block(other)?;
+        args[2] = Some(second);
+        if mode == 4 {
+            args[0] = None;
+        }
+        let third = b.emit_inst(IrOp::Select, Some(ty), &args)?;
+        b.emit_return_value(Some(third))?;
+        legalize_non_vector_composite_select(&mut m)?;
+        show_function(&m, f, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-composite-select")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}
