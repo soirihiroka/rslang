@@ -8,7 +8,7 @@ use crate::{
     blob::{SlangBlob, TERMINATED_CHARS_UUID},
     castable::{ComPtr, SlangCastable, SlangInterface},
     memory_arena::MemoryArena,
-    string_slice_pool::StringSlice,
+    slang_string::SlangString,
 };
 use std::{
     cell::{Ref, RefCell},
@@ -65,7 +65,7 @@ impl SliceUtil {
         slices.iter().map(|s| s.bytes().to_vec()).collect()
     }
 
-    pub fn as_terminated_char_slice(value: &StringSlice) -> TerminatedCharSlice<'_> {
+    pub fn as_terminated_char_slice(value: &SlangString) -> TerminatedCharSlice<'_> {
         if value.bytes().is_empty() {
             TerminatedCharSlice::default()
         } else {
@@ -73,7 +73,7 @@ impl SliceUtil {
         }
     }
 
-    pub fn as_char_slice(value: &StringSlice) -> &[u8] {
+    pub fn as_char_slice(value: &SlangString) -> &[u8] {
         value.bytes()
     }
 

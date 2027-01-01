@@ -4,13 +4,11 @@
 // Ported from source/core/slang-hex-dump-util.{h,cpp}
 // at 3024065830519bee5e45a13599ee5a6051edd90b.
 
-use std::{ffi::CString, ptr};
-
 use crate::{
     char_util::{hex_char, hex_digit_value},
     file_system::stable_hash_code_64,
     include_system::{FAIL, OK, SlangResult},
-    source_loc::c_string_prefix,
+    slang_string::{SlangString, string_to_int, string_to_uint},
     string_util::{lines, split},
     writer::WriterHelper,
 };
@@ -191,14 +189,8 @@ pub fn parse_with_markers(text: &[u8], out: &mut Vec<u8>) -> SlangResult {
 
     // stringToInt and stringToUInt accept a lowercase 0x prefix, allow
     // trailing text, and narrow to 32 bits before the size_t conversion.
-    let number = |bytes: &[u8]| {
-        let radix = if bytes.starts_with(b"0x") { 16 } else { 10 };
-        (CString::new(c_string_prefix(bytes)).unwrap(), radix)
-    };
-    let (size, radix) = number(size);
-    let size = unsafe { libc::strtoll(size.as_ptr(), ptr::null_mut(), radix) } as i32 as usize;
-    let (expected, radix) = number(expected);
-    let expected = unsafe { libc::strtoull(expected.as_ptr(), ptr::null_mut(), radix) } as u32;
+    let size = string_to_int(&SlangString::new(size), 10) as usize;
+    let expected = string_to_uint(&SlangString::new(expected), 10);
 
     let first = start.as_ptr_range().end.addr() - text.as_ptr().addr();
     let last = end.as_ptr().addr() - text.as_ptr().addr();

@@ -4,7 +4,11 @@
 
 use std::{cmp::Ordering, fmt};
 
-use crate::{source_loc::c_string_prefix, string_util::parse_double};
+use crate::{
+    slang_string::{SlangString, string_to_int, string_to_uint},
+    source_loc::c_string_prefix,
+    string_util::parse_double,
+};
 
 /// Token kinds for the small auxiliary reader used by SPIR-V assembly snippets.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -517,8 +521,7 @@ impl TokenReader {
         if token.kind != TokenType::IntLiteral {
             return Err(int_expected());
         }
-        let (bytes, base) = terminated_literal(&token.content);
-        Ok(unsafe { libc::strtoull(bytes.as_ptr().cast(), std::ptr::null_mut(), base) as u32 })
+        Ok(string_to_uint(&SlangString::new(&token.content), 10))
     }
 
     pub fn read_double(&mut self) -> Result<f64, TextFormatError> {
@@ -655,13 +658,6 @@ impl TokenReader {
     }
 }
 
-fn terminated_literal(content: &[u8]) -> (Vec<u8>, i32) {
-    let base = if content.starts_with(b"0x") { 16 } else { 10 };
-    let mut bytes = content.to_vec();
-    bytes.push(0);
-    (bytes, base)
-}
-
 fn int_expected() -> TextFormatError {
     TextFormatError(b"Text parsing error: int expected.".to_vec())
 }
@@ -672,7 +668,5 @@ pub fn split(text: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
 }
 
 pub(crate) fn parse_int_literal(content: &[u8]) -> i32 {
-    let (bytes, base) = terminated_literal(content);
-    // The token bytes have a trailing C terminator and live through the conversion.
-    unsafe { libc::strtoll(bytes.as_ptr().cast(), std::ptr::null_mut(), base) as i32 }
+    string_to_int(&SlangString::new(content), 10)
 }

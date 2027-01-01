@@ -399,6 +399,9 @@ pub mod stream;
 #[path = "../source/core/slang-string-escape-util.rs"]
 pub mod string_escape_util;
 
+#[path = "../source/core/slang-string.rs"]
+pub mod slang_string;
+
 #[path = "../source/core/slang-string-slice-index-map.rs"]
 pub mod string_slice_index_map;
 

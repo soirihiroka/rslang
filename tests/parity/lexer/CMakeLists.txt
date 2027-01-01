@@ -20,6 +20,7 @@ add_executable(
     riff.cpp
     string-escape.cpp
     string-util.cpp
+    strings.cpp
     type-text.cpp
     ${slang_SOURCE_DIR}/source/slang/slang-base-type-info.cpp
     ${slang_SOURCE_DIR}/tools/unit-test/slang-unit-test.cpp
