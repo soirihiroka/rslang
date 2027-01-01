@@ -255,6 +255,12 @@ pub mod json_native;
 #[path = "../source/compiler-core/slang-json-parser.rs"]
 pub mod json_parser;
 
+#[path = "../source/compiler-core/slang-json-rpc.rs"]
+pub mod json_rpc;
+
+#[path = "../source/compiler-core/slang-test-server-protocol.rs"]
+pub mod test_server_protocol;
+
 #[path = "../source/compiler-core/slang-json-source-map-util.rs"]
 pub mod json_source_map_util;
 

@@ -622,3 +622,26 @@ impl NativeJson for UnsupportedNativeKind {
 
     fn initialize_reflected(&mut self) {}
 }
+
+/// Declare the wire field order, names, defaults and native projections together.
+macro_rules! json_record {
+    ($record:ty, $name:literal $(, $policy:ident)? {
+        $($field:ident => $key:literal $(, $default:ident)?;)*
+    }) => {
+        impl $crate::json_native::JsonRecord for $record {
+            fn json_schema() -> $crate::json_native::RecordSchema<Self> {
+                $crate::json_native::RecordSchema::<Self>::new($name)
+                    $(.$policy())?
+                    $(.field(
+                        $key,
+                        $crate::json_native::json_record!(@default $($default)?),
+                        |s| &s.$field,
+                        |s| &mut s.$field,
+                    ))*
+            }
+        }
+    };
+    (@default) => { None };
+    (@default $default:ident) => { Some($crate::json_native::FieldDefault::$default) };
+}
+pub(crate) use json_record;

@@ -28,7 +28,7 @@ void describe(const RttiInfo* ty, bool layout = true)
 {
     StringBuilder name;
     RttiInfo::append(ty, name);
-    std::cout << name << ' ' << int(ty->m_kind) << ' ';
+    std::cout.write(name.getBuffer(), name.getLength()) << ' ' << int(ty->m_kind) << ' ';
     if (layout)
         std::cout << int(ty->m_alignment) << ' ' << ty->m_size << ' ';
     std::cout << ty->isIntegral() << ty->isFloat() << ty->isBuiltIn() << ty->isNamed() << ' '
