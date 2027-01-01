@@ -168,6 +168,9 @@ pub mod ir_lower_copy_logical;
 #[path = "../source/slang/ir-passes/slang-ir-lower-enum-type.rs"]
 pub mod ir_lower_enum_type;
 
+#[path = "../source/slang/ir-passes/slang-ir-early-raytracing-intrinsic-simplification.rs"]
+pub mod ir_early_raytracing_intrinsic_simplification;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

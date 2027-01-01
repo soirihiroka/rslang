@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-early-raytracing-intrinsic-simplification.h"
 #include "slang/ir-passes/slang-ir-lower-copy-logical.h"
 #include "slang/ir-passes/slang-ir-lower-enum-type.h"
 #include "slang/ir-passes/slang-ir-remove-unused-generic-param.h"
@@ -5062,6 +5063,88 @@ static int exerciseEnumAndLogicalCopies()
     return 0;
 }
 
+static int exerciseRayLocations()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    auto module = IRModule::create(session);
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    auto file = sources.createSourceFileWithString(
+        PathInfo::makeFromString("ray.slang"),
+        String("unknown\ndynamic\n"));
+    auto view = sources.createSourceView(file, nullptr, SourceLoc());
+    DiagnosticSink sink(&sources, nullptr);
+    for (int op = 0; op <= kIROpCount; ++op)
+        if (isRayTracingLocationOperand(IROp(op)))
+            std::cout << op << ' ';
+    std::cout << '\n';
+    IRBuilder b(module);
+    b.setInsertInto(module->getModuleInst());
+    auto i = b.getIntType();
+    auto v = b.getVoidType();
+    auto zero = b.getIntValue(0);
+    auto one = b.getIntValue(1);
+    auto missing = b.getIntValue(7);
+    missing->sourceLoc = view->getRange().begin;
+    auto global = [&](IROp role, IRInst* index)
+    {
+        auto object = b.createGlobalParam(i);
+        b.addDecoration(object, role, index);
+        return object;
+    };
+    // tests/glsl-intrinsic/raytracing/ray-location-multiple-operands.slang
+    global(kIROp_VulkanRayPayloadDecoration, zero);
+    auto p0 = global(kIROp_VulkanRayPayloadDecoration, zero);
+    auto p1 = b.createGlobalVar(i);
+    b.addDecoration(p1, kIROp_VulkanRayPayloadInDecoration, one);
+    auto attribute = global(kIROp_VulkanHitObjectAttributesDecoration, zero);
+    global(kIROp_VulkanHitAttributesDecoration, missing);
+    auto wide = b.getIntValue(b.getUInt64Type(), 0x100000001ll);
+    auto c0 = global(kIROp_VulkanCallablePayloadDecoration, zero);
+    auto c1 = global(kIROp_VulkanCallablePayloadInDecoration, one);
+    global(kIROp_VulkanCallablePayloadDecoration, b.getIntValue(-1));
+    auto f = b.createFunc();
+    IRType* params[] = {i};
+    f->setFullType(b.getFuncType(1, params, v));
+    b.setInsertInto(f);
+    auto block = b.emitBlock();
+    auto dynamic = b.emitParam(i);
+    dynamic->sourceLoc = SourceLoc::fromRaw(view->getRange().begin.getRaw() + 8);
+    auto assembly = b.emitSPIRVAsm(v);
+    b.setInsertInto(assembly);
+    auto opcode = b.emitSPIRVAsmOperandLiteral(zero);
+    List<IRInst*> args;
+    args.add(b.emitSPIRVAsmOperandRayPayloadFromLocation(zero));
+    args.add(b.emitSPIRVAsmOperandRayPayloadFromLocation(one));
+    args.add(b.emitSPIRVAsmOperandRayAttributeFromLocation(zero));
+    args.add(b.emitSPIRVAsmOperandRayCallableFromLocation(zero));
+    args.add(b.emitSPIRVAsmOperandRayCallableFromLocation(wide));
+    args.add(b.emitSPIRVAsmOperandRayAttributeFromLocation(missing));
+    args.add(b.emitSPIRVAsmOperandRayCallableFromLocation(dynamic));
+    args.add(args[0]);
+    auto inst = b.emitSPIRVAsmInst(opcode, args);
+    b.setInsertInto(block);
+    b.emitReturn();
+    replaceLocationIntrinsicsWithRaytracingObject(module, &sink);
+    replaceLocationIntrinsicsWithRaytracingObject(module, &sink);
+    IRInst* expected[] = {p0, p1, attribute, c0, c1, zero, zero, p0};
+    for (auto child : assembly->getChildren())
+        if (isRayTracingLocationOperand(child->getOp()))
+            return 1;
+    for (int n = 0; n < 8; ++n)
+    {
+        auto value = inst->getOperand(n + 1);
+        std::cout << (value->getOp() == kIROp_SPIRVAsmOperandInst)
+                  << (value->getOperand(0) == expected[n])
+                  << (value->getFullType() == expected[n]->getFullType());
+    }
+    std::cout << (inst->getOperand(1) == inst->getOperand(8)) << ' ' << sink.getErrorCount()
+              << '\n';
+    std::cout.write(sink.outputBuffer.getBuffer(), sink.outputBuffer.getLength());
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -5072,6 +5155,8 @@ int main(int argc, char** argv)
         return exerciseParameterRewrites();
     if (argc == 2 && std::strcmp(argv[1], "ir-enum-copy") == 0)
         return exerciseEnumAndLogicalCopies();
+    if (argc == 2 && std::strcmp(argv[1], "ir-ray-locations") == 0)
+        return exerciseRayLocations();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)

@@ -8886,3 +8886,122 @@ fn native_and_rust_match_enum_and_logical_copy_lowering() -> Result<(), crate::i
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_ray_location_operands() -> Result<(), crate::ir::IrDiagnosticError> {
+    use crate::{
+        diagnostic_sink::DiagnosticSink,
+        ir::IrBuilder,
+        ir_early_raytracing_intrinsic_simplification::{
+            is_ray_tracing_location_operand, replace_location_intrinsics_with_raytracing_object,
+        },
+    };
+    let mut output = String::new();
+    for op in 0..=IrOp::COUNT as i32 {
+        if is_ray_tracing_location_operand(IrOp::from_raw(op)) {
+            write!(output, "{op} ").unwrap();
+        }
+    }
+    output.push('\n');
+    let sources = SourceManager::default();
+    let file = sources.create_source_file_with_string(
+        PathInfo::from_string(b"ray.slang".to_vec()),
+        b"unknown\ndynamic\n",
+    );
+    let view = sources.create_source_view(file, None, SourceLoc::default());
+    let loc = |offset| view.read().unwrap().range().loc_at(offset).unwrap();
+    let mut sink = DiagnosticSink::new(Some(sources.clone()), None);
+    let mut m = IrModule::new();
+    let root = m.root();
+    let mut b = IrBuilder::new(&mut m);
+    b.set_insert_location(InsertLocation::AtEnd(root));
+    let i = b.get_type(IrOp::IntType, &[])?;
+    let v = b.get_type(IrOp::VoidType, &[])?;
+    let zero = b.get_default_int_value(0)?;
+    let one = b.get_default_int_value(1)?;
+    let missing = b.get_default_int_value(7)?;
+    b.module_mut().set_source_loc(missing, loc(0))?;
+    let global = |b: &mut IrBuilder<'_>, role, index| -> Result<InstId, crate::ir::IrError> {
+        let object = b.create_global_param(Some(i))?;
+        b.add_decoration(object, role, &[Some(index)])?;
+        Ok(object)
+    };
+    global(&mut b, IrOp::VulkanRayPayloadDecoration, zero)?;
+    let p0 = global(&mut b, IrOp::VulkanRayPayloadDecoration, zero)?;
+    let p1 = b.create_global_var(i, None)?;
+    b.add_decoration(p1, IrOp::VulkanRayPayloadInDecoration, &[Some(one)])?;
+    let attribute = global(&mut b, IrOp::VulkanHitObjectAttributesDecoration, zero)?;
+    global(&mut b, IrOp::VulkanHitAttributesDecoration, missing)?;
+    let u64_ty = b.get_type(IrOp::UInt64Type, &[])?;
+    let wide = b.get_int_value(u64_ty, 0x1_0000_0001)?;
+    let c0 = global(&mut b, IrOp::VulkanCallablePayloadDecoration, zero)?;
+    let c1 = global(&mut b, IrOp::VulkanCallablePayloadInDecoration, one)?;
+    let negative = b.get_default_int_value(-1)?;
+    global(&mut b, IrOp::VulkanCallablePayloadDecoration, negative)?;
+    let f = b.create_func()?;
+    let signature = b.get_func_type(v, &[i], None)?;
+    b.set_full_type(f, signature)?;
+    b.set_insert_location(InsertLocation::AtEnd(f));
+    let block = b.emit_block()?;
+    let dynamic = b.emit_param(Some(i))?;
+    b.module_mut().set_source_loc(dynamic, loc(8))?;
+    let assembly = b.emit_spirv_asm(Some(v))?;
+    b.set_insert_location(InsertLocation::AtEnd(assembly));
+    let opcode = b.emit_spirv_asm_operand_literal(zero)?;
+    let first = b.emit_spirv_asm_operand_ray_payload_from_location(zero)?;
+    let args = [
+        first,
+        b.emit_spirv_asm_operand_ray_payload_from_location(one)?,
+        b.emit_spirv_asm_operand_ray_attribute_from_location(zero)?,
+        b.emit_spirv_asm_operand_ray_callable_from_location(zero)?,
+        b.emit_spirv_asm_operand_ray_callable_from_location(wide)?,
+        b.emit_spirv_asm_operand_ray_attribute_from_location(missing)?,
+        b.emit_spirv_asm_operand_ray_callable_from_location(dynamic)?,
+        first,
+    ]
+    .map(Some);
+    let inst = b.emit_spirv_asm_inst(opcode, &args)?;
+    b.set_insert_location(InsertLocation::AtEnd(block));
+    b.emit_return()?;
+    replace_location_intrinsics_with_raytracing_object(&mut m, &mut sink)?;
+    replace_location_intrinsics_with_raytracing_object(&mut m, &mut sink)?;
+    for child in m.children(assembly)? {
+        assert!(!is_ray_tracing_location_operand(m.require(child)?.op()));
+    }
+    let inst = m.require(inst)?;
+    for (index, expected) in [p0, p1, attribute, c0, c1, zero, zero, p0]
+        .into_iter()
+        .enumerate()
+    {
+        let value = m.require(inst.required_operand(index + 1)?)?;
+        write!(
+            output,
+            "{}{}{}",
+            u8::from(value.op() == IrOp::SPIRVAsmOperandInst),
+            u8::from(value.operand(0) == Some(expected)),
+            u8::from(value.full_type() == m.require(expected)?.full_type())
+        )
+        .unwrap();
+    }
+    writeln!(
+        output,
+        "{} {}",
+        u8::from(inst.operand(1) == inst.operand(8)),
+        sink.error_count()
+    )
+    .unwrap();
+    output.push_str(std::str::from_utf8(sink.output()).unwrap());
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-ray-locations")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(output, String::from_utf8(native.stdout).unwrap());
+    Ok(())
+}
