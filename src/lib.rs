@@ -264,6 +264,9 @@ pub mod ir_entry_point_decorations;
 #[path = "../source/slang/ir-passes/slang-ir-lower-optional-type.rs"]
 pub mod ir_lower_optional_type;
 
+#[path = "../source/slang/ir-passes/slang-ir-cleanup-void.rs"]
+pub mod ir_cleanup_void;
+
 #[path = "../source/slang/ir-passes/slang-ir-strip-debug-info.rs"]
 pub mod ir_strip_debug_info;
 

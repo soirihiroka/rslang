@@ -12005,3 +12005,107 @@ fn native_and_rust_match_optional_type_lowering() -> Result<(), crate::ir::IrErr
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned native IR module probe"]
+fn native_and_rust_match_void_cleanup() -> Result<(), crate::ir::IrError> {
+    use crate::{ir::IrBuilder, ir_cleanup_void::clean_up_void_type};
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let sources = SourceManager::default();
+    for mode in 0..2 {
+        let mut m = IrModule::new();
+        let root = m.root();
+        let mut b = IrBuilder::new(&mut m);
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let i = b.get_type(IrOp::IntType, &[])?;
+        let v = b.get_type(IrOp::VoidType, &[])?;
+        let one = b.get_default_int_value(1)?;
+        let zero = b.get_default_int_value(0)?;
+        let two = b.get_default_int_value(2)?;
+        let s = b.create_struct_type()?;
+        let first = b.create_struct_key()?;
+        let skip = b.create_struct_key()?;
+        b.create_struct_field(Some(s), first, i)?;
+        b.create_struct_field(Some(s), skip, v)?;
+        let attr = if mode == 0 {
+            None
+        } else {
+            Some(b.get_attr(IrOp::NoDiffAttr, &[])?)
+        };
+        let sig = b.get_func_type(v, &[i, v, i, v], attr)?;
+        let f = b.create_func()?;
+        b.set_full_type(f, sig)?;
+        let source = b.emit_debug_source(b"void.slang", b"void", false)?;
+        let name = b.get_string_value(b"test")?;
+        let scope = b.emit_debug_function(name, one, zero, source, sig, None)?;
+        b.set_insert_location(InsertLocation::AtEnd(f));
+        b.emit_block()?;
+        let a = b.emit_param(Some(i))?;
+        let removed = b.emit_param(Some(v))?;
+        let c = b.emit_param(Some(i))?;
+        let last = b.emit_param(Some(v))?;
+        let address = b.emit_var(i, None)?;
+        let before = b.emit_debug_var(i, source, one, zero, scope, Some(zero))?;
+        b.emit_debug_value(before, a)?;
+        let erased = b.emit_debug_var(i, source, one, zero, scope, Some(one))?;
+        b.emit_debug_value(erased, a)?;
+        let declaration = b.emit_debug_declare(erased, address)?;
+        if mode == 1 {
+            b.emit_load(erased)?;
+            b.add_decoration(before, IrOp::DependsOnDecoration, &[Some(declaration)])?;
+        }
+        let after = b.emit_debug_var(i, source, one, zero, scope, Some(two))?;
+        b.emit_debug_value(after, c)?;
+        b.emit_debug_value(after, last)?;
+        let ptr = b.get_type(IrOp::PtrType, &[Some(v)])?;
+        let local = b.emit_debug_var(ptr, source, one, zero, scope, None)?;
+        b.emit_debug_declare(local, address)?;
+        for n in [-1, 9] {
+            let index = b.get_default_int_value(n)?;
+            b.emit_debug_var(i, source, one, zero, scope, Some(index))?;
+        }
+        let made = b.emit_make_struct(Some(s), &[a, removed].map(Some))?;
+        let extract = b.emit_field_extract_as(v, made, skip)?;
+        let call = b.emit_call(Some(v), f, &[a, extract, c, last].map(Some))?;
+        b.emit_return_value(Some(call))?;
+        b.set_insert_location(InsertLocation::AtEnd(root));
+        let generic = b.emit_generic()?;
+        b.set_insert_location(InsertLocation::AtEnd(generic));
+        b.emit_block()?;
+        let arg = b.emit_param(Some(v))?;
+        let nested = b.create_struct_type()?;
+        for field in [i, v] {
+            let key = b.create_struct_key()?;
+            b.create_struct_field(Some(nested), key, field)?;
+        }
+        let untouched = b.emit_make_struct(Some(nested), &[one, arg].map(Some))?;
+        b.emit_return_value(Some(untouched))?;
+        clean_up_void_type(&mut m)?;
+        if mode == 1 {
+            writeln!(
+                output,
+                "{}{}",
+                u8::from(m.require(declaration)?.parent().is_none()),
+                u8::from(m.require(declaration)?.checked_operand(0)?.is_none())
+            )
+            .unwrap();
+        }
+        show_function(&m, root, &sources, &mut output);
+    }
+    let native = std::process::Command::new(std::env::var_os("RSLANG_IR_MODULE_PROBE").unwrap())
+        .arg("ir-cleanup-void")
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        String::from_utf8(native.stdout).unwrap()
+    );
+    Ok(())
+}

@@ -7,6 +7,7 @@
 #include "core/slang-writer.h"
 #include "slang/emission/slang-emit-base.h"
 #include "slang/ir-passes/slang-check-out-of-bound-access.h"
+#include "slang/ir-passes/slang-ir-cleanup-void.h"
 #include "slang/ir-passes/slang-ir-lower-optional-type.h"
 #include "slang/ir-passes/slang-ir-entry-point-decorations.h"
 #include "slang/ir-passes/slang-ir-lower-combined-texture-sampler.h"
@@ -7255,6 +7256,83 @@ static int exerciseOptionalTypes()
     return 0;
 }
 
+static int exerciseVoidCleanup()
+{
+    RefPtr<Session> session = new Session();
+    session->init();
+    SourceManager sources;
+    sources.initialize(nullptr, nullptr);
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        auto m = IRModule::create(session);
+        IRBuilder b(m);
+        b.setInsertInto(m->getModuleInst());
+        auto i = b.getIntType();
+        auto v = b.getVoidType();
+        auto one = b.getIntValue(1);
+        auto zero = b.getIntValue(0);
+        auto two = b.getIntValue(2);
+        auto s = b.createStructType();
+        auto first = b.createStructKey();
+        auto skip = b.createStructKey();
+        b.createStructField(s, first, i);
+        b.createStructField(s, skip, v);
+        IRType* params[] = {i, v, i, v};
+        auto sig = mode == 0 ? b.getFuncType(4, params, v)
+                             : b.getFuncType(4, params, v, b.getAttr(kIROp_NoDiffAttr));
+        auto f = b.createFunc();
+        f->setFullType(sig);
+        auto source = b.emitDebugSource(toSlice("void.slang"), toSlice("void"), false);
+        auto scope = b.emitDebugFunction(b.getStringValue(toSlice("test")), one, zero, source, sig);
+        b.setInsertInto(f);
+        b.emitBlock();
+        auto a = b.emitParam(i);
+        auto removed = b.emitParam(v);
+        auto c = b.emitParam(i);
+        auto last = b.emitParam(v);
+        auto address = b.emitVar(i);
+        auto before = b.emitDebugVar(i, source, one, zero, scope, zero);
+        b.emitDebugValue(before, a);
+        auto erased = b.emitDebugVar(i, source, one, zero, scope, one);
+        b.emitDebugValue(erased, a);
+        auto declaration = b.emitDebugDeclare(erased, address);
+        if (mode == 1)
+        {
+            b.emitLoad(erased);
+            b.addDecoration(before, kIROp_DependsOnDecoration, declaration);
+        }
+        auto after = b.emitDebugVar(i, source, one, zero, scope, two);
+        b.emitDebugValue(after, c);
+        b.emitDebugValue(after, last);
+        auto local = b.emitDebugVar(b.getType(kIROp_PtrType, v), source, one, zero, scope, nullptr);
+        b.emitDebugDeclare(local, address);
+        b.emitDebugVar(i, source, one, zero, scope, b.getIntValue(-1));
+        b.emitDebugVar(i, source, one, zero, scope, b.getIntValue(9));
+        IRInst* values[] = {a, removed};
+        auto made = b.emitMakeStruct(s, 2, values);
+        auto extract = b.emitFieldExtract(v, made, skip);
+        IRInst* args[] = {a, extract, c, last};
+        auto call = b.emitCallInst(v, f, 4, args);
+        b.emitReturn(call);
+        b.setInsertInto(m->getModuleInst());
+        auto generic = b.emitGeneric();
+        b.setInsertInto(generic);
+        b.emitBlock();
+        auto arg = b.emitParam(v);
+        auto nested = b.createStructType();
+        b.createStructField(nested, b.createStructKey(), i);
+        b.createStructField(nested, b.createStructKey(), v);
+        IRInst* untouched[] = {one, arg};
+        b.emitReturn(b.emitMakeStruct(nested, 2, untouched));
+        cleanUpVoidType(m);
+        if (mode == 1)
+            std::cout << (declaration->getParent() == nullptr)
+                      << (declaration->getOperand(0) == nullptr) << '\n';
+        showFunction(m->getModuleInst(), sources);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc >= 3 && std::strcmp(argv[1], "test-tools") == 0)
@@ -7307,6 +7385,8 @@ int main(int argc, char** argv)
         return exerciseEntryDecorations();
     if (argc == 2 && std::strcmp(argv[1], "ir-optional-types") == 0)
         return exerciseOptionalTypes();
+    if (argc == 2 && std::strcmp(argv[1], "ir-cleanup-void") == 0)
+        return exerciseVoidCleanup();
     if (argc == 2 && std::strcmp(argv[1], "ir-resources") == 0)
         return exerciseResources();
     if (argc == 2 && std::strcmp(argv[1], "ir-hlsl") == 0)
